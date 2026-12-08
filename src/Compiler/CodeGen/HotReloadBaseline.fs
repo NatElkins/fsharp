@@ -114,6 +114,12 @@ type DeltaChain =
         /// The signatures of the fields that deltas added, in the running module's token space, by
         /// Field row.
         AddedFields: Map<int, byte[]>
+        /// The PropertyMap and EventMap rows that deltas added, by TypeDef row.
+        PropertyMaps: Map<int, int>
+        EventMaps: Map<int, int>
+        /// The TypeDef row and name of each property and event that deltas added.
+        AddedProperties: Set<int * string>
+        AddedEvents: Set<int * string>
     }
 
 let emptyDeltaChain =
@@ -131,6 +137,10 @@ let emptyDeltaChain =
         TypeSpecifications = Map.empty
         AddedMethods = Map.empty
         AddedFields = Map.empty
+        PropertyMaps = Map.empty
+        EventMaps = Map.empty
+        AddedProperties = Set.empty
+        AddedEvents = Set.empty
     }
 
 type FSharpEmitBaseline =
