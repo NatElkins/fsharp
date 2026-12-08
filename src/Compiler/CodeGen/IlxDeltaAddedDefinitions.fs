@@ -99,6 +99,17 @@ let private ownerKind (owner: AccessorOwner) =
     | AccessorOwner.Property _ -> "property"
     | AccessorOwner.Event _ -> "event"
 
+/// Two properties are the same when their names and index parameter types match. The property
+/// type alone does not tell two properties apart, so a match that ignores it stays conservative.
+let private sameProperty (key: PropertyDefinitionKey) (other: PropertyDefinitionKey) =
+    key.DeclaringType = other.DeclaringType
+    && key.Name = other.Name
+    && key.IndexParameterTypes = other.IndexParameterTypes
+
+/// An event cannot be overloaded, so two events are the same when their names match.
+let private sameEvent (key: EventDefinitionKey) (other: EventDefinitionKey) =
+    key.DeclaringType = other.DeclaringType && key.Name = other.Name
+
 /// The property or event that has the method as an accessor.
 let private accessorOwner (reader: MetadataReader) (handle: MethodDefinitionHandle) =
     let declaringType =
@@ -355,7 +366,35 @@ type AddedDefinitions
             |> List.choose (fun added -> accessorOwner fresh added.FreshHandle |> Option.map (fun owner -> owner, added))
             |> List.distinctBy fst
 
-        let addMembers (table: TableName) (mapTable: TableName) originalMaps chainMaps (heldNames: Set<int * string>) ownerOf =
+        /// Whether the original type or an earlier delta holds the same property or event.
+        let isHeld (owner: AccessorOwner) (declaringType: TypeDefinitionHandle) typeRow =
+            let originalType = MetadataTokens.TypeDefinitionHandle typeRow
+
+            let originalDef =
+                if typeRow <= original.TypeDefinitions.Count then
+                    ValueSome(original.GetTypeDefinition originalType)
+                else
+                    ValueNone
+
+            match owner with
+            | AccessorOwner.Property handle ->
+                let key = propertyDefinitionKey fresh declaringType handle
+
+                baseline.Chain.AddedProperties |> Seq.exists (sameProperty key)
+                || originalDef
+                   |> ValueOption.exists (fun typeDef ->
+                       typeDef.GetProperties()
+                       |> Seq.exists (fun held -> sameProperty key (propertyDefinitionKey original originalType held)))
+            | AccessorOwner.Event handle ->
+                let key = eventDefinitionKey fresh declaringType handle
+
+                baseline.Chain.AddedEvents |> Seq.exists (sameEvent key)
+                || originalDef
+                   |> ValueOption.exists (fun typeDef ->
+                       typeDef.GetEvents()
+                       |> Seq.exists (fun held -> sameEvent key (eventDefinitionKey original originalType held)))
+
+        let addMembers (table: TableName) (mapTable: TableName) originalMaps chainMaps ownerOf =
             let owned =
                 owners
                 |> List.choose (fun (owner, added: AddedMethod) -> ownerOf owner |> Option.map (fun handle -> handle, owner, added))
@@ -379,22 +418,7 @@ type AddedDefinitions
                 let name = ownerName fresh owner
                 let describe = $"{typeDefinitionName fresh declaringType}::{name}"
 
-                let originalNames =
-                    let typeDef =
-                        original.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle added.DeclaringTypeRow)
-
-                    match owner with
-                    | AccessorOwner.Property _ ->
-                        typeDef.GetProperties()
-                        |> Seq.map (fun handle -> original.GetString(original.GetPropertyDefinition(handle).Name))
-                    | AccessorOwner.Event _ ->
-                        typeDef.GetEvents()
-                        |> Seq.map (fun handle -> original.GetString(original.GetEventDefinition(handle).Name))
-
-                if
-                    Seq.contains name originalNames
-                    || heldNames.Contains(added.DeclaringTypeRow, name)
-                then
+                if isHeld owner declaringType added.DeclaringTypeRow then
                     refuse (AdditionRefusal.Unsupported(describe, $"an accessor of the existing {ownerKind owner}"))
 
                 let accessorRows =
@@ -427,18 +451,12 @@ type AddedDefinitions
                 originalMaps.Force()
 
         let properties, newPropertyMaps =
-            addMembers
-                TableNames.Property
-                TableNames.PropertyMap
-                originalPropertyMaps
-                baseline.Chain.PropertyMaps
-                baseline.Chain.AddedProperties
-                (function
-                 | AccessorOwner.Property handle -> Some(PropertyDefinitionHandle.op_Implicit handle: EntityHandle)
-                 | _ -> None)
+            addMembers TableNames.Property TableNames.PropertyMap originalPropertyMaps baseline.Chain.PropertyMaps (function
+                | AccessorOwner.Property handle -> Some(PropertyDefinitionHandle.op_Implicit handle: EntityHandle)
+                | _ -> None)
 
         let events, newEventMaps =
-            addMembers TableNames.Event TableNames.EventMap originalEventMaps baseline.Chain.EventMaps baseline.Chain.AddedEvents (function
+            addMembers TableNames.Event TableNames.EventMap originalEventMaps baseline.Chain.EventMaps (function
                 | AccessorOwner.Event handle -> Some(EventDefinitionHandle.op_Implicit handle: EntityHandle)
                 | _ -> None)
 
@@ -763,11 +781,6 @@ type AddedDefinitions
             (chain.AddedFields, fieldRows)
             ||> List.fold (fun map row -> Map.add row.RowId row.Signature map)
 
-        let names (added: AddedMember list) =
-            added
-            |> List.map (fun added -> added.DeclaringTypeRow, added.Name)
-            |> Set.ofList
-
         let union (held: Map<int, int>) (added: Map<int, int>) =
             (held, added)
             ||> Map.fold (fun map typeRow mapRow -> Map.add typeRow mapRow map)
@@ -778,6 +791,16 @@ type AddedDefinitions
             AddedFields = addedFields
             PropertyMaps = union chain.PropertyMaps members.NewPropertyMaps
             EventMaps = union chain.EventMaps members.NewEventMaps
-            AddedProperties = chain.AddedProperties + names members.Properties
-            AddedEvents = chain.AddedEvents + names members.Events
+            AddedProperties =
+                (chain.AddedProperties, members.Properties)
+                ||> List.fold (fun keys added ->
+                    match added.Owner with
+                    | AccessorOwner.Property handle -> Set.add (propertyDefinitionKey fresh added.DeclaringType handle) keys
+                    | AccessorOwner.Event _ -> keys)
+            AddedEvents =
+                (chain.AddedEvents, members.Events)
+                ||> List.fold (fun keys added ->
+                    match added.Owner with
+                    | AccessorOwner.Event handle -> Set.add (eventDefinitionKey fresh added.DeclaringType handle) keys
+                    | AccessorOwner.Property _ -> keys)
         }
