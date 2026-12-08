@@ -112,6 +112,44 @@ type Type =
                 projectOptions.OtherOptions
                 |> Array.append [| $"--resource:{resourcePath},HotReloadPayload" |] }
 
+    let private withReferences (referencePaths: string list) (projectOptions: FSharpProjectOptions) =
+        let referenceArgs =
+            referencePaths
+            |> List.map (fun path -> "-r:" + path)
+            |> List.toArray
+
+        { projectOptions with
+            OtherOptions =
+                projectOptions.OtherOptions
+                |> Array.append referenceArgs }
+
+    let private getTypeProviderReferencePaths () =
+#if DEBUG
+        let csharpAnalysisPath =
+            Path.Combine(__SOURCE_DIRECTORY__, "../../../artifacts/bin/TestTP/Debug/netstandard2.0/CSharp_Analysis.dll")
+            |> Path.GetFullPath
+
+        let testTypeProviderPath =
+            Path.Combine(__SOURCE_DIRECTORY__, "../../../artifacts/bin/TestTP/Debug/netstandard2.0/TestTP.dll")
+            |> Path.GetFullPath
+#else
+        let csharpAnalysisPath =
+            Path.Combine(__SOURCE_DIRECTORY__, "../../../artifacts/bin/TestTP/Release/netstandard2.0/CSharp_Analysis.dll")
+            |> Path.GetFullPath
+
+        let testTypeProviderPath =
+            Path.Combine(__SOURCE_DIRECTORY__, "../../../artifacts/bin/TestTP/Release/netstandard2.0/TestTP.dll")
+            |> Path.GetFullPath
+#endif
+
+        if not (File.Exists(csharpAnalysisPath)) then
+            failwithf "Expected type-provider dependency assembly to exist at '%s'." csharpAnalysisPath
+
+        if not (File.Exists(testTypeProviderPath)) then
+            failwithf "Expected type-provider assembly to exist at '%s'." testTypeProviderPath
+
+        csharpAnalysisPath, testTypeProviderPath
+
     let private toWorkspaceCompilerArgs (projectOptions: FSharpProjectOptions) =
         Array.append projectOptions.OtherOptions projectOptions.SourceFiles
 
@@ -847,3 +885,541 @@ let message () = "updated"
         | Ok delta -> Assert.Equal<int list>([ messageToken ], delta.UpdatedMethods)
 
         try Directory.Delete(projectDir, true) with _ -> ()
+
+    // Compiler features that generate code around the edited method.
+
+    [<Fact>]
+    let ``Async method-body edit keeps updated methods user-authored`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-async-methods", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+
+        let baseline =
+            """
+namespace AsyncMethods
+
+module Demo =
+    let GetMessage () =
+        async {
+            do! Async.Sleep 1
+            return "generation 0"
+        }
+"""
+
+        // The literal lives in a closure of the async builder, so the closure class is re-emitted.
+        let updated =
+            """
+namespace AsyncMethods
+
+module Demo =
+    let GetMessage () =
+        async {
+            do! Async.Sleep 1
+            return "generation 1"
+        }
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+        let projectOptions = prepareProjectOptions checker fsPath dllPath baseline
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let getMessageToken = getMethodToken dllPath "Demo" "GetMessage"
+        let displayOf = methodDisplays dllPath
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "EmitDelta failed for async method edit: %A" error
+        | Ok delta ->
+            Assert.Contains(getMessageToken, delta.UpdatedMethods)
+
+            let updatedMethodDisplays = delta.UpdatedMethods |> List.map displayOf
+            let updatedMethodDisplayText = String.concat ", " updatedMethodDisplays
+
+            Assert.True(
+                updatedMethodDisplays |> List.forall (fun display -> not (display.StartsWith("<unknown", StringComparison.Ordinal))),
+                $"Expected every updated method in the running module. Updated methods: {updatedMethodDisplayText}")
+
+            Assert.True(
+                updatedMethodDisplays |> List.exists (fun display -> display.StartsWith("GetMessage@", StringComparison.Ordinal)),
+                $"Expected the async closure update. Updated methods: {updatedMethodDisplayText}")
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Computation-expression usage edit updates user-authored view method token`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-ce-usage", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+
+        let baseline =
+            """
+module UiDslDemo
+
+type HtmlBuilder() =
+    member _.Yield(text: string) = text
+    member _.Combine(a: string, b: string) = a + b
+    member _.Delay(f: unit -> string) = f()
+    member _.Zero() = ""
+
+let html = HtmlBuilder()
+
+let view name =
+    html {
+        "Hello, "
+        name
+    }
+"""
+
+        let updated =
+            """
+module UiDslDemo
+
+type HtmlBuilder() =
+    member _.Yield(text: string) = text
+    member _.Combine(a: string, b: string) = a + b
+    member _.Delay(f: unit -> string) = f()
+    member _.Zero() = ""
+
+let html = HtmlBuilder()
+
+let view name =
+    html {
+        "Welcome, "
+        name
+    }
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+        let projectOptions = prepareProjectOptions checker fsPath dllPath baseline
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let viewToken = getMethodToken dllPath "UiDslDemo" "view"
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "EmitDelta failed for computation-expression usage edit: %A" error
+        | Ok delta -> Assert.Contains(viewToken, delta.UpdatedMethods)
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Computation-expression usage edit with local lambda still targets user-authored method token`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-ce-transformed-helpers", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+
+        let baseline =
+            """
+module UiDslDemo
+
+type HtmlBuilder() =
+    member _.Yield(text: string) = text
+    member _.Combine(a: string, b: string) = a + b
+    member _.Delay(f: unit -> string) = f()
+    member _.Zero() = ""
+
+let html = HtmlBuilder()
+
+let view name =
+    let prefixFactory = fun () -> "Hello, "
+    html {
+        prefixFactory ()
+        name
+    }
+"""
+
+        let updated =
+            """
+module UiDslDemo
+
+type HtmlBuilder() =
+    member _.Yield(text: string) = text
+    member _.Combine(a: string, b: string) = a + b
+    member _.Delay(f: unit -> string) = f()
+    member _.Zero() = ""
+
+let html = HtmlBuilder()
+
+let view name =
+    let prefixFactory = fun () -> "Welcome, "
+    html {
+        prefixFactory ()
+        name
+    }
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+        let projectOptions = prepareProjectOptions checker fsPath dllPath baseline
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let viewToken = getMethodToken dllPath "UiDslDemo" "view"
+        let displayOf = methodDisplays dllPath
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error ->
+            failwithf
+                "EmitDelta failed for computation-expression transformed-helper edit: %A"
+                error
+        | Ok delta ->
+            Assert.Contains(viewToken, delta.UpdatedMethods)
+
+            let updatedMethodDisplays = delta.UpdatedMethods |> List.map displayOf
+            let updatedMethodDisplayText = String.concat ", " updatedMethodDisplays
+
+            // The edited literal is in the body of the local lambda.
+            Assert.True(
+                updatedMethodDisplays
+                |> List.exists (fun display ->
+                    display.StartsWith("prefixFactory@", StringComparison.Ordinal)
+                    && display.IndexOf("::Invoke`", StringComparison.Ordinal) >= 0),
+                $"Expected the local lambda update. Updated methods: {updatedMethodDisplayText}")
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Type-provider erased usage edit updates user-authored method token`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-typeprovider-erased", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let csharpAnalysisPath, testTypeProviderPath = getTypeProviderReferencePaths ()
+
+        let baseline =
+            """
+namespace ProviderHotReload
+
+type Provided = ErasedWithConstructor.Provided.MyType
+
+module Demo =
+    let render () =
+        let provided = Provided()
+        provided.DoNothing()
+        "generation 0"
+"""
+
+        let updated =
+            """
+namespace ProviderHotReload
+
+type Provided = ErasedWithConstructor.Provided.MyType
+
+module Demo =
+    let render () =
+        let provided = Provided()
+        provided.DoNothingOneArg()
+        "generation 1"
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+
+        let projectOptions =
+            prepareProjectOptions checker fsPath dllPath baseline
+            |> withReferences [ csharpAnalysisPath; testTypeProviderPath ]
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let renderToken = getMethodToken dllPath "Demo" "render"
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "EmitDelta failed for type-provider erased usage edit: %A" error
+        | Ok delta -> Assert.Contains(renderToken, delta.UpdatedMethods)
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Type-provider generative static-argument change updates only the consuming method`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-typeprovider-generative", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let csharpAnalysisPath, testTypeProviderPath = getTypeProviderReferencePaths ()
+
+        let baseline =
+            """
+namespace ProviderHotReload
+
+type Generated = GeneratedWithConstructor.Provided.GenerativeProvider<3>
+
+module Demo =
+    let create () =
+        let value = Generated()
+        value.ToString()
+"""
+
+        let updated =
+            """
+namespace ProviderHotReload
+
+type Generated = GeneratedWithConstructor.Provided.GenerativeProvider<4>
+
+module Demo =
+    let create () =
+        let value = Generated()
+        value.ToString()
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+
+        let projectOptions =
+            prepareProjectOptions checker fsPath dllPath baseline
+            |> withReferences [ csharpAnalysisPath; testTypeProviderPath ]
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let createToken = getMethodToken dllPath "Demo" "create"
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        // The provider adds a member to the generated type, which no code calls. The session
+        // updates the method that names the generated type and nothing else.
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Ok delta -> Assert.Equal<int list>([ createToken ], delta.UpdatedMethods)
+        | Error error -> failwithf "Expected the generative static-argument change to update its consumer, got: %A" error
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Type-provider generative usage edit updates user-authored method token`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-typeprovider-generative-usage", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let csharpAnalysisPath, testTypeProviderPath = getTypeProviderReferencePaths ()
+
+        let baseline =
+            """
+namespace ProviderHotReload
+
+type Generated = GeneratedWithConstructor.Provided.GenerativeProvider<3>
+
+module Demo =
+    let create () =
+        let value = Generated()
+        value.ToString()
+"""
+
+        let updated =
+            """
+namespace ProviderHotReload
+
+type Generated = GeneratedWithConstructor.Provided.GenerativeProvider<3>
+
+module Demo =
+    let create () =
+        let value = Generated()
+        value.ToString() + "!"
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+
+        let projectOptions =
+            prepareProjectOptions checker fsPath dllPath baseline
+            |> withReferences [ csharpAnalysisPath; testTypeProviderPath ]
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let createToken = getMethodToken dllPath "Demo" "create"
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "EmitDelta failed for type-provider generative usage edit: %A" error
+        | Ok delta -> Assert.Contains(createToken, delta.UpdatedMethods)
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    [<Fact>]
+    let ``Type-provider dependency timestamp invalidation keeps subsequent source edit hot-reloadable`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-typeprovider-dependency", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let csharpAnalysisSourcePath, testTypeProviderSourcePath = getTypeProviderReferencePaths ()
+
+        let tpDir = Path.Combine(projectDir, "tp")
+        Directory.CreateDirectory(tpDir) |> ignore
+
+        let csharpAnalysisPath = Path.Combine(tpDir, "CSharp_Analysis.dll")
+        let testTypeProviderPath = Path.Combine(tpDir, "TestTP.dll")
+
+        File.Copy(csharpAnalysisSourcePath, csharpAnalysisPath, overwrite = true)
+        File.Copy(testTypeProviderSourcePath, testTypeProviderPath, overwrite = true)
+
+        let baseline =
+            """
+namespace ProviderHotReload
+
+type Provided = ErasedWithConstructor.Provided.MyType
+
+module Demo =
+    let render () =
+        let provided = Provided()
+        provided.DoNothing()
+        "generation 0"
+"""
+
+        let updated =
+            """
+namespace ProviderHotReload
+
+type Provided = ErasedWithConstructor.Provided.MyType
+
+module Demo =
+    let render () =
+        let provided = Provided()
+        provided.DoNothingOneArg()
+        "generation 1"
+"""
+
+        File.WriteAllText(fsPath, baseline)
+
+        let checker = createChecker ()
+
+        let projectOptions =
+            prepareProjectOptions checker fsPath dllPath baseline
+            |> withReferences [ csharpAnalysisPath; testTypeProviderPath ]
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession()
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
+        let renderToken = getMethodToken dllPath "Demo" "render"
+
+        // Simulate provider dependency refresh and force configuration invalidation before the source edit.
+        let dependencyTimestamp = File.GetLastWriteTime(csharpAnalysisPath).AddSeconds(2.0)
+        File.SetLastWriteTime(csharpAnalysisPath, dependencyTimestamp)
+        checker.InvalidateConfiguration(projectOptions)
+        compileProject checker projectOptions
+
+        File.WriteAllText(fsPath, updated)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error ->
+            failwithf
+                "EmitDelta failed after type-provider dependency invalidation: %A"
+                error
+        | Ok delta -> Assert.Contains(renderToken, delta.UpdatedMethods)
+
+        try
+            Directory.Delete(projectDir, true)
+        with _ -> ()
+
+    // -------------------------------------------------------------------------
+    // Rude Edit Rejection Tests
+    // -------------------------------------------------------------------------
+    // These tests verify that disallowed edits are properly rejected at the
+    // FSharpChecker API level, returning UnsupportedEdit errors.
+
+    let private signatureChangeBaseline =
+        """
+namespace Sample
+
+type Type =
+    static member GetValue(x: int) = x + 1
+"""
+
+    let private signatureChangeUpdated =
+        """
+namespace Sample
+
+type Type =
+    static member GetValue(x: string) = x.Length
+"""
