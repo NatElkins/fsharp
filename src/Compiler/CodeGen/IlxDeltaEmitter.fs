@@ -8,6 +8,7 @@ open System.Reflection.Emit
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
+open System.Runtime.InteropServices
 open System.Security.Cryptography
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
@@ -1279,7 +1280,8 @@ let emitMethodBodyDelta (request: MethodBodyDeltaRequest) =
     | [] -> Ok ValueNone
     | updatedMethods ->
         try
-            use original = new PEReader(ImmutableArray.Create<byte>(request.Baseline.Image))
+            use original =
+                new PEReader(ImmutableCollectionsMarshal.AsImmutableArray request.Baseline.Image)
 
             use fresh = new PEReader(ImmutableArray.Create<byte>(request.Image))
             Ok(ValueSome(Emission(request, original, fresh).Run updatedMethods))
