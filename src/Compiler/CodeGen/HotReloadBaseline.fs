@@ -96,6 +96,12 @@ type DeltaChain =
         TypeReferences: Map<ILTypeRef, int>
         MemberReferences: Map<MemberReferenceIdentity, int>
         TypeSpecifications: Map<byte[], int>
+        /// The last code of each method whose code a delta changed, by method token, as
+        /// IlxDeltaEmitter compares bodies.
+        ChangedCode: Map<int, byte[]>
+        /// The compiler-generated classes, by TypeDef token, whose creating method a delta changed
+        /// without proof that each class kept its place. Their instances may hold another lambda's place.
+        UnprovenClasses: Set<int>
     }
 
 let emptyDeltaChain =
@@ -111,6 +117,8 @@ let emptyDeltaChain =
         TypeReferences = Map.empty
         MemberReferences = Map.empty
         TypeSpecifications = Map.empty
+        ChangedCode = Map.empty
+        UnprovenClasses = Set.empty
     }
 
 type FSharpEmitBaseline =
@@ -480,20 +488,22 @@ let private createCore image moduleId metadata portablePdb tokenMaps definitions
     }
 
 let tryReadFromAssemblyAndPdbBytes (assemblyBytes: byte[]) (portablePdbBytes: byte[] option) =
+    let image = Array.copy assemblyBytes
+
     try
         match
-            ILBaselineReader.metadataSnapshotFromBytes assemblyBytes,
-            ILBaselineReader.BaselineMetadataReader.Create assemblyBytes,
-            ILBaselineReader.readModuleMvidFromBytes assemblyBytes
+            ILBaselineReader.metadataSnapshotFromBytes image,
+            ILBaselineReader.BaselineMetadataReader.Create image,
+            ILBaselineReader.readModuleMvidFromBytes image
         with
         | Some metadata, Some reader, Some moduleId when moduleId <> Guid.Empty ->
             let portablePdb =
-                match ILBaselineReader.readCodeViewContentIdFromBytes assemblyBytes with
+                match ILBaselineReader.readCodeViewContentIdFromBytes image with
                 | Some expectedContentId -> portablePdbBytes |> Option.bind (toPortablePdbSnapshot expectedContentId)
                 | None -> None
 
-            let image = Array.copy assemblyBytes
-            use peReader = new PEReader(ImmutableArray.Create<byte>(image))
+            use peReader =
+                new PEReader(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray image)
 
             let definitions =
                 HotReloadMetadataIdentity.readDefinitionTokens (System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader peReader)
