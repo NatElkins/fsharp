@@ -509,3 +509,35 @@ let ``An added DefaultValue field applies without a method update and a later ed
     session.Commit()
     Assert.Equal(9, read ())
 #endif
+
+let private scalerSource (defaultFactor: int) (body: string) =
+    $"\nnamespace Sample\n\nopen System.Runtime.InteropServices\n\ntype Scaler =\n    static member Scale([<Optional; DefaultParameterValue({defaultFactor})>] factor: int) = {body}\n"
+
+[<FactForNETCOREAPP>]
+let ``An edit that changes only a parameter default is refused, and a retry that keeps the default applies`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "ParameterDefault", scalerSource 2 "factor * 10")
+    project.Build()
+    use session = startSession checker project
+    let assembly = project.LoadRunningCopy()
+    let scale = assembly.GetType("Sample.Scaler").GetMethod("Scale")
+    let call (factor: int) = scale.Invoke(null, [| box factor |]) :?> int
+
+    // Callers compile the default into their own code, so a running caller would keep 2. The
+    // classifier refuses the edit as a signature change, before the emitter sees it.
+    match project.Edit(session, scalerSource 3 "factor * 10") with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
+        Assert.Equal("FSHRDL001", edit.Id)
+        Assert.Equal(Some "ParameterDefault.Sample.Scale", edit.SymbolName)
+    | other -> failwithf "Expected the default change to be refused, got %A" other
+
+    session.Commit()
+    apply assembly (project.Edit(session, scalerSource 2 "factor * 100") |> expectDelta)
+    session.Commit()
+    Assert.Equal(400, call 4)
+    let factor = scale.GetParameters() |> Array.exactlyOne
+    Assert.Equal(box 2, factor.DefaultValue)
+#endif
+
