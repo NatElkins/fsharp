@@ -1369,16 +1369,12 @@ let ``Added type generations validate with mdv`` () =
 
 [<Theory>]
 [<InlineData("type Box<'T>(value: 'T) =\n    member _.Value = value", "Sample.Box`1", "Sample.Box`1", "the generic type")>]
-[<InlineData("type Shape =\n    | Circle of int\n    | Square of int", "Sample.Shape", "Sample.Shape", "the type without its nested types")>]
+[<InlineData("type Shape =\n    | Circle of int\n    | Square of int", "Sample.Shape", "Sample.Shape.Tags::Circle", "the literal field")>]
 [<InlineData("type IShape =\n    abstract Area: unit -> int", "Sample.IShape", "Sample.IShape::Area", "the method without an IL body")>]
 [<InlineData("[<System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 16)>]\n[<Struct>]\ntype Pair =\n    val mutable A: int",
              "Sample.Pair",
              "Sample.Pair",
              "the type with an explicit layout")>]
-[<InlineData("type Other(seed: int) =\n    member _.Run() = List.map (fun value -> value + seed) [ 1 ]",
-             "Sample.Other",
-             "Sample.Other",
-             "the type without its nested types")>]
 [<InlineData("type Other(seed: int) =\n    member _.Run() = List.map (fun value -> value + seed) [ 1 ]",
              "Sample.Other,Sample.Other.Run@5",
              "Sample.Other.Run@5",
@@ -1624,4 +1620,38 @@ let ``An added closure runs and updates while a delegate from before the edits s
     applyWithHandlers assembly generations.Second
     Assert.Equal(43, run ())
     Assert.Equal(10, retained.Invoke 5)
+#endif
+
+/// A class whose member creates a closure. The closure class nests in the class.
+let private classWithClosure =
+    "type Other(seed: int) =\n    member _.Run() = List.map (fun value -> value + seed) [ 1 ] |> List.head"
+
+let private emitClassWithClosure assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage assemblyName (typeSource classWithClosure "    Other(41).Run()")
+    original, baseline, fresh, addTypes baseline fresh [ "run" ] [ "Sample.Other" ] [] |> emittedDelta
+
+[<Fact>]
+let ``An added type comes with the closure classes nested in it`` () =
+    let _, baseline, fresh, delta = emitClassWithClosure "AddedTypeClosure"
+    let added = newTypeNames baseline fresh
+
+    // A class nested in a new type cannot match a class the running module holds.
+    Assert.Equal(2, added.Length)
+    Assert.Contains(added, fun name -> name.StartsWith("Sample.Other.", StringComparison.Ordinal) && name.Contains "@")
+
+    for name in added do
+        Assert.True(delta.NextBaseline.Definitions.Types.ContainsKey name, $"{name} has no token in the next baseline")
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added type with a nested closure class runs through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, _, delta = emitClassWithClosure "AddedTypeClosureRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+    applyWithHandlers assembly delta
+    Assert.Equal(42, run ())
 #endif
