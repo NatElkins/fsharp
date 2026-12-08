@@ -11,6 +11,7 @@ open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
+open FSharp.Compiler.AbstractIL.EncMethodDebugInformation
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.AbstractIL.ILBinaryReader
 open FSharp.Compiler.CodeAnalysis
@@ -409,7 +410,7 @@ let private emitBodies (session: HotReloadSession) methods (additions: Definitio
             | [] -> Ok(ValueSome delta)
             | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
 
-let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+let private finish (session: HotReloadSession) fresh freshClosures (lines: LineAnalysis) (delta: IlxDelta voption) observed =
     let committed = session.Project.Committed
 
     let recompiled =
@@ -450,9 +451,70 @@ let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delt
                                 |> ValueOption.defaultValue committed.Baseline
                             SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                             ImplementationFiles = fresh
+                            Closures = freshClosures
                             Output = observed
                         }
                 }
+
+/// The proof for a project, given the closures of its fresh compile. A build with
+/// --test:HotReloadDeltas names its closures by lambda occurrence. Its classes are proved by full
+/// name from the trees of the two generations, and each paired method keeps its resume points.
+/// A build without the flag gets the proof of an ordinary build. Turning the flag on or off
+/// needs a restart.
+let provedClosures (freshClosures: ClosureIdentity.ClosureOccurrences voption) : ClosureProof =
+    fun committed fresh image pdb ->
+        match committed.Closures, freshClosures with
+        | ValueNone, ValueNone -> ordinaryClosures committed fresh image pdb
+        | ValueSome committedClosures, ValueSome freshClosures ->
+            match ordinaryClosures committed fresh image pdb with
+            | Error reasons -> Error reasons
+            | Ok _ ->
+                let pairs = methodTokenPairs committed fresh
+
+                let freshDebugInfos =
+                    match pdb with
+                    | Some pdb ->
+                        let infos = readEncMethodDebugInfoFromPortablePdb pdb
+
+                        pairs
+                        |> List.choose (fun (freshToken, token) -> infos.TryFind freshToken |> Option.map (fun info -> token, info))
+                        |> Map.ofList
+                    | None -> Map.empty
+
+                let pairedTokens = pairs |> List.map snd |> Set.ofList
+
+                let methodNames =
+                    committed.Baseline.Definitions.Methods
+                    |> Seq.map (fun (KeyValue(key, token)) -> token, key.Name)
+                    |> Map.ofSeq
+
+                let proof =
+                    ClosureIdentity.compare committedClosures committed.Baseline.Definitions.Types freshClosures fresh.Types
+
+                let reasons =
+                    [
+                        yield! proof.Refusals
+                        yield!
+                            ClosureIdentity.changedResumePoints
+                                (committed.Baseline.EncMethodDebugInfos
+                                 |> Map.filter (fun token _ -> pairedTokens.Contains token))
+                                freshDebugInfos
+                                methodNames
+                    ]
+
+                match List.distinct reasons with
+                | [] ->
+                    Ok
+                        {
+                            ProvenClosureClasses = proof.ProvenClosureClasses
+                            GeneratedTypes = proof.NewClasses
+                        }
+                | reasons -> Error reasons
+        | _ ->
+            Error
+                [
+                    "Turning --test:HotReloadDeltas on or off requires restarting the application."
+                ]
 
 /// <summary>
 /// Builds the update for a project from a fresh compile: its checked implementation files, and the
@@ -463,6 +525,7 @@ let emit
     (g: TcGlobals)
     (session: HotReloadSession)
     (fresh: CheckedAssemblyAfterOptimization)
+    (freshClosures: ClosureIdentity.ClosureOccurrences voption)
     (image: byte[])
     (pdb: byte[] option)
     (observed: ObservedOutput)
@@ -613,7 +676,7 @@ let emit
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb
-                    |> Result.bind (fun delta -> finish session fresh lines delta observed)
+                    |> Result.bind (fun delta -> finish session fresh freshClosures lines delta observed)
             | _ ->
                 let refusedBy result =
                     match result with

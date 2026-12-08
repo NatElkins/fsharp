@@ -544,6 +544,11 @@ type public FSharpCheckProjectResults =
     /// The unoptimized typed implementation files of the assembly. Requires 'keepAssemblyContents'.
     member internal TypedImplementationFiles: TcGlobals * CcuThunk * TcImports * CheckedImplFile list
 
+    /// The implementation files after the optimizations of the project options, which code generation
+    /// receives. Requires 'keepAssemblyContents'.
+    member internal OptimizedImplementationFiles:
+        TcGlobals * CcuThunk * ModuleOrNamespaceType * TcImports * CheckedImplFile list
+
     /// Get a view of the overall contents of the assembly. Only valid to use if HasCriticalErrors is false.
     member AssemblyContents: FSharpAssemblyContents
 

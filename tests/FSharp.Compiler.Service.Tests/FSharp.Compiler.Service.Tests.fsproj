@@ -216,6 +216,8 @@
     <Compile Include="HotReload\HotReloadSessionTests.fs" />
     <Compile Include="HotReload\HotReloadCheckerTests.fs" />
     <Compile Include="HotReload\ActiveStatementTests.fs" />
+    <!-- Loads baseline assemblies through AssemblyLoadContext, which .NET Framework does not have. -->
+    <Compile Include="HotReload\ClosureIdentityTests.fs" Condition="'$(TargetFrameworkIdentifier)' == '.NETCoreApp'" />
   </ItemGroup>
 
 	<ItemGroup>

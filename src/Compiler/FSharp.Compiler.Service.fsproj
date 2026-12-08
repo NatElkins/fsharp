@@ -506,6 +506,7 @@
     <Compile Include="HotReload\SequencePoints.fs" />
     <Compile Include="HotReload\ActiveStatements.fs" />
     <Compile Include="HotReload\TrackedInputs.fs" />
+    <Compile Include="HotReload\ClosureIdentity.fs" />
     <Compile Include="HotReload\HotReloadState.fs" />
     <Compile Include="HotReload\HotReloadCapabilities.fs" />
     <Compile Include="HotReload\RudeEditDiagnostics.fs" />
