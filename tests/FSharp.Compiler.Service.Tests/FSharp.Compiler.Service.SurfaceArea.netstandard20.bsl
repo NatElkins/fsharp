@@ -2189,6 +2189,8 @@ FSharp.Compiler.CodeAnalysis.FSharpChecker: Boolean get_UsesTransparentCompiler(
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpChecker Create(Microsoft.FSharp.Core.FSharpOption`1[System.Int32], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[FSharp.Compiler.CodeAnalysis.LegacyReferenceResolver], Microsoft.FSharp.Core.FSharpOption`1[Microsoft.FSharp.Core.FSharpFunc`2[System.Tuple`2[System.String,System.DateTime],Microsoft.FSharp.Core.FSharpOption`1[System.Tuple`3[System.Object,System.IntPtr,System.Int32]]]], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[FSharp.Compiler.CodeAnalysis.DocumentSource], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[FSharp.Compiler.CodeAnalysis.TransparentCompiler.CacheSizes])
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpChecker Instance
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpChecker get_Instance()
+FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities HotReloadCapabilities
+FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities get_HotReloadCapabilities()
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpHotReloadSession CreateHotReloadSession(Microsoft.FSharp.Core.FSharpOption`1[System.Collections.Generic.IEnumerable`1[System.String]])
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.CodeAnalysis.FSharpProjectOptions GetProjectOptionsFromCommandLineArgs(System.String, System.String[], Microsoft.FSharp.Core.FSharpOption`1[System.DateTime], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean], Microsoft.FSharp.Core.FSharpOption`1[System.Boolean])
 FSharp.Compiler.CodeAnalysis.FSharpChecker: FSharp.Compiler.Tokenization.FSharpTokenInfo[][] TokenizeFile(System.String)
@@ -2261,6 +2263,25 @@ FSharp.Compiler.CodeAnalysis.FSharpCodeCompletionOptions: System.ComponentModel.
 FSharp.Compiler.CodeAnalysis.FSharpCodeCompletionOptions: System.ComponentModel.EditorBrowsableState get_SuggestEditorBrowsableSymbols()
 FSharp.Compiler.CodeAnalysis.FSharpCodeCompletionOptions: System.String ToString()
 FSharp.Compiler.CodeAnalysis.FSharpCodeCompletionOptions: Void .ctor(Boolean, Boolean, System.ComponentModel.EditorBrowsableState, Boolean, Boolean)
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean SupportsIl
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean SupportsMetadata
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean SupportsMultipleGenerations
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean SupportsPortablePdb
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean SupportsRuntimeApply
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean get_SupportsIl()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean get_SupportsMetadata()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean get_SupportsMultipleGenerations()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean get_SupportsPortablePdb()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: Boolean get_SupportsRuntimeApply()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability Flags
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapabilities: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability get_Flags()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability Il
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability Metadata
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability MultipleGenerations
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability None
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability PortablePdb
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability RuntimeApply
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadCapability: Int32 value__
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta)
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta, System.Collections.IEqualityComparer)
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Boolean Equals(System.Object)

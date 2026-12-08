@@ -41,6 +41,54 @@ type FSharpHotReloadError =
 /// File-system operations whose failure behavior is part of the hot reload session contract.
 module internal FSharpHotReloadFileSystem =
 
+    [<Literal>]
+    let private StableFileMaxTotalWaitMs = 5000
+
+    [<Literal>]
+    let private StableFileInitialDelayMs = 25
+
+    [<Literal>]
+    let private StableFileMaxBackoffMs = 200
+
+    [<Literal>]
+    let private StableFileRequiredStableReads = 2
+
+    /// Waits until an output file has the same timestamp and size on consecutive reads.
+    let waitForStableFile path =
+        async {
+            let mutable totalWaited = 0
+            let mutable sleepMillis = StableFileInitialDelayMs
+            let mutable stableCount = 0
+            let mutable lastWrite = DateTime.MinValue
+            let mutable lastSize = -1L
+
+            while totalWaited < StableFileMaxTotalWaitMs
+                  && stableCount < StableFileRequiredStableReads do
+                let exists = File.Exists path
+
+                let currentWrite =
+                    if exists then
+                        File.GetLastWriteTimeUtc path
+                    else
+                        DateTime.MinValue
+
+                let currentSize = if exists then FileInfo(path).Length else -1L
+
+                // A missing path uses the sentinel timestamp and size too, so a file that has not
+                // been written yet must not count as stable.
+                if exists && currentWrite = lastWrite && currentSize = lastSize then
+                    stableCount <- stableCount + 1
+                else
+                    stableCount <- 0
+                    lastWrite <- currentWrite
+                    lastSize <- currentSize
+
+                if stableCount < StableFileRequiredStableReads then
+                    do! Async.Sleep sleepMillis
+                    totalWaited <- totalWaited + sleepMillis
+                    sleepMillis <- min StableFileMaxBackoffMs (sleepMillis * 2)
+        }
+
     /// Reads optional debug data, returning None for an ordinary unreadable-file failure.
     let tryReadAllBytes (readAllBytes: string -> byte[]) path =
         try
@@ -50,6 +98,31 @@ module internal FSharpHotReloadFileSystem =
         | :? UnauthorizedAccessException
         | :? System.Security.SecurityException
         | :? NotSupportedException -> None
+
+[<System.Flags>]
+[<Experimental("This FCS API is experimental and subject to change.")>]
+type FSharpHotReloadCapability =
+    | None = 0
+    | Il = 1
+    | Metadata = 2
+    | PortablePdb = 4
+    | MultipleGenerations = 8
+    | RuntimeApply = 16
+
+[<Experimental("This FCS API is experimental and subject to change.")>]
+type FSharpHotReloadCapabilities internal (flags: FSharpHotReloadCapability) =
+    member _.Flags = flags
+    member _.SupportsIl = flags.HasFlag(FSharpHotReloadCapability.Il)
+    member _.SupportsMetadata = flags.HasFlag(FSharpHotReloadCapability.Metadata)
+    member _.SupportsPortablePdb = flags.HasFlag(FSharpHotReloadCapability.PortablePdb)
+
+    member _.SupportsMultipleGenerations =
+        flags.HasFlag(FSharpHotReloadCapability.MultipleGenerations)
+
+    member _.SupportsRuntimeApply = flags.HasFlag(FSharpHotReloadCapability.RuntimeApply)
+
+    static member internal FromInternalFlags(flags: HotReloadCapabilityFlags) =
+        FSharpHotReloadCapabilities(enum<FSharpHotReloadCapability> (int flags))
 
 [<Experimental("This FCS API is experimental and subject to change.")>]
 type FSharpAddedOrChangedMethodInfo =
@@ -162,6 +235,9 @@ type FSharpHotReloadSession
         if Volatile.Read(&disposed) = 1 then
             raise (ObjectDisposedException(nameof FSharpHotReloadSession))
 
+    let computeTrackedInputs (projectSnapshot: FSharpProjectSnapshot) =
+        TrackedInputs.compute projectSnapshot.ProjectFileName projectSnapshot.ProjectConfig.OtherOptions
+
     let errorDiagnostics (projectResults: FSharpCheckProjectResults) =
         projectResults.Diagnostics
         |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
@@ -180,9 +256,13 @@ type FSharpHotReloadSession
 
         g, CheckedAssemblyAfterOptimization files
 
-    let observe (image: byte[]) =
+    let observe (image: byte[]) trackedInputs =
         use sha = SHA256.Create()
-        { ImageHash = sha.ComputeHash image }
+
+        {
+            ImageHash = sha.ComputeHash image
+            TrackedInputs = trackedInputs
+        }
 
     /// Compiles the project, then reads the build output that the compile must match.
     let readBuild (projectSnapshot: FSharpProjectSnapshot) opName (outputPath: string option) action =
@@ -198,6 +278,8 @@ type FSharpHotReloadSession
                 elif not (File.Exists outputPath) then
                     return Error(FSharpHotReloadError.DeltaEmissionFailed $"Output assembly '{outputPath}' was not found. {action}")
                 else
+                    do! FSharpHotReloadFileSystem.waitForStableFile outputPath
+
                     match FSharpHotReloadFileSystem.tryReadAllBytes File.ReadAllBytes outputPath with
                     | None -> return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to read the output assembly '{outputPath}'.")
                     | Some image ->
@@ -236,6 +318,9 @@ type FSharpHotReloadSession
                 outputPath
                 |> Option.orElseWith (fun () -> resolveOutputPath key projectSnapshot)
 
+            // An input edited during the capture must count as changed at the next emit.
+            let trackedInputs = computeTrackedInputs projectSnapshot
+
             match! readBuild projectSnapshot opName resolvedOutputPath "Build the project before starting a hot reload session." with
             | Error error -> return Error error
             | Ok(path, _, files, image, pdb) ->
@@ -251,7 +336,7 @@ type FSharpHotReloadSession
                         {
                             Baseline = baseline
                             ImplementationFiles = files
-                            Output = observe image
+                            Output = observe image trackedInputs
                         }
 
                     // AddProject completes asynchronously. Dispose must not race the registration.
@@ -291,6 +376,7 @@ type FSharpHotReloadSession
                     |]
 
             let key = projectKeyOfSnapshot projectSnapshot
+            let trackedInputs = computeTrackedInputs projectSnapshot
 
             match!
                 readBuild
@@ -304,7 +390,7 @@ type FSharpHotReloadSession
                 match store.TryGetSession key with
                 | ValueNone -> return Error FSharpHotReloadError.NoActiveSession
                 | ValueSome session ->
-                    let observed = observe image
+                    let observed = observe image trackedInputs
 
                     let result =
                         try
