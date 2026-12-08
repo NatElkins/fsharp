@@ -123,9 +123,11 @@ type DeltaChain =
         /// The PropertyMap and EventMap rows that deltas added, by TypeDef row.
         PropertyMaps: Map<int, int>
         EventMaps: Map<int, int>
-        /// The keys of the properties and events that deltas added.
-        AddedProperties: Set<FSharp.Compiler.AbstractIL.DeltaMetadataTypes.PropertyDefinitionKey>
-        AddedEvents: Set<FSharp.Compiler.AbstractIL.DeltaMetadataTypes.EventDefinitionKey>
+        /// The declaring type, name and index parameter types of each property that deltas added,
+        /// which tell two properties apart.
+        AddedProperties: Set<string * string * ILType list>
+        /// The declaring type and name of each event that deltas added.
+        AddedEvents: Set<string * string>
         /// The last code of each method whose code a delta changed, by method token, as
         /// IlxDeltaEmitter compares bodies.
         ChangedCode: Map<int, byte[]>
