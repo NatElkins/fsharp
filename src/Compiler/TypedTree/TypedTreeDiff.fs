@@ -919,6 +919,9 @@ type private ClassFields =
         Layout: string
         /// Each instance field, as the representation describes it.
         Fields: struct (string * SymbolId) list
+        /// The names that the primary constructor binds: its parameters and the values in its body.
+        /// A member that starts to read one of them makes it a field.
+        ConstructorValues: Set<string>
     }
 
 type private EntitySnapshot =
@@ -1086,13 +1089,39 @@ let private tryExtensionReceiverName (var: Val) expr =
         receiverName expr
     | _ -> ValueNone
 
+/// The names that the primary constructor of each class binds, by the stamp of the class: the
+/// parameters of its lambdas, and the values in its body.
+let private constructorValues (bindings: ModuleOrNamespaceBinding list) =
+    let folder =
+        { ExprFolder0 with
+            valBindingSiteIntercept = fun names (_, var: Val) -> Set.add var.LogicalName names
+        }
+
+    let rec collect names expr =
+        match stripDebugPoints expr with
+        | Expr.TyLambda(_, _, body, _, _) -> collect names body
+        | Expr.Lambda(_, _, _, parameters, body, _, _) ->
+            collect
+                (parameters
+                 |> List.fold (fun names (var: Val) -> Set.add var.LogicalName names) names)
+                body
+        | body -> FoldExpr folder names body
+
+    bindings
+    |> List.choose (fun binding ->
+        match binding with
+        | ModuleOrNamespaceBinding.Binding(TBind(var, expr, _)) when var.IsIncrClassConstructor && var.IsMember ->
+            Some(var.MemberApparentEntity.Stamp, collect Set.empty expr)
+        | _ -> None)
+    |> Map.ofList
+
 let rec private snapshotModuleBinding g denv (path: string list) (snapshots: FileSnapshot) binding =
     match binding with
     | ModuleOrNamespaceBinding.Binding b -> addBinding path (snapshotBinding g denv path b) snapshots
     | ModuleOrNamespaceBinding.Module(moduleEntity, contents) ->
         let snapshots =
             if moduleEntity.IsModule then
-                let snapshot = snapshotTycon denv path moduleEntity
+                let snapshot = snapshotTycon denv path Set.empty moduleEntity
 
                 // A module and a type can share a name within one scope.
                 { snapshots with
@@ -1108,10 +1137,14 @@ and private snapshotModuleContents g denv path snapshots contents =
     | ModuleOrNamespaceContents.TMDefs defs -> (snapshots, defs) ||> List.fold (snapshotModuleContents g denv path)
     | ModuleOrNamespaceContents.TMDefLet(binding, _) -> addBinding path (snapshotBinding g denv path binding) snapshots
     | ModuleOrNamespaceContents.TMDefRec(_, _, tycons, moduleBindings, _) ->
+        let constructorValues = constructorValues moduleBindings
+
         let entitiesWithTypes =
             (snapshots.Entities, tycons)
             ||> List.fold (fun acc tycon ->
-                let snapshot = snapshotTycon denv path tycon
+                let values = constructorValues.TryFind tycon.Stamp |> Option.defaultValue Set.empty
+
+                let snapshot = snapshotTycon denv path values tycon
                 Map.add (entityKey snapshot) snapshot acc)
 
         List.fold
@@ -1212,7 +1245,7 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
         ContainingEntity = containingEntity
     }
 
-and private snapshotTycon denv path (tycon: Tycon) =
+and private snapshotTycon denv path (constructorValues: Set<string>) (tycon: Tycon) =
     let fieldText (field: RecdField) =
         let sb = StringBuilder()
 
@@ -1266,6 +1299,10 @@ and private snapshotTycon denv path (tycon: Tycon) =
 
         sb.Append("|attributes:").Append(tycon.Attribs |> Seq.map (attribIdentity denv) |> identityNode "attributes")
         |> ignore
+
+        // A self identifier on the constructor adds a field that every instance member checks.
+        if tycon.HasSelfReferentialConstructor then
+            sb.Append("|self-referential-constructor") |> ignore
 
         // Abstract slots have no body binding, so the entity owns their complete metadata identity.
         tycon.MembersOfFSharpTyconSorted
@@ -1414,6 +1451,7 @@ and private snapshotTycon denv path (tycon: Tycon) =
 
                                     struct (fieldText field, symbol)
                         ]
+                    ConstructorValues = constructorValues
                 }
         | _ -> ValueNone
 
@@ -1679,6 +1717,23 @@ let private addedInstanceFields (baseline: EntitySnapshot) (updated: EntitySnaps
             ValueNone
     | _ -> ValueNone
 
+/// The constructor value that an added field holds, when the primary constructor of the baseline
+/// class binds it already. The compiler names a field after its value, with a suffix after '@' when
+/// that name is taken.
+let private capturedConstructorValue (baseline: EntitySnapshot) (field: SymbolId) =
+    match baseline.ClassFields with
+    | ValueSome baselineClass when field.IsSynthesized ->
+        let value =
+            match field.LogicalName.IndexOf '@' with
+            | -1 -> field.LogicalName
+            | index -> field.LogicalName.Substring(0, index)
+
+        if baselineClass.ConstructorValues.Contains value then
+            ValueSome value
+        else
+            ValueNone
+    | _ -> ValueNone
+
 let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Map<string, EntitySnapshot>) =
     let rude = ResizeArray<RudeEdit>()
 
@@ -1689,12 +1744,22 @@ let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Ma
                 match addedInstanceFields baselineEntity updatedEntity with
                 | ValueSome added ->
                     for symbol in added do
-                        rude.Add
-                            {
-                                Symbol = Some symbol
-                                Kind = RudeEditKind.DeclarationAdded
-                                Message = "An instance field was added to an existing class."
-                            }
+                        rude.Add(
+                            match capturedConstructorValue baselineEntity symbol with
+                            | ValueSome value ->
+                                {
+                                    Symbol = Some symbol
+                                    Kind = RudeEditKind.TypeLayoutChange
+                                    Message =
+                                        $"The constructor already binds '{value}'. Instances built before the edit have the value, but not the field that a member now reads."
+                                }
+                            | ValueNone ->
+                                {
+                                    Symbol = Some symbol
+                                    Kind = RudeEditKind.DeclarationAdded
+                                    Message = "An instance field was added to an existing class."
+                                }
+                        )
                 | ValueNone ->
                     rude.Add
                         {

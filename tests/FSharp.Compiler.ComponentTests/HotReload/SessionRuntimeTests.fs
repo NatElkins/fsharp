@@ -601,6 +601,35 @@ let ``An added auto property applies with its backing field and the attribute of
     Assert.Equal("count", description.Description)
 #endif
 
+let private greeterSource (selfIdentifier: string) (greetBody: string) =
+    $"\nmodule Sample.Capture\n\ntype Greeter(name: string){selfIdentifier} =\n    let greeting = \"Hello\"\n    member _.Greet() = {greetBody}\n"
+
+/// A member that starts to read a constructor parameter or a class let makes it a field, and a self
+/// identifier adds a field that every member checks. An instance built before the edit lacks the
+/// value of such a field. TypedTreeDiffTests checks the reason for each.
+[<Theory>]
+[<InlineData("", "\"Hi \" + name")>]
+[<InlineData("", "greeting + \"!\"")>]
+[<InlineData(" as this", "\"Hi\"")>]
+let ``An edit that turns a value of a running instance into a field is refused, and a retry without it applies`` (selfIdentifier: string, greetBody: string) =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "CapturedValue", greeterSource "" "\"Hi\"")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddInstanceFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let greeter = assembly.GetType("Sample.Capture+Greeter")
+    let existing = Activator.CreateInstance(greeter, [| box "Ada" |])
+    let greet () = greeter.GetMethod("Greet").Invoke(existing, [||]) :?> string
+
+    let refusal = project.Edit(session, greeterSource selfIdentifier greetBody) |> expectRestart
+    Assert.Contains("Changing the representation of 'Sample.Capture.Greeter", refusal)
+    Assert.Equal("Hi", greet ())
+    apply assembly (project.Edit(session, greeterSource "" "\"Hey\"") |> expectDelta)
+    Assert.Equal("Hey", greet ())
+#endif
+
 let private holderSource (field: string) (readBody: string) =
     $"\nmodule Sample.Slots\n\ntype Holder() =\n{field}\n    member this.Read() = {readBody}\n"
 

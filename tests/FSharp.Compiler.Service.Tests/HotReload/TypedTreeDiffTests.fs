@@ -282,6 +282,27 @@ type TypedTreeDiffTests() =
         Assert.Empty(changed.SemanticEdits)
         Assert.Contains(changed.RudeEdits, fun edit -> string edit.Kind = expectedKind)
 
+    /// The edits also update the constructor and the member, so they are not restart-only.
+    [<Theory>]
+    [<InlineData("type C(name: string) =\n    member _.M() = \"\"", "type C(name: string) =\n    member _.M() = name", "binds 'name'")>]
+    [<InlineData("type C() =\n    let start = 5\n    member _.M() = 1", "type C() =\n    let start = 5\n    member _.M() = start", "binds 'start'")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() as this =\n    member _.M() = 1", "self-referential-constructor")>]
+    member _.``a field for a value that instances already hold, or for a self identifier, changes the layout``
+        (before: string, after: string, reason: string)
+        =
+        use harness = new DiffTestHarness()
+
+        let compile declaration =
+            harness.Rewrite("module Library\nlet unchanged () = ()\n" + declaration + "\n")
+            harness.Compile()
+
+        let changed = harness.Diff (compile before) (compile after)
+
+        Assert.Contains(
+            changed.RudeEdits,
+            fun edit -> edit.Kind = RudeEditKind.TypeLayoutChange && edit.Message.Contains(reason, StringComparison.Ordinal)
+        )
+
     [<Theory>]
     [<InlineData("let f () = 1", "[<System.ComponentModel.Description(\"a\")>]\nlet f () = 1", "f")>]
     [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<System.Obsolete(\"b\")>]\n    member _.M() = 1", "M")>]
@@ -301,6 +322,7 @@ type TypedTreeDiffTests() =
     [<Theory>]
     [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1", "Field", "Slot")>]
     [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let mutable total = 1\n    member _.M() = total", "Field", "total")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let start = 5\n    member _.M() = start", "Field", "start")>]
     [<InlineData("", "let mutable total = 41", "Value", "total")>]
     [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2", "Value", "second")>]
     [<InlineData("do printfn \"a\"\nlet mutable first = 1",
