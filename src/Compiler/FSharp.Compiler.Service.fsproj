@@ -499,7 +499,9 @@
     <Compile Include="HotReload\BuildOutput.fs" />
     <Compile Include="HotReload\MemberSignatures.fs" />
     <Compile Include="HotReload\DeltaBuilder.fs" />
+    <Compile Include="HotReload\TrackedInputs.fs" />
     <Compile Include="HotReload\HotReloadState.fs" />
+    <Compile Include="HotReload\HotReloadCapabilities.fs" />
     <Compile Include="HotReload\RudeEditDiagnostics.fs" />
     <Compile Include="HotReload\SessionDelta.fs" />
     <Compile Include="Driver\FxResolver.fsi" />

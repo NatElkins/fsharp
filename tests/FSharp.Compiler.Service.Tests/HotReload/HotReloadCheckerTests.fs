@@ -13,6 +13,7 @@ open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.CodeAnalysis.ProjectSnapshot
 open FSharp.Compiler.CodeAnalysis.Workspace
 open FSharp.Compiler.Diagnostics
+open FSharp.Compiler.HotReload
 open FSharp.Compiler.Text
 open FSharp.Test
 open FSharp.Test.Utilities
@@ -95,6 +96,16 @@ type Type =
             failwithf "Compilation failed: %A" (errs |> Array.map (fun d -> d.Message))
 
 
+    let private withExecutableTarget (projectOptions: FSharpProjectOptions) =
+        { projectOptions with
+            OtherOptions =
+                projectOptions.OtherOptions
+                |> Array.map (fun opt ->
+                    if String.Equals(opt, "--target:library", StringComparison.OrdinalIgnoreCase) then
+                        "--target:exe"
+                    else
+                        opt) }
+
     let private withTrackedResourceInput (projectOptions: FSharpProjectOptions) (resourcePath: string) =
         { projectOptions with
             OtherOptions =
@@ -140,6 +151,58 @@ type Type =
                 dllPath
                 available)
 
+
+    /// The type names of a method signature, so that overloads have distinct names.
+    type private SignatureNames(reader: MetadataReader) =
+        interface ISignatureTypeProvider<string, obj> with
+            member _.GetPrimitiveType code = string code
+            member _.GetTypeFromDefinition(_, handle, _) = reader.GetString(reader.GetTypeDefinition(handle).Name)
+            member _.GetTypeFromReference(_, handle, _) = reader.GetString(reader.GetTypeReference(handle).Name)
+            member _.GetTypeFromSpecification(_, _, _, _) = "<spec>"
+            member _.GetSZArrayType element = element + "[]"
+            member _.GetArrayType(element, _) = element + "[,]"
+            member _.GetByReferenceType element = element + "&"
+            member _.GetPointerType element = element + "*"
+            member _.GetGenericInstantiation(generic, arguments) = $"""{generic}<{String.Join(", ", arguments)}>"""
+            member _.GetGenericTypeParameter(_, index) = $"!{index}"
+            member _.GetGenericMethodParameter(_, index) = $"!!{index}"
+            member _.GetFunctionPointerType _ = "<fnptr>"
+            member _.GetModifiedType(_, unmodified, _) = unmodified
+            member _.GetPinnedType element = element
+
+    /// Names the methods of the image at dllPath as Type::Name`arity(parameter types). Delta tokens
+    /// use the baseline numbering, so read it before the edit.
+    let private methodDisplays (dllPath: string) =
+        use peReader = new PEReader(File.OpenRead dllPath)
+        let reader = peReader.GetMetadataReader()
+        let names = SignatureNames(reader)
+
+        let displays =
+            reader.MethodDefinitions
+            |> Seq.map (fun handle ->
+                let methodDef = reader.GetMethodDefinition handle
+                let typeName = reader.GetString(reader.GetTypeDefinition(methodDef.GetDeclaringType()).Name)
+                let signature = methodDef.DecodeSignature(names, null)
+
+                MetadataTokens.GetToken(EntityHandle.op_Implicit handle),
+                $"""{typeName}::{reader.GetString methodDef.Name}`{signature.GenericParameterCount}({String.Join(", ", signature.ParameterTypes)})""")
+            |> Map.ofSeq
+
+        fun (token: int) ->
+            displays
+            |> Map.tryFind token
+            |> Option.defaultWith (fun () -> $"<unknown:0x{token:X8}>")
+
+    [<Fact>]
+    let ``HotReloadCapabilities expose supported flags`` () =
+        let checker = createChecker ()
+        let capabilities = checker.HotReloadCapabilities
+
+        Assert.True(capabilities.SupportsIl, "Expected IL support flag to be set")
+        Assert.True(capabilities.SupportsMetadata, "Expected metadata support flag to be set")
+        Assert.True(capabilities.SupportsPortablePdb, "Expected portable PDB support flag to be set")
+        Assert.True(capabilities.SupportsMultipleGenerations, "Expected multi-generation flag to be set")
+        Assert.False(capabilities.SupportsRuntimeApply, "Runtime apply capability should require explicit opt-in")
 
     [<Fact>]
     let ``Workspace project snapshots drive hot reload session lifecycle`` () =
@@ -194,6 +257,126 @@ type Type =
         try
             Directory.Delete(projectDir, true)
         with _ -> ()
+
+    [<Fact>]
+    let ``Session refuses delta when tracked dependency input changes without rebuild`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-tracked-input-stale", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let resourcePath = Path.Combine(projectDir, "payload.xaml")
+
+        File.WriteAllText(fsPath, baselineSource)
+        File.WriteAllText(resourcePath, "<Page><TextBlock Text=\"v1\" /></Page>")
+
+        try
+            let checker = createChecker ()
+
+            let projectOptions =
+                prepareProjectOptions checker fsPath dllPath baselineSource |> withTrackedResourceInput <| resourcePath
+
+            checker.InvalidateAll()
+            compileProject checker projectOptions
+
+            use session = checker.CreateHotReloadSession()
+
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok () -> ()
+
+            // Edit the tracked resource WITHOUT rebuilding: the session must detect that the
+            // output assembly is stale relative to the tracked input instead of silently
+            // emitting a delta that misses the change.
+            File.WriteAllText(resourcePath, "<Page><TextBlock Text=\"v2\" /></Page>")
+            File.SetLastWriteTimeUtc(resourcePath, DateTime.UtcNow.AddSeconds(3.0))
+
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error(FSharpHotReloadError.DeltaEmissionFailed message) ->
+                Assert.Contains("stale build output", message, StringComparison.OrdinalIgnoreCase)
+            | Error other -> failwithf "Expected DeltaEmissionFailed for changed tracked input, got %A" other
+            | Ok _ -> failwith "Expected tracked input change without rebuild to reject delta emission."
+
+            // Once the project is rebuilt (here together with a source edit), emission succeeds.
+            File.WriteAllText(fsPath, updatedSource)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compileProject checker projectOptions
+
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "EmitDelta failed after rebuild: %A" error
+            | Ok delta ->
+                Assert.NotEmpty(delta.Metadata)
+                Assert.NotEmpty(delta.IL)
+        finally
+            try
+                Directory.Delete(projectDir, true)
+            with _ -> ()
+
+    [<Theory>]
+    [<InlineData("-o")>]
+    [<InlineData("--out")>]
+    let ``Session tracked inputs ignore split output option paths`` (outputSwitch: string) =
+        let projectDir =
+            Path.Combine(Path.GetTempPath(), "fcs-hotreload-split-output-tracking", Guid.NewGuid().ToString("N"))
+
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        let projectPath = Path.Combine(projectDir, "Library.fsproj")
+        let resourcePath = Path.Combine(projectDir, "payload.xaml")
+        let secondResourcePath = Path.Combine(projectDir, "second.xaml")
+
+        File.WriteAllText(resourcePath, "<Page><TextBlock Text=\"v1\" /></Page>")
+        File.WriteAllBytes(dllPath, [| 0uy |])
+        File.WriteAllText(secondResourcePath, "second")
+
+        try
+            let options =
+                [|
+                    "--target:library"
+                    outputSwitch
+                    dllPath
+                    $"--resource:{resourcePath},HotReloadPayload"
+                    $"--resource:{secondResourcePath},SecondPayload"
+                    $"--resource:{resourcePath},DuplicatePayload"
+                    "--out"
+                |]
+
+            let pathEquals left right =
+                String.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.Ordinal)
+
+            let baselineTrackedInputs = TrackedInputs.compute projectPath options
+
+            Assert.Equal<string list>(
+                [ resourcePath; secondResourcePath ],
+                baselineTrackedInputs |> List.map _.Path)
+
+            let trackedResource =
+                baselineTrackedInputs
+                |> List.tryFind (fun input -> pathEquals input.Path resourcePath)
+                |> Option.defaultWith (fun () -> failwith "Expected tracked resource input to be present.")
+
+            Assert.True(
+                baselineTrackedInputs
+                |> List.forall (fun input -> not (pathEquals input.Path dllPath)),
+                $"Output path '{dllPath}' should not be tracked for split option '{outputSwitch}'.")
+
+            // Touching the output assembly must not change the tracked-input state...
+            File.SetLastWriteTime(dllPath, trackedResource.LastModified.AddSeconds(1.0))
+            Assert.Equal<TrackedInputs.TrackedInput list>(baselineTrackedInputs, TrackedInputs.compute projectPath options)
+
+            // ...while touching the tracked resource must.
+            File.WriteAllText(resourcePath, "<Page><TextBlock Text=\"v2\" /></Page>")
+            File.SetLastWriteTime(resourcePath, trackedResource.LastModified.AddSeconds(2.0))
+
+            Assert.True(
+                TrackedInputs.compute projectPath options <> baselineTrackedInputs,
+                "Expected tracked resource changes to update the tracked-input state."
+            )
+        finally
+            try
+                Directory.Delete(projectDir, true)
+            with _ -> ()
 
     [<Fact>]
     let ``EmitDelta rejects stale output assembly`` () =
@@ -289,6 +472,182 @@ type Type =
             match emit () with
             | Ok delta -> Assert.Contains(getValueToken, delta.UpdatedMethods)
             | Error error -> failwithf "EmitDelta failed after rebuild: %A" error
+        finally
+            try
+                Directory.Delete(projectDir, true)
+            with _ -> ()
+
+    let private moduleFunctionSource (generation: int) =
+        $"""
+module LoopDemo
+
+let message () = "generation {generation}"
+
+[<EntryPoint>]
+let main _ =
+    while true do
+        printfn "%%s" (message ())
+        System.Threading.Thread.Sleep(2000)
+
+    0
+"""
+
+    let private propertyGetterSource (generation: int) =
+        $"""
+module LoopProperties
+
+type Greeter() =
+    member _.Message = "generation {generation}"
+
+let greeter = Greeter()
+
+[<EntryPoint>]
+let main _ =
+    while true do
+        printfn "%%s" greeter.Message
+        System.Threading.Thread.Sleep(2000)
+
+    0
+"""
+
+    let private overloadByAritySource (generation: int) =
+        $"""
+module OverloadDemo
+
+type Calculator() =
+    member _.Compute(value: int) = value + 1
+    member _.Compute(value: int, extra: int) = value + extra + {generation}
+"""
+
+    let private overloadByParameterTypeSource (generation: int) =
+        $"""
+module OverloadTypeDemo
+
+type Calculator() =
+    member _.Compute(value: int) = value + 1
+    member _.Compute(value: string) = value.Length + {generation}
+"""
+
+    let private overloadByTypeParameterSource (generation: int) =
+        $"""
+module GenericOverloadDemo
+
+type Calculator<'T>() =
+    member _.Compute(value: 'T) = sprintf "generation {generation}:%%A" value
+    member _.Compute(value: string) = "string:" + value
+"""
+
+    let private overloadByGenericAritySource (generation: int) =
+        $"""
+module GenericArityOverloadDemo
+
+type Calculator() =
+    member _.Compute(value: int) = value + 1
+    member _.Compute<'T>(value: int) = value + typeof<'T>.Name.Length + {generation}
+"""
+
+    /// The source of a project at a generation, whether it builds an executable, the runtime
+    /// capabilities the edit needs, and the methods that the edit to the next generation updates.
+    type private BodyEditCase =
+        {
+            Source: int -> string
+            IsExecutable: bool
+            Capabilities: string list
+            Updated: string list
+        }
+
+    let private bodyEditCase (case: string) =
+        match case with
+        | "module function" ->
+            {
+                Source = moduleFunctionSource
+                IsExecutable = true
+                Capabilities = []
+                Updated = [ "LoopDemo::message`0()" ]
+            }
+        | "property getter" ->
+            {
+                Source = propertyGetterSource
+                IsExecutable = true
+                Capabilities = []
+                Updated = [ "Greeter::get_Message`0()" ]
+            }
+        | "overload by arity" ->
+            {
+                Source = overloadByAritySource
+                IsExecutable = false
+                Capabilities = []
+                Updated = [ "Calculator::Compute`0(Int32, Int32)" ]
+            }
+        | "overload by parameter type" ->
+            {
+                Source = overloadByParameterTypeSource
+                IsExecutable = false
+                Capabilities = []
+                Updated = [ "Calculator::Compute`0(String)" ]
+            }
+        // Body-editing a member of a generic type or a generic method requires GenericUpdateMethod (Roslyn parity).
+        | "overload by type parameter" ->
+            {
+                Source = overloadByTypeParameterSource
+                IsExecutable = false
+                Capabilities = [ "GenericUpdateMethod" ]
+                Updated = [ "Calculator`1::Compute`0(!0)" ]
+            }
+        | "overload by generic arity" ->
+            {
+                Source = overloadByGenericAritySource
+                IsExecutable = false
+                Capabilities = [ "GenericUpdateMethod" ]
+                Updated = [ "Calculator::Compute`1(Int32)" ]
+            }
+        | _ -> failwith $"Unknown case '{case}'."
+
+    [<Theory>]
+    [<InlineData("module function")>]
+    [<InlineData("property getter")>]
+    [<InlineData("overload by arity")>]
+    [<InlineData("overload by parameter type")>]
+    [<InlineData("overload by type parameter")>]
+    [<InlineData("overload by generic arity")>]
+    let ``A body edit updates only the method it changes`` (case: string) =
+        let case = bodyEditCase case
+        let source = case.Source
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-body-edit", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+
+        try
+            File.WriteAllText(fsPath, source 1)
+
+            let checker = createChecker ()
+            let libraryOptions = prepareProjectOptions checker fsPath dllPath (source 1)
+
+            let projectOptions =
+                if case.IsExecutable then
+                    withExecutableTarget libraryOptions
+                else
+                    libraryOptions
+
+            checker.InvalidateAll()
+            compileProject checker projectOptions
+
+            use session = checker.CreateHotReloadSession([ yield "Baseline"; yield! case.Capabilities ])
+
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok () -> ()
+
+            let displayOf = methodDisplays dllPath
+            File.WriteAllText(fsPath, source 2)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compileProject checker projectOptions
+
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "EmitDelta failed: %A" error
+            | Ok delta -> Assert.Equal<string list>(case.Updated, delta.UpdatedMethods |> List.map displayOf)
         finally
             try
                 Directory.Delete(projectDir, true)

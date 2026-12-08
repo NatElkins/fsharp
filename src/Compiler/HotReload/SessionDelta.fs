@@ -173,7 +173,11 @@ let emit
     | None, [] ->
         match resolveUpdatedMethods committed.Baseline.Definitions signatureOf diff.SemanticEdits with
         | Error messages -> refuse (messages |> List.map RudeEditDiagnostics.unsupported)
-        | Ok updatedMethods when not updatedMethods.IsEmpty && observed.ImageHash = committed.Output.ImageHash ->
+        | Ok updatedMethods when
+            (not updatedMethods.IsEmpty
+             || observed.TrackedInputs <> committed.Output.TrackedInputs)
+            && observed.ImageHash = committed.Output.ImageHash
+            ->
             Error HotReloadError.StaleOutput
         | Ok _ when moduleLevelAttributes committed.Baseline.Image <> moduleLevelAttributes image ->
             refuse
