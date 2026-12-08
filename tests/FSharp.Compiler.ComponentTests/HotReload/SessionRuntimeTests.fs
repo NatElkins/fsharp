@@ -1,0 +1,314 @@
+// Copyright (c) Microsoft Corporation.  All Rights Reserved.  See License.txt in the project root for license information.
+
+/// Hot reload sessions over ordinary builds. The runtime cases apply each update to a running
+/// assembly through MetadataUpdater.
+module HotReload.SessionRuntimeTests
+
+open System
+open System.IO
+open System.Reflection
+open System.Runtime.Loader
+open Xunit
+
+open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.CodeAnalysis.ProjectSnapshot
+open FSharp.Compiler.Diagnostics
+open FSharp.Compiler.Text
+open FSharp.Test
+open FSharp.Test.Compiler
+
+#if NETCOREAPP
+open System.Reflection.Metadata
+
+let private requireRuntimeUpdates () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+
+let private apply (assembly: Assembly) (delta: FSharpHotReloadDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+#endif
+
+/// A library project built by the command-line compiler, as an SDK build does it.
+type private Project(checker: FSharpChecker, directory: string, name: string, source: string) =
+    let sourcePath = Path.Combine(directory, $"{name}.fs")
+    let outputPath = Path.Combine(directory, $"{name}.dll")
+
+    do File.WriteAllText(sourcePath, source)
+
+    let scriptOptions, _ =
+        checker.GetProjectOptionsFromScript(
+            sourcePath,
+            SourceText.ofString source,
+            assumeDotNetFramework = false,
+            useSdkRefs = true,
+            useFsiAuxLib = false
+        )
+        |> Async.RunSynchronously
+
+    let mutable references: string list = []
+
+    let options () =
+        { scriptOptions with
+            SourceFiles = [| sourcePath |]
+            OtherOptions =
+                [|
+                    yield! [| "--target:library"; "--langversion:preview"; "--optimize-"; "--debug:portable"; "--deterministic"; $"--out:{outputPath}" |]
+                    for reference in references do
+                        yield $"-r:{reference}"
+                    yield! scriptOptions.OtherOptions
+                |]
+        }
+
+    /// The assemblies that the next build references besides the framework.
+    member _.References
+        with get () = references
+        and set value = references <- value
+
+    member _.Snapshot =
+        FSharpProjectSnapshot.FromOptions(options (), DocumentSource.FileSystem)
+        |> Async.RunSynchronously
+
+    member _.Build() =
+        let options = options ()
+
+        let diagnostics, _ =
+            checker.Compile(Array.concat [ [| "fsc.exe" |]; options.OtherOptions; options.SourceFiles ])
+            |> Async.RunSynchronously
+
+        match diagnostics |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error) with
+        | [||] -> ()
+        | errors -> failwithf "Compilation failed: %A" (errors |> Array.map _.Message)
+
+    /// Writes the source, builds it, and emits it as an update of the session.
+    member this.Edit(session: FSharpHotReloadSession, source: string) =
+        File.WriteAllText(sourcePath, source)
+        checker.NotifyFileChanged(sourcePath, options ()) |> Async.RunSynchronously
+        this.Build()
+        session.EmitDelta(this.Snapshot) |> Async.RunSynchronously
+
+    /// Copies the build output to a path that later builds do not replace, and loads it in its own
+    /// context, so builds of one assembly name can run side by side.
+    member _.LoadRunningCopy() =
+        let runningPath = Path.Combine(directory, "running", Path.GetFileName outputPath)
+        Directory.CreateDirectory(Path.GetDirectoryName runningPath) |> ignore
+        File.Copy(outputPath, runningPath, true)
+        File.Copy(Path.ChangeExtension(outputPath, ".pdb"), Path.ChangeExtension(runningPath, ".pdb"), true)
+        AssemblyLoadContext($"hot-reload-{Guid.NewGuid():N}").LoadFromAssemblyPath runningPath
+
+let private createChecker () =
+    FSharpChecker.Create(keepAssemblyContents = true)
+
+let private startSession (checker: FSharpChecker) (project: Project) =
+    let session = checker.CreateHotReloadSession()
+
+    match session.AddProject(project.Snapshot) |> Async.RunSynchronously with
+    | Ok() -> session
+    | Result.Error error -> failwithf "AddProject failed: %A" error
+
+let private expectDelta result =
+    match result with
+    | Ok(delta: FSharpHotReloadDelta) -> delta
+    | Result.Error error -> failwithf "Expected a delta, got %A" error
+
+let private expectRestart (result: Result<FSharpHotReloadDelta, FSharpHotReloadError>) =
+    match result with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit edits) -> edits |> List.map _.Message |> String.concat Environment.NewLine
+    | other -> failwithf "Expected a restart, got %A" other
+
+let private messageSource (generation: int) =
+    $"""
+namespace Sample
+
+type Type =
+    static member GetMessage() = "Hello from generation {generation}"
+"""
+
+[<FactForNETCOREAPP>]
+let ``Multi-generation user string literals resolve correctly`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "StringLiteralMultiGen", messageSource 0)
+    project.Build()
+    use session = startSession checker project
+
+    let assembly = project.LoadRunningCopy()
+    let getMessage () =
+        assembly.GetType("Sample.Type").GetMethod("GetMessage").Invoke(null, [||]) :?> string
+
+    Assert.Equal("Hello from generation 0", getMessage ())
+
+    let first = project.Edit(session, messageSource 1) |> expectDelta
+    apply assembly first
+    session.Commit()
+    Assert.Equal("Hello from generation 1", getMessage ())
+
+    // The host does not apply this update. The retry must chain from the applied generation, or
+    // its user strings would sit at heap offsets that the runtime does not have.
+    let discarded = project.Edit(session, messageSource 2) |> expectDelta
+    session.Discard()
+    Assert.Equal(first.GenerationId, discarded.BaseGenerationId)
+    Assert.Equal("Hello from generation 1", getMessage ())
+
+    let retried = session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta
+    Assert.Equal(first.GenerationId, retried.BaseGenerationId)
+    apply assembly retried
+    session.Commit()
+    Assert.Equal("Hello from generation 2", getMessage ())
+
+    let third = project.Edit(session, messageSource 3) |> expectDelta
+    Assert.Equal(retried.GenerationId, third.BaseGenerationId)
+    apply assembly third
+    session.Commit()
+    Assert.Equal("Hello from generation 3", getMessage ())
+#endif
+
+[<Fact>]
+let ``Disk-started flag-off session rejects pipeline stage added before existing closures`` () =
+    // A plain build names closures by line and by their order in the file. A stage inserted before
+    // the others renames every later closure, so the running image cannot identify them.
+    let source (firstStage: string) (extraStage: string) =
+        $"""
+module Sample.PipeChain
+
+let transform (input: int list) =
+    input{extraStage}
+    |> List.map (fun r -> {firstStage})
+    |> List.filter (fun r -> r > 0)
+    |> List.map (fun r -> r * 2)
+
+let probe () = List.sum (transform [ 1; 2; 3 ])
+"""
+
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "PipeReject", source "r + 1" "")
+    project.Build()
+    use session = startSession checker project
+
+    let message =
+        project.Edit(session, source "r + 1" "\n    |> List.map (fun r -> r - 1)")
+        |> expectRestart
+
+    Assert.Contains("compiled without hot reload names", message)
+    Assert.Contains("'transform' in 'Sample.PipeChain'", message)
+
+    // The refusal staged nothing: an edit inside an existing stage applies.
+    let delta = project.Edit(session, source "r + 3" "") |> expectDelta
+    Assert.NotEmpty(delta.UpdatedMethods)
+
+/// Handlers whose results show which closure body runs. A `handler2Body` with a new line moves
+/// the closures below it. `probeBody` is the body of the closure in `probe`.
+let private orderedHandlersSource (handler2Body: string) (probeBody: string) =
+    $"""module Sample.Probe
+
+type Handler = int -> string
+
+let handler2 value =
+    {handler2Body}
+
+let endpoints : Handler list =
+    let local prefix value =
+        prefix + string value
+
+    [
+        fun value -> string value
+        local "foo="
+        fun value -> string (value + 1)
+        local "bar="
+    ]
+
+let probe input =
+    endpoints |> List.sumBy (fun endpoint -> {probeBody})
+
+let run () =
+    let e = endpoints
+    String.concat "," [ e.[0] 5; e.[1] 5; e.[2] 5; e.[3] 5 ] + "|" + handler2 1 + "|" + string (probe 7)
+"""
+
+[<FactForNETCOREAPP>]
+let ``A baseline without hot reload names requires a restart when closures move and then applies body edits`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let probeBody = "endpoint input |> String.length"
+    let baselineSource = orderedHandlersSource "string (value + 1)" probeBody
+    let movedSource = orderedHandlersSource "// this line moves the closures below\n    string (value + 2)" probeBody
+    let handlerEditSource = orderedHandlersSource "string (value + 2)" probeBody
+    let closureEditSource = orderedHandlersSource "string (value + 2)" "String.length (endpoint input) + 1"
+
+    let run (assembly: Assembly) =
+        assembly.GetType("Sample.Probe").GetMethod("run").Invoke(null, [||]) :?> string
+
+    // A full build of each source gives the expected result of `run`.
+    let fullBuild (source: string) =
+        let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "NoFlagClosureOrder", source)
+        project.Build()
+        run (project.LoadRunningCopy())
+
+    let expectedBaseline = fullBuild baselineSource
+    let expectedHandlerEdit = fullBuild handlerEditSource
+    let expectedClosureEdit = fullBuild closureEditSource
+    Assert.Equal("5,foo=5,6,bar=5|2|12", expectedBaseline)
+    Assert.Equal("5,foo=5,6,bar=5|3|12", expectedHandlerEdit)
+    Assert.Equal("5,foo=5,6,bar=5|3|16", expectedClosureEdit)
+
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "NoFlagClosureOrder", baselineSource)
+    project.Build()
+    use session = startSession checker project
+    let assembly = project.LoadRunningCopy()
+    Assert.Equal(expectedBaseline, run assembly)
+
+    let applyAndRun (source: string) =
+        let delta = project.Edit(session, source) |> expectDelta
+        apply assembly delta
+        session.Commit()
+        run assembly
+
+    // The new line moves the closures. Their names come from source lines, so the running image
+    // cannot show which closure is which, and the debugger cannot get their new lines: the session
+    // requires a restart.
+    let message = project.Edit(session, movedSource) |> expectRestart
+    Assert.Contains("compiled without hot reload names", message)
+    Assert.Equal(expectedBaseline, run assembly)
+
+    // The session stays usable: an edit that keeps the closure lines applies.
+    Assert.Equal(expectedHandlerEdit, applyAndRun handlerEditSource)
+
+    // An edit inside the closure of `probe` keeps the closure names, so its body updates.
+    Assert.Equal(expectedClosureEdit, applyAndRun closureEditSource)
+#endif
+
+[<Theory>]
+[<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null + {0}")>]
+[<InlineData("let mutable shared: Shared.T = null\nlet getValue () = if isNull shared then {0} else 2")>]
+let ``An edit that uses a definition whose type moved to another assembly is refused and stages nothing`` (declarations: string) =
+    let sharedAssembly name =
+        let output =
+            CSharp "namespace Shared { public class T { } }"
+            |> withName name
+            |> withOutputDirectory (Some(TestFramework.createTemporaryDirectory ()))
+            |> compile
+            |> shouldSucceed
+
+        Option.get output.OutputPath
+
+    let sharedA = sharedAssembly "SharedA"
+    let sharedB = sharedAssembly "SharedB"
+    let source (value: int) =
+        "\nmodule Sample\n\n" + declarations.Replace("{0}", string value) + "\n"
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "MovedScope", source 1)
+    project.References <- [ sharedA ]
+    project.Build()
+    use session = startSession checker project
+
+    // Shared.T now comes from another assembly, so the running signature of a definition that
+    // getValue uses no longer matches the build.
+    project.References <- [ sharedB ]
+    let message = project.Edit(session, source 2) |> expectRestart
+    Assert.Contains("changed its signature", message)
+
+    // Nothing was staged: the same edit against the original assembly applies.
+    project.References <- [ sharedA ]
+    let delta = project.Edit(session, source 2) |> expectDelta
+    Assert.Equal(1, delta.UpdatedMethods.Length)
+    session.Commit()
