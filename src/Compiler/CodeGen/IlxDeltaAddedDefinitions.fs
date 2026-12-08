@@ -227,6 +227,17 @@ type AddedMember =
         Accessors: (MethodSemanticsAttributes * int) list
     }
 
+/// The properties and events that one delta adds, with the PropertyMap and EventMap rows that it
+/// adds for their declaring types, by TypeDef row. A named record, since an anonymous one compiles
+/// to a public type of the assembly.
+type private AddedMembers =
+    {
+        Properties: AddedMember list
+        Events: AddedMember list
+        NewPropertyMaps: Map<int, int>
+        NewEventMaps: Map<int, int>
+    }
+
 /// The CustomAttributeType coded index of an attribute constructor token.
 let customAttributeType constructor =
     if constructor >>> 24 = TableNames.Method.Index then
@@ -613,12 +624,12 @@ type AddedDefinitions
                 | AccessorOwner.Event handle -> Some(EventDefinitionHandle.op_Implicit handle: EntityHandle)
                 | _ -> None)
 
-        {|
+        {
             Properties = properties
             Events = events
             NewPropertyMaps = newPropertyMaps
             NewEventMaps = newEventMaps
-        |}
+        }
 
     let tokens =
         let tokens = Dictionary<int, int>()
