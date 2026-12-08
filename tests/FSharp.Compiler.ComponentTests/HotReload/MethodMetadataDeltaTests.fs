@@ -28,6 +28,7 @@ let private emitBodies (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: 
             Additions = DefinitionAdditions.None
             Image = image.Assembly
             Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
         }
 
 let private emitted result =

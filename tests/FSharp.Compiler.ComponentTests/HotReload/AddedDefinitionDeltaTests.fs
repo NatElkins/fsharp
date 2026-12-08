@@ -44,6 +44,7 @@ let private emit (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image)
                 }
             Image = image.Assembly
             Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
         }
 
 let private emitted baseline image edit =
@@ -1065,6 +1066,7 @@ let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: 
                 }
             Image = image.Assembly
             Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
         }
 
 let private emittedDelta result =
@@ -1191,6 +1193,7 @@ let private addTypes
                 }
             Image = image.Assembly
             Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
         }
 
 let private emitTypeGenerations assemblyName =
@@ -1423,7 +1426,24 @@ let private newTypeNames (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
         |> Seq.filter (baseline.Definitions.Types.ContainsKey >> not)
         |> Seq.toList)
 
-let private addGenerated (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (types: string list) (generated: string list) =
+/// Pairs each named class of the image with the running class of the same name, as a caller that
+/// proved the classes lists them.
+let private sameClasses (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (names: string list) =
+    withImageReader image.Assembly (fun reader ->
+        reader.TypeDefinitions
+        |> Seq.filter (fun handle -> List.contains (HotReloadMetadataIdentity.typeDefinitionName reader handle) names)
+        |> Seq.map (fun handle ->
+            MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit handle: EntityHandle),
+            baseline.Definitions.Types[HotReloadMetadataIdentity.typeDefinitionName reader handle])
+        |> Map.ofSeq)
+
+let private generateWith
+    (proven: Map<int, int>)
+    (baseline: HotReloadBaseline.FSharpEmitBaseline)
+    (image: Image)
+    (types: string list)
+    (generated: string list)
+    =
     emitMethodBodyDelta
         {
             Baseline = baseline
@@ -1437,7 +1457,10 @@ let private addGenerated (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
                 }
             Image = image.Assembly
             Pdb = Some image.Pdb
+            ProvenClosureClasses = proven
         }
+
+let private addGenerated = generateWith Map.empty
 
 let private emitClosureGenerations assemblyName =
     let original = compileImage assemblyName (closureSource "    1")
@@ -1445,8 +1468,13 @@ let private emitClosureGenerations assemblyName =
     let firstImage = compileImage assemblyName (closureSource (closureRun "value + offset"))
     let first = addGenerated baseline firstImage [] (newTypeNames baseline firstImage) |> emittedDelta
 
+    let secondImage =
+        compileImage assemblyName (closureSource (closureRun "value + offset + 1"))
+
+    // run changed in generation 1, so only the caller can show that each instance of the class
+    // comes from the lambda that the class holds now.
     let second =
-        addGenerated first.NextBaseline (compileImage assemblyName (closureSource (closureRun "value + offset + 1"))) [] []
+        generateWith (sameClasses first.NextBaseline secondImage (newTypeNames baseline firstImage)) first.NextBaseline secondImage [] []
         |> emittedDelta
 
     {
@@ -1503,6 +1531,25 @@ let ``A closure class that an earlier delta added updates in place`` () =
     Assert.Contains(update TableNames.Method invoke, log2)
     Assert.Contains(typeDefToken closureRow, generations.Second.UpdatedTypeTokens)
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
+
+[<Fact>]
+let ``A closure class that an earlier delta added changes only with the caller's proof`` () =
+    let generations = emitClosureGenerations "AddedClosureProof"
+    let next = generations.First.NextBaseline
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+
+    let changed =
+        compileImage "AddedClosureProof" (closureSource (closureRun "value + offset + 1"))
+
+    Assert.Equal(Result.Error(BodyEditRefusal.AmbiguousClosureIdentity [ closure ]), addGenerated next changed [] [])
+
+    // The chain holds the code that generation 1 added, so the same code is no change and needs
+    // no proof.
+    let unchanged = addGenerated next generations.FirstImage [] [] |> emittedDelta
+
+    for KeyValue(key, token) in next.Definitions.Methods do
+        if key.DeclaringType = closure then
+            Assert.False(unchanged.NextBaseline.Chain.ChangedCode.ContainsKey token, $"{key.Name} changed")
 
 [<Fact>]
 let ``A closure class that an earlier delta added cannot change its shape`` () =
@@ -1815,6 +1862,7 @@ let private emitModuleGenerations assemblyName =
                 Additions = additions
                 Image = image.Assembly
                 Pdb = Some image.Pdb
+                ProvenClosureClasses = Map.empty
             }
         |> emittedDelta
 

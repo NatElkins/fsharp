@@ -90,6 +90,9 @@ type AddedMethodDefinition =
         /// The attributes, name and constraint tokens, in the running module's token space, of each
         /// generic parameter.
         GenericParameters: (System.Reflection.GenericParameterAttributes * string * int list) list
+        /// The code that the delta added, as IlxDeltaEmitter compares bodies. A later delta that
+        /// changes the method compares with it until DeltaChain.ChangedCode holds the method.
+        Code: byte[]
     }
 
 /// The deltas applied on top of the original image. The names follow Roslyn's EmitBaseline:
@@ -131,6 +134,9 @@ type DeltaChain =
         /// The names that deltas gave parameters of methods that the original image holds, by
         /// Param row.
         ParameterNames: Map<int, string>
+        /// The last code of each method whose code a delta changed, by method token, as
+        /// IlxDeltaEmitter compares bodies. Such a method can have run with more than one body.
+        ChangedCode: Map<int, byte[]>
     }
 
 let emptyDeltaChain =
@@ -154,6 +160,7 @@ let emptyDeltaChain =
         AddedEvents = Set.empty
         AddedTypes = Map.empty
         ParameterNames = Map.empty
+        ChangedCode = Map.empty
     }
 
 type FSharpEmitBaseline =

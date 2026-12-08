@@ -31,6 +31,7 @@ type BodyEditRefusal =
     | NotAnAddition of definition: string
     | UnsupportedConstruct of detail: string
     | DebugInformationMismatch of detail: string
+    | AmbiguousClosureIdentity of classes: string list
 
     member refusal.Message =
         match refusal with
@@ -41,6 +42,10 @@ type BodyEditRefusal =
             $"The edit declares '{definition}' as added, but the edited compile does not hold it as a new definition."
         | UnsupportedConstruct detail -> $"The edit uses {detail}, which a method body update cannot express."
         | DebugInformationMismatch detail -> $"The edited compile's portable PDB cannot be used: {detail}."
+        | AmbiguousClosureIdentity classes ->
+            let names = classes |> List.map (fun name -> $"'{name}'") |> String.concat ", "
+
+            $"The edit changes the compiler-generated classes {names}, and the code that creates their instances changed in this edit or an earlier one. The running module cannot show that the instances it holds keep their lambdas."
 
 type MethodBodyDeltaRequest =
     {
@@ -49,6 +54,7 @@ type MethodBodyDeltaRequest =
         Additions: DefinitionAdditions
         Image: byte[]
         Pdb: byte[] option
+        ProvenClosureClasses: Map<int, int>
     }
 
 type IlxDelta =
@@ -639,14 +645,10 @@ let private convertExceptionRegions (regions: ImmutableArray<ExceptionRegion>) :
         : IlExceptionRegion))
     |> Seq.toArray
 
-let private rewriteInstructions (methodName: string) (remapUserString: int -> int) (remapEntity: int -> int) (il: byte[]) =
-    let rewritten = Array.copy il
+/// The offset and operand type of each token operand of a method body.
+let private tokenOperands (methodName: string) (il: byte[]) =
+    let operands = ResizeArray<struct (int * OperandType)>()
     let mutable offset = 0
-
-    let rewriteToken (remap: int -> int) =
-        let updated = remap (BitConverter.ToInt32(il, offset))
-        Buffer.BlockCopy(BitConverter.GetBytes updated, 0, rewritten, offset, 4)
-        offset <- offset + 4
 
     while offset < il.Length do
         let opCodeValue =
@@ -673,16 +675,119 @@ let private rewriteInstructions (methodName: string) (remapUserString: int -> in
         | OperandType.ShortInlineR -> offset <- offset + 4
         | OperandType.InlineI8
         | OperandType.InlineR -> offset <- offset + 8
-        | OperandType.InlineString -> rewriteToken remapUserString
+        | OperandType.InlineString
         | OperandType.InlineField
         | OperandType.InlineMethod
         | OperandType.InlineTok
-        | OperandType.InlineType -> rewriteToken remapEntity
+        | OperandType.InlineType ->
+            operands.Add(struct (offset, operandType))
+            offset <- offset + 4
         | OperandType.InlineSwitch -> offset <- offset + 4 + 4 * BitConverter.ToInt32(il, offset)
         | OperandType.InlineSig -> refuse (BodyEditRefusal.UnsupportedConstruct $"a calli instruction in '{methodName}'")
         | other -> refuse (BodyEditRefusal.UnsupportedConstruct $"the operand type {other} in '{methodName}'")
 
+    operands
+
+let private rewriteInstructions (methodName: string) (remapUserString: int -> int) (remapEntity: int -> int) (il: byte[]) =
+    let rewritten = Array.copy il
+
+    for struct (offset, operandType) in tokenOperands methodName il do
+        let token = BitConverter.ToInt32(il, offset)
+
+        let updated =
+            if operandType = OperandType.InlineString then
+                remapUserString token
+            else
+                remapEntity token
+
+        Buffer.BlockCopy(BitConverter.GetBytes updated, 0, rewritten, offset, 4)
+
     rewritten
+
+/// The type definition that a token names, declares the member it names, or instantiates.
+let rec private definedType (reader: MetadataReader) (token: int) =
+    let row = rowOf token
+
+    match tableOf token with
+    | 0x02 -> ValueSome(MetadataTokens.TypeDefinitionHandle row)
+    | 0x04 -> ValueSome(reader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle row).GetDeclaringType())
+    | 0x06 -> ValueSome(reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row).GetDeclaringType())
+    | 0x0A -> definedType reader (entityToken (reader.GetMemberReference(MetadataTokens.MemberReferenceHandle row).Parent))
+    | 0x1B ->
+        let mutable signature =
+            reader.GetBlobReader(reader.GetTypeSpecification(MetadataTokens.TypeSpecificationHandle row).Signature)
+
+        if
+            signature.ReadSignatureTypeCode() = SignatureTypeCode.GenericTypeInstance
+            && signature.ReadSignatureTypeCode() = SignatureTypeCode.TypeHandle
+        then
+            definedType reader (entityToken (signature.ReadTypeHandle()))
+        else
+            ValueNone
+    | 0x2B -> definedType reader (entityToken (reader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle row).Method))
+    | _ -> ValueNone
+
+/// A method body in a form that is equal for two compiles exactly when the bodies run the same code: tokens
+/// as the running module numbers them, string literals by value and method instantiations by content.
+let private methodCode
+    (methodName: string)
+    (reader: MetadataReader)
+    (remapEntity: int -> int)
+    (remapSignature: byte[] -> byte[])
+    (body: MethodBodyBlock)
+    (localSignature: byte[])
+    =
+    let il = nonNull (body.GetILBytes())
+    let code = BlobBuilder()
+
+    let writeBlob (blob: byte[]) =
+        code.WriteCompressedInteger blob.Length
+        code.WriteBytes blob
+
+    let mutable last = 0
+
+    for struct (offset, _) in tokenOperands methodName il do
+        code.WriteBytes(il, last, offset - last)
+        let token = BitConverter.ToInt32(il, offset)
+
+        match tableOf token with
+        | 0x70 ->
+            let literal = reader.GetUserString(MetadataTokens.UserStringHandle(rowOf token))
+            code.WriteInt32 0x70000000
+            code.WriteCompressedInteger literal.Length
+            code.WriteUTF16 literal
+        | 0x2B ->
+            // Each delta appends its method instantiations as new rows.
+            let instantiation =
+                reader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(rowOf token))
+
+            code.WriteInt32 0x2B000000
+            code.WriteInt32(remapEntity (entityToken instantiation.Method))
+            writeBlob (remapSignature (reader.GetBlobBytes instantiation.Signature))
+        | _ -> code.WriteInt32(remapEntity token)
+
+        last <- offset + 4
+
+    code.WriteBytes(il, last, il.Length - last)
+    code.WriteBoolean body.LocalVariablesInitialized
+    writeBlob localSignature
+
+    for region in body.ExceptionRegions do
+        code.WriteInt32(int region.Kind)
+        code.WriteInt32 region.TryOffset
+        code.WriteInt32 region.TryLength
+        code.WriteInt32 region.HandlerOffset
+        code.WriteInt32 region.HandlerLength
+        code.WriteInt32 region.FilterOffset
+
+        code.WriteInt32(
+            if region.CatchType.IsNil then
+                0
+            else
+                remapEntity (entityToken region.CatchType)
+        )
+
+    code.ToArray()
 
 let private primitiveDataSize (code: SignatureTypeCode) =
     match code with
@@ -733,6 +838,12 @@ type private EmittedMethod =
         DeclaringTypeRow: int
         IsGenericContext: bool
         Body: MethodBodyUpdate
+        /// The fresh body, as methodCode writes it.
+        Code: byte[]
+        /// The body differs from the code that the running module runs now.
+        Changed: bool
+        /// The fresh type definitions that the body refers to.
+        Uses: HashSet<TypeDefinitionHandle>
     }
 
 let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
@@ -1099,9 +1210,11 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let freshDef = freshReader.GetMethodDefinition freshHandle
 
-        let row, definition =
+        // heldCode gives the code that the method ran with before any delta changed it, as methodCode
+        // writes it. A method that this delta adds ran with no code.
+        let row, definition, heldCode =
             match additions.TryMethod freshHandle with
-            | Some addedMethod -> addedMethod.Row, additions.MethodRow(addedMethod, references.Signature)
+            | Some addedMethod -> addedMethod.Row, additions.MethodRow(addedMethod, references.Signature), ValueNone
             | None ->
                 let token =
                     match baseline.Definitions.Methods.TryFind key with
@@ -1111,7 +1224,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 match baseline.Chain.AddedMethods.TryFind(rowOf token) with
                 | Some addedMethod ->
                     rowOf token,
-                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity
+                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity,
+                    ValueSome(fun () -> addedMethod.Code)
                 | None ->
                     let row = originalRow TableNames.Method name token
 
@@ -1123,6 +1237,17 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     match renamedParameters baseline.Chain.ParameterNames originalReader originalDef freshReader freshDef key with
                     | ValueSome rows -> renamedParameterRows.AddRange rows
                     | ValueNone -> refuse (BodyEditRefusal.MetadataChanged(name, "its parameters"))
+
+                    let originalCode () =
+                        let originalBody = original.GetMethodBody originalDef.RelativeVirtualAddress
+
+                        let originalLocalSignature =
+                            if originalBody.LocalSignature.IsNil then
+                                [||]
+                            else
+                                originalReader.GetBlobBytes(originalReader.GetStandaloneSignature(originalBody.LocalSignature).Signature)
+
+                        methodCode name originalReader id id originalBody originalLocalSignature
 
                     row,
                     ({
@@ -1139,11 +1264,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                         FirstParameterRowId = None
                         CodeRva = None
                     }
-                    : MethodDefinitionRowInfo)
+                    : MethodDefinitionRowInfo),
+                    ValueSome originalCode
+
+        let uses = HashSet<TypeDefinitionHandle>()
 
         // AddedDefinitions admits an added method without a body only when it is abstract or the
         // runtime implements it. Its row has no code.
-        let update, localSignature =
+        let update, localSignature, code =
             if freshDef.RelativeVirtualAddress = 0 then
                 if not definition.IsAdded then
                     refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
@@ -1154,20 +1282,30 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     CodeOffset = 0
                     CodeLength = 0
                 },
-                0
+                0,
+                [||]
             else
                 let body = fresh.GetMethodBody freshDef.RelativeVirtualAddress
 
+                let remapEntity freshToken =
+                    definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
+                    references.Entity freshToken
+
                 let il =
-                    rewriteInstructions name remapUserString references.Entity (nonNull (body.GetILBytes()))
+                    rewriteInstructions name remapUserString remapEntity (nonNull (body.GetILBytes()))
+
+                let localSignatureBlob =
+                    if body.LocalSignature.IsNil then
+                        [||]
+                    else
+                        freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
+                        |> references.Signature
 
                 let localSignature =
                     if body.LocalSignature.IsNil then
                         0
                     else
-                        freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
-                        |> references.Signature
-                        |> builder.AddStandaloneSignature
+                        builder.AddStandaloneSignature localSignatureBlob
 
                 builder.AddMethodBody(
                     tokenOf TableNames.Method row,
@@ -1178,7 +1316,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     convertExceptionRegions body.ExceptionRegions,
                     references.Entity
                 ),
-                localSignature
+                localSignature,
+                methodCode name freshReader references.Entity references.Signature body localSignatureBlob
+
+        let changed =
+            match baseline.Chain.ChangedCode.TryFind(tokenOf TableNames.Method row), heldCode with
+            | Some current, _ -> not (code.AsSpan().SequenceEqual(ReadOnlySpan current))
+            | None, ValueSome heldCode -> not (code.AsSpan().SequenceEqual(ReadOnlySpan(heldCode ())))
+            | None, ValueNone -> false
 
         let declaringType = freshDef.GetDeclaringType()
 
@@ -1200,8 +1345,50 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 DeclaringTypeRow = declaringTypeRow
                 IsGenericContext = isGenericContext
                 Body = update
+                Code = code
+                Changed = changed
+                Uses = uses
              },
              rowOf localSignature)
+
+    // The compiler names a generated class after the position of its lambda, so reordered source can give
+    // the class of one lambda the code of another, and an instance that exists keeps its class. An instance
+    // comes from a method that creates the class, with any body that the method ran. When each such method
+    // ran only with its fresh body, every instance comes from a place that creates the same class in a full
+    // build, so the class's new code is the code of its lambda. Otherwise the emitter cannot tell a reorder
+    // from another edit of that method.
+    let checkCreatedClasses () =
+        let methods = emitted.Values |> Seq.map fst |> Seq.toList
+
+        let ranOnlyFreshBody (method: EmittedMethod) =
+            not method.Changed
+            && not (baseline.Chain.ChangedCode.ContainsKey(tokenOf TableNames.Method method.Row))
+
+        let unproven =
+            [
+                for handle in checkedTypes do
+                    let own, others =
+                        methods
+                        |> List.partition (fun method -> freshReader.GetMethodDefinition(method.FreshHandle).GetDeclaringType() = handle)
+
+                    let creators = others |> List.filter _.Uses.Contains(handle)
+                    let name = typeDefinitionName freshReader handle
+
+                    let proven =
+                        match request.ProvenClosureClasses.TryFind(entityToken (TypeDefinitionHandle.op_Implicit handle)) with
+                        | Some running -> baseline.Definitions.Types.TryFind name = Some running
+                        | None -> false
+
+                    if
+                        List.exists _.Changed own
+                        && not proven
+                        && (creators.IsEmpty || not (List.forall ranOnlyFreshBody creators))
+                    then
+                        name
+            ]
+
+        if not unproven.IsEmpty then
+            refuse (BodyEditRefusal.AmbiguousClosureIdentity unproven)
 
     member _.Run(updatedMethods: MethodDefinitionKey list) =
         for key in updatedMethods do
@@ -1214,6 +1401,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         while queue.Count > 0 do
             emitMethod (queue.Dequeue())
+
+        checkCreatedClasses ()
 
         let methods =
             emitted.Values |> Seq.sortBy (fun (method, _) -> method.Row) |> Seq.toList
@@ -1325,7 +1514,16 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 added[table.Index] <- added[table.Index] + 1
 
         let definitions, chain =
-            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows, constraintRows)
+            let addedCode =
+                methods
+                |> List.choose (fun (method, _) ->
+                    if method.Definition.IsAdded then
+                        Some(method.Row, method.Code)
+                    else
+                        None)
+                |> Map.ofList
+
+            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows, constraintRows, addedCode)
 
         let nextChain =
             { chain with
@@ -1341,6 +1539,13 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     + align4 metadataDelta.HeapSizes.UserStringHeapSize
                 BlobStreamLengthAdded = chain.BlobStreamLengthAdded + align4 metadataDelta.HeapSizes.BlobHeapSize
                 GuidStreamLengthAdded = metadataDelta.HeapSizes.GuidHeapSize
+                ChangedCode =
+                    (chain.ChangedCode, methods)
+                    ||> List.fold (fun code (method, _) ->
+                        if method.Changed then
+                            Map.add (tokenOf TableNames.Method method.Row) method.Code code
+                        else
+                            code)
             }
 
         {

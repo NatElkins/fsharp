@@ -1046,7 +1046,8 @@ type AddedDefinitions
             chain: HotReloadBaseline.DeltaChain,
             methodRows: MethodDefinitionRowInfo list,
             fieldRows: FieldDefinitionRowInfo list,
-            constraintRows: GenericParamConstraintRowInfo list
+            constraintRows: GenericParamConstraintRowInfo list,
+            code: Map<int, byte[]>
         ) =
         let rowsByKey =
             methodRows
@@ -1115,6 +1116,7 @@ type AddedDefinitions
                         Signature = row.Signature
                         Parameters = parameterShape fresh (fresh.GetMethodDefinition added.FreshHandle)
                         GenericParameters = genericShape added
+                        Code = code[added.Row]
                     }
 
                 Map.add added.Row definition map)
