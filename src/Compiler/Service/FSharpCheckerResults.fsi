@@ -541,6 +541,9 @@ type public FSharpCheckProjectResults =
     /// Get a view of the overall signature of the assembly. Only valid to use if HasCriticalErrors is false.
     member AssemblySignature: FSharpAssemblySignature
 
+    /// The unoptimized typed implementation files of the assembly. Requires 'keepAssemblyContents'.
+    member internal TypedImplementationFiles: TcGlobals * CcuThunk * TcImports * CheckedImplFile list
+
     /// Get a view of the overall contents of the assembly. Only valid to use if HasCriticalErrors is false.
     member AssemblyContents: FSharpAssemblyContents
 

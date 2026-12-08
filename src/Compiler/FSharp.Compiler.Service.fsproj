@@ -498,6 +498,9 @@
     <Compile Include="CodeGen\IlxDeltaEmitter.fs" />
     <Compile Include="HotReload\MemberSignatures.fs" />
     <Compile Include="HotReload\DeltaBuilder.fs" />
+    <Compile Include="HotReload\HotReloadState.fs" />
+    <Compile Include="HotReload\RudeEditDiagnostics.fs" />
+    <Compile Include="HotReload\SessionDelta.fs" />
     <Compile Include="Driver\FxResolver.fsi" />
     <Compile Include="Driver\FxResolver.fs" />
     <Compile Include="DependencyManager/AssemblyResolveHandler.fsi">
@@ -622,6 +625,7 @@
     <Compile Include="Service\BackgroundCompiler.fs" />
     <Compile Include="Service\TransparentCompiler.fsi" />
     <Compile Include="Service\TransparentCompiler.fs" />
+    <Compile Include="HotReload\FSharpHotReloadSession.fs" />
     <Compile Include="Service\service.fsi" />
     <Compile Include="Service\service.fs" />
     <Compile Include="Service\FSharpWorkspaceState.fs" />
