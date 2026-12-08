@@ -212,6 +212,7 @@
   <ItemGroup>
     <Compile Include="HotReload\RudeEditDiagnosticsTests.fs" />
     <Compile Include="HotReload\DeltaBuilderTests.fs" />
+    <Compile Include="HotReload\HotReloadTestProjects.fs" />
     <Compile Include="HotReload\HotReloadSessionTests.fs" />
     <Compile Include="HotReload\HotReloadCheckerTests.fs" />
     <Compile Include="HotReload\ActiveStatementTests.fs" />

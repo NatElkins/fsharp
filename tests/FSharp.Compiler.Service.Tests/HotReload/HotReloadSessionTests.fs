@@ -28,6 +28,7 @@ open FSharp.Test
 open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.Common
+open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
 /// Tests for the FSharpHotReloadSession entity (the F# DebuggingSession analogue):
 /// independent session instances, per-project committed baselines and generation chains
@@ -89,66 +90,8 @@ module HotReloadSessionTests =
             |> ignore)
         |> ignore
 
-    let private createChecker () =
-        FSharpChecker.Create(
-            keepAssemblyContents = true,
-            keepAllBackgroundResolutions = false,
-            keepAllBackgroundSymbolUses = false,
-            enableBackgroundItemKeyStoreAndSemanticClassification = false,
-            enablePartialTypeChecking = false,
-            captureIdentifiersWhenParsing = false,
-            useTransparentCompiler = CompilerAssertHelpers.UseTransparentCompiler
-        )
-
-    /// Project options with the output passed as `-o:` so the project identity
-    /// (FSharpProjectIdentifier = projectFileName * "-o:" output) carries the output path.
-    let private prepareProjectOptions
-        (checker: FSharpChecker)
-        (fsPath: string)
-        (dllPath: string)
-        (source: string)
-        (extraOptions: string list)
-        =
-        let projectOptions, _ =
-            checker.GetProjectOptionsFromScript(
-                fsPath,
-                SourceText.ofString source,
-                assumeDotNetFramework = false,
-                useSdkRefs = true,
-                useFsiAuxLib = false
-            )
-            |> Async.RunSynchronouslyImmediate
-
-        { projectOptions with
-            SourceFiles = [| fsPath |]
-            OtherOptions =
-                projectOptions.OtherOptions
-                |> Array.append (List.toArray extraOptions)
-                |> Array.append
-                    [| "--target:library"
-                       "--langversion:preview"
-                       "--optimize-"
-                       "--debug:portable"
-                       "--deterministic"
-                       $"-o:{dllPath}" |] }
-
-    let private compileProject (checker: FSharpChecker) (projectOptions: FSharpProjectOptions) =
-        let argv =
-            Array.concat [ [| "fsc.exe" |]; projectOptions.OtherOptions; projectOptions.SourceFiles ]
-
-        let diagnostics, exOpt = checker.Compile(argv) |> Async.RunSynchronouslyImmediate
-
-        let errors =
-            diagnostics
-            |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
-
-        match errors, exOpt with
-        | [||], None -> ()
-        | errs, _ -> failwithf "Compilation failed: %A" (errs |> Array.map (fun d -> d.Message))
-
-    let private createProjectSnapshot (projectOptions: FSharpProjectOptions) =
-        FSharpProjectSnapshot.FromOptions(projectOptions, DocumentSource.FileSystem)
-        |> Async.RunSynchronouslyImmediate
+    let private prepareProjectOptions checker fsPath dllPath source extraOptions =
+        prepareProjectOptions OutputSwitch.Short extraOptions checker fsPath dllPath source
 
     let private withProjectDir (testName: string) (action: string -> unit) =
         let projectDir =

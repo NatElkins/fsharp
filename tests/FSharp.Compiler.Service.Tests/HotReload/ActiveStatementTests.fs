@@ -16,70 +16,14 @@ open FSharp.Test
 open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.Common
+open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
 /// Debugger line updates for edits that only move code, and the remapping of active statements
 /// (a new span, MethodUpToDate, or a rude edit) for emitted deltas, over ordinary builds.
 [<Collection(nameof NotThreadSafeResourceCollection)>]
 module ActiveStatementTests =
 
-    let private createChecker () =
-        FSharpChecker.Create(
-            keepAssemblyContents = true,
-            keepAllBackgroundResolutions = false,
-            keepAllBackgroundSymbolUses = false,
-            enableBackgroundItemKeyStoreAndSemanticClassification = false,
-            enablePartialTypeChecking = false,
-            captureIdentifiersWhenParsing = false,
-            useTransparentCompiler = CompilerAssertHelpers.UseTransparentCompiler
-        )
-
-    /// Snapshot of the project's CURRENT on-disk state (snapshots are immutable and
-    /// content-versioned, so each edit needs a fresh one).
-    let private snapshotOf (projectOptions: FSharpProjectOptions) =
-        FSharpProjectSnapshot.FromOptions(projectOptions, DocumentSource.FileSystem)
-        |> Async.RunSynchronouslyImmediate
-
-    let private prepareProjectOptions
-        (checker: FSharpChecker)
-        (fsPath: string)
-        (dllPath: string)
-        (source: string)
-        =
-        let projectOptions, _ =
-            checker.GetProjectOptionsFromScript(
-                fsPath,
-                SourceText.ofString source,
-                assumeDotNetFramework = false,
-                useSdkRefs = true,
-                useFsiAuxLib = false
-            )
-            |> Async.RunSynchronouslyImmediate
-
-        { projectOptions with
-            SourceFiles = [| fsPath |]
-            OtherOptions =
-                projectOptions.OtherOptions
-                |> Array.append
-                    [| "--target:library"
-                       "--langversion:preview"
-                       "--optimize-"
-                       "--debug:portable"
-                       "--deterministic"
-                       $"--out:{dllPath}" |] }
-
-    let private compile (checker: FSharpChecker) (projectOptions: FSharpProjectOptions) =
-        let argv =
-            Array.concat [ [| "fsc.exe" |]; projectOptions.OtherOptions; projectOptions.SourceFiles ]
-
-        let diagnostics, exOpt = checker.Compile(argv) |> Async.RunSynchronouslyImmediate
-
-        let errors =
-            diagnostics
-            |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
-
-        match errors, exOpt with
-        | [||], None -> ()
-        | errs, _ -> failwithf "Compilation failed: %A" (errs |> Array.map (fun d -> d.Message))
+    let private prepareProjectOptions = prepareProjectOptions OutputSwitch.Long []
 
     let private getMethodToken (dllPath: string) (declaringType: string) (methodName: string) =
         use peReader = new PEReader(File.OpenRead(dllPath))
@@ -202,19 +146,19 @@ let target () = 41
             let projectOptions = prepareProjectOptions checker fsPath dllPath lineShiftBaselineSource
 
             checker.InvalidateAll()
-            compile checker projectOptions
+            compileProject checker projectOptions
 
             use session = checker.CreateHotReloadSession()
 
-            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Failed to start session: %A" error
             | Ok() -> ()
 
             File.WriteAllText(fsPath, lineShiftUpdatedSource)
             checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
-            compile checker projectOptions
+            compileProject checker projectOptions
 
-            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Expected a line-update-only delta, got error: %A" error
             | Ok delta ->
                 // A pure line shift recompiles nothing: no metadata/IL rows, no generation.
@@ -240,13 +184,13 @@ let target () = 41
                 // sequence-point view intact so the same source edit is offered again.
                 session.Discard()
 
-                match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+                match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
                 | Error error -> failwithf "Expected discarded line update to be offered again, got: %A" error
                 | Ok discardedDelta -> Assert.Single(discardedDelta.SequencePointUpdates) |> ignore
 
                 session.Commit()
 
-                match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+                match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
                 | Error FSharpHotReloadError.NoChanges -> ()
                 | Error error -> failwithf "Expected NoChanges after committing line update, got: %A" error
                 | Ok _ -> failwith "Committed line update was emitted a second time.")
@@ -278,7 +222,7 @@ type Type =
             let projectOptions = prepareProjectOptions checker fsPath dllPath remapBaselineSource
 
             checker.InvalidateAll()
-            compile checker projectOptions
+            compileProject checker projectOptions
 
             let getValueToken = getMethodToken dllPath "Type" "GetValue"
             let otherToken = getMethodToken dllPath "Type" "Other"
@@ -286,7 +230,7 @@ type Type =
 
             use session = checker.CreateHotReloadSession()
 
-            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Failed to start session: %A" error
             | Ok() -> ()
 
@@ -299,9 +243,9 @@ type Type =
 
             File.WriteAllText(fsPath, remapUpdatedSource)
             checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
-            compile checker projectOptions
+            compileProject checker projectOptions
 
-            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "EmitDelta failed: %A" error
             | Ok delta ->
                 Assert.Contains(getValueToken, delta.UpdatedMethods)
@@ -352,13 +296,13 @@ type Type =
             let otherOptions = prepareProjectOptions checker otherFsPath otherDllPath lineShiftBaselineSource
 
             checker.InvalidateAll()
-            compile checker projectOptions
-            compile checker otherOptions
+            compileProject checker projectOptions
+            compileProject checker otherOptions
 
             use session = checker.CreateHotReloadSession()
 
             for options in [ projectOptions; otherOptions ] do
-                match session.AddProject(snapshotOf options) |> Async.RunSynchronouslyImmediate with
+                match session.AddProject(createProjectSnapshot options) |> Async.RunSynchronouslyImmediate with
                 | Error error -> failwithf "Failed to add the project: %A" error
                 | Ok() -> ()
 
@@ -373,7 +317,7 @@ type Type =
             )
 
             let modulesOf options =
-                match session.TryGetProjectView(snapshotOf options) with
+                match session.TryGetProjectView(createProjectSnapshot options) with
                 | ValueSome view -> view.ActiveStatements |> List.map _.ActiveInstruction.Method.ModuleId
                 | ValueNone -> failwith "Expected a session view for the project."
 
@@ -413,7 +357,7 @@ type Type =
             let projectOptions = prepareProjectOptions checker fsPath dllPath deleteBaselineSource
 
             checker.InvalidateAll()
-            compile checker projectOptions
+            compileProject checker projectOptions
 
             let runToken = getMethodToken dllPath "Type" "Run"
 
@@ -431,7 +375,7 @@ type Type =
 
             use session = checker.CreateHotReloadSession()
 
-            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Failed to start session: %A" error
             | Ok() -> ()
 
@@ -441,9 +385,9 @@ type Type =
 
             File.WriteAllText(fsPath, deleteUpdatedSource)
             checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
-            compile checker projectOptions
+            compileProject checker projectOptions
 
-            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Ok _ -> failwith "Expected a rude edit for an edit deleting the active statement"
             | Error(FSharpHotReloadError.UnsupportedEdit edits) ->
                 let message = edits |> List.map (fun e -> $"{e.Id}: {e.Message}") |> String.concat System.Environment.NewLine
@@ -455,7 +399,7 @@ type Type =
             Assert.Equal(1, session.ProjectIdentifiers.Length)
             session.SetActiveStatements([])
 
-            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Expected the edit to apply once no statements are active: %A" error
             | Ok delta -> Assert.Contains(runToken, delta.UpdatedMethods))
 
@@ -467,14 +411,14 @@ type Type =
             let projectOptions = prepareProjectOptions checker fsPath dllPath remapBaselineSource
 
             checker.InvalidateAll()
-            compile checker projectOptions
+            compileProject checker projectOptions
 
             let getValueToken = getMethodToken dllPath "Type" "GetValue"
             let moduleId = getModuleId dllPath
 
             use session = checker.CreateHotReloadSession()
 
-            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Error error -> failwithf "Failed to start session: %A" error
             | Ok() -> ()
 
@@ -486,9 +430,9 @@ type Type =
 
             File.WriteAllText(fsPath, remapUpdatedSource)
             checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
-            compile checker projectOptions
+            compileProject checker projectOptions
 
-            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
             | Ok _ -> failwith "Expected a rude edit for editing a non-leaf frame's active statement"
             | Error(FSharpHotReloadError.UnsupportedEdit edits) ->
                 let message = edits |> List.map (fun e -> $"{e.Id}: {e.Message}") |> String.concat System.Environment.NewLine

@@ -19,6 +19,7 @@ open FSharp.Test
 open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.Common
+open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
 [<Collection(nameof NotThreadSafeResourceCollection)>]
 module HotReloadCheckerTests =
@@ -39,62 +40,7 @@ type Type =
     static member GetValue() = 2
 """
 
-    let private createChecker () =
-        FSharpChecker.Create(
-            keepAssemblyContents = true,
-            keepAllBackgroundResolutions = false,
-            keepAllBackgroundSymbolUses = false,
-            enableBackgroundItemKeyStoreAndSemanticClassification = false,
-            enablePartialTypeChecking = false,
-            captureIdentifiersWhenParsing = false,
-            useTransparentCompiler = CompilerAssertHelpers.UseTransparentCompiler
-        )
-
-    let private prepareProjectOptions
-        (checker: FSharpChecker)
-        (fsPath: string)
-        (dllPath: string)
-        (source: string)
-        =
-        let projectOptions, _ =
-            checker.GetProjectOptionsFromScript(
-                fsPath,
-                SourceText.ofString source,
-                assumeDotNetFramework = false,
-                useSdkRefs = true,
-                useFsiAuxLib = false
-            )
-            |> Async.RunSynchronouslyImmediate
-
-        { projectOptions with
-            SourceFiles = [| fsPath |]
-            OtherOptions =
-                projectOptions.OtherOptions
-                |> Array.append
-                    [| "--target:library"
-                       "--langversion:preview"
-                       "--optimize-"
-                       "--debug:portable"
-                       "--deterministic"
-                       $"--out:{dllPath}" |] }
-
-    let private compileProject (checker: FSharpChecker) (projectOptions: FSharpProjectOptions) =
-        let argv =
-            Array.concat [ [| "fsc.exe" |]; projectOptions.OtherOptions; projectOptions.SourceFiles ]
-
-        let diagnostics, exOpt =
-            checker.Compile(argv)
-            |> Async.RunSynchronouslyImmediate
-
-        let errors =
-            diagnostics
-            |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
-
-        match errors, exOpt with
-        | [||], None -> ()
-        | errs, _ ->
-            failwithf "Compilation failed: %A" (errs |> Array.map (fun d -> d.Message))
-
+    let private prepareProjectOptions = prepareProjectOptions OutputSwitch.Long []
 
     let private withExecutableTarget (projectOptions: FSharpProjectOptions) =
         { projectOptions with
@@ -152,10 +98,6 @@ type Type =
 
     let private toWorkspaceCompilerArgs (projectOptions: FSharpProjectOptions) =
         Array.append projectOptions.OtherOptions projectOptions.SourceFiles
-
-    let private createProjectSnapshot (projectOptions: FSharpProjectOptions) =
-        FSharpProjectSnapshot.FromOptions(projectOptions, DocumentSource.FileSystem)
-        |> Async.RunSynchronouslyImmediate
 
     let private getMethodTokenInfos (dllPath: string) =
         use stream = File.OpenRead(dllPath)
