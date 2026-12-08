@@ -5,15 +5,18 @@
 /// code generation run.
 module internal FSharp.Compiler.ClosureNameAllocationState
 
+open System
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 
-/// The closure names that hot reload assigns by lambda stamp, and the names IlxGen emitted.
-/// IlxGen is sequential under hot reload, but the lock keeps the state safe for any caller.
+/// The closure names that hot reload assigns by lambda stamp, the names IlxGen emitted, and the
+/// state machines it lowered. IlxGen is sequential under hot reload, but the lock keeps the state
+/// safe for any caller.
 [<Sealed>]
 type ClosureNameStateHolder(assignedNamesByStamp: Map<int64, string>) =
     let syncRoot = obj ()
     let emittedNamesByStamp = Dictionary<int64, string>()
+    let stateMachinesByMethodName = Dictionary<string, int list>(StringComparer.Ordinal)
 
     member _.TryGetAssignedName(stamp: int64) =
         match assignedNamesByStamp.TryGetValue stamp with
@@ -27,6 +30,21 @@ type ClosureNameStateHolder(assignedNamesByStamp: Map<int64, string>) =
         lock syncRoot (fun () ->
             emittedNamesByStamp
             |> Seq.map (fun (KeyValue(stamp, name)) -> stamp, name)
+            |> Map.ofSeq)
+
+    /// Records a state machine that the IL method of the given name starts.
+    member _.RecordStateMachine(methodName: string, resumePointCount: int) =
+        lock syncRoot (fun () ->
+            stateMachinesByMethodName[methodName] <-
+                match stateMachinesByMethodName.TryGetValue methodName with
+                | true, counts -> resumePointCount :: counts
+                | _ -> [ resumePointCount ])
+
+    /// The resume point count of each state machine, by the name of the IL method that starts it.
+    member _.StateMachines() =
+        lock syncRoot (fun () ->
+            stateMachinesByMethodName
+            |> Seq.map (fun (KeyValue(methodName, counts)) -> methodName, counts)
             |> Map.ofSeq)
 
 let private holders = ConditionalWeakTable<obj, ClosureNameStateHolder>()

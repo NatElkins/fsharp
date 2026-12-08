@@ -73,6 +73,11 @@ let private lambdaMapCount (pdb: byte[]) =
     |> Map.filter (fun _ info -> not info.Lambdas.IsEmpty)
     |> Map.count
 
+let private stateMapCount (pdb: byte[]) =
+    EncMethodDebugInformation.readEncMethodDebugInfoFromPortablePdb pdb
+    |> Map.filter (fun _ info -> not info.StateMachineStates.IsEmpty)
+    |> Map.count
+
 let private hasLineNumberedName (names: string list) =
     names |> List.exists (fun name -> Regex.IsMatch(name, "@[0-9]"))
 
@@ -123,6 +128,7 @@ let ``A compile without the flag keeps line names and writes no lambda maps`` ()
     Assert.True(hasLineNumberedName names, $"%A{names}")
     Assert.DoesNotContain(names, (fun name -> name.Contains("@hotreload", StringComparison.Ordinal)))
     Assert.Equal(0, lambdaMapCount output.Pdb)
+    Assert.Equal(0, stateMapCount output.Pdb)
 
 [<Fact>]
 let ``The same source gives the same image and PDB`` () =
@@ -156,3 +162,21 @@ let ``Generated type names and EnC debug information stay when lines move`` () =
 
     Assert.Equal<string list>(typeNames before.Image, typeNames after.Image)
     Assert.True((encInfo before = encInfo after), $"%A{encInfo before}\n%A{encInfo after}")
+
+[<Fact>]
+let ``A task method carries the state map of its resume points`` () =
+    let output = hotReloadCompile [] sample |> outputOf
+
+    let baseline =
+        HotReloadBaseline.readFromAssemblyAndPdbBytes output.Image (Some output.Pdb)
+
+    let token =
+        baseline.Definitions.Methods
+        |> Seq.pick (fun (KeyValue(key, token)) -> if key.Name = "computeAsync" then Some token else None)
+
+    let states =
+        baseline.EncMethodDebugInfos[token].StateMachineStates
+        |> List.map (fun state -> state.StateNumber, state.SyntaxOffset)
+
+    Assert.Equal<(int * int) list>([ 1, 0; 2, 1 ], states)
+    Assert.Equal(1, stateMapCount output.Pdb)

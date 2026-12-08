@@ -6634,12 +6634,17 @@ and GenStructStateMachine cenv cgbuf eenvouter (res: LoweredStateMachine) sequel
                              thisVars,
                              (moveNextThisVar, moveNextBody),
                              (setStateMachineThisVar, setStateMachineStateVar, setStateMachineBody),
-                             (afterCodeThisVar, afterCodeBody))) =
+                             (afterCodeThisVar, afterCodeBody),
+                             resumePointCount)) =
         res
 
     let m = moveNextBody.Range
     let g = cenv.g
     let amap = cenv.amap
+
+    match cenv.hotReloadNames with
+    | ValueSome names -> names.RecordStateMachine(cgbuf.MethodName, resumePointCount)
+    | ValueNone -> ()
 
     let stateVarsSet =
         stateVars |> List.map (fun vref -> vref.Deref) |> Zset.ofList valOrder
