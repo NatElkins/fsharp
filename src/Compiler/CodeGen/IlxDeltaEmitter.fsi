@@ -37,7 +37,8 @@ type MethodBodyDeltaRequest =
         Baseline: HotReloadBaseline.FSharpEmitBaseline
         /// The methods whose bodies the edit changed, keyed as HotReloadMetadataIdentity reads them.
         UpdatedMethods: MethodDefinitionKey list
-        /// The types, methods and fields that the edit adds. An added type comes with its members.
+        /// The types, compiler-generated classes, methods and fields that the edit adds. An added type
+        /// comes with its members.
         /// Each accessor of a new property or event on a type that the running module holds is
         /// among the methods.
         Additions: DefinitionAdditions

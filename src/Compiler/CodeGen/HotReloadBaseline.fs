@@ -125,6 +125,9 @@ type DeltaChain =
         AddedProperties: Set<string * string * ILType list>
         /// The declaring type and name of each event that deltas added.
         AddedEvents: Set<string * string>
+        /// The shape of each type that deltas added, by TypeDef row. A later delta checks a
+        /// compiler-generated class against it, as it checks an original class against its image.
+        AddedTypes: Map<int, HotReloadMetadataIdentity.TypeShape>
     }
 
 let emptyDeltaChain =
@@ -146,6 +149,7 @@ let emptyDeltaChain =
         EventMaps = Map.empty
         AddedProperties = Set.empty
         AddedEvents = Set.empty
+        AddedTypes = Map.empty
     }
 
 type FSharpEmitBaseline =

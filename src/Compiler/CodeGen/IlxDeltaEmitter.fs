@@ -923,10 +923,12 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 | Some token -> token
                 | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the compiler-generated class"))
 
-            let originalHandle =
-                MetadataTokens.TypeDefinitionHandle(originalRow TableNames.TypeDef name token)
+            let heldShape =
+                match baseline.Chain.AddedTypes.TryFind(rowOf token) with
+                | Some shape -> shape
+                | None -> typeShape originalReader (MetadataTokens.TypeDefinitionHandle(originalRow TableNames.TypeDef name token))
 
-            if typeShape freshReader handle <> typeShape originalReader originalHandle then
+            if typeShape freshReader handle <> heldShape then
                 refuse (BodyEditRefusal.MetadataChanged(name, "the shape of its compiler-generated class"))
 
             for method in freshReader.GetTypeDefinition(handle).GetMethods() do
