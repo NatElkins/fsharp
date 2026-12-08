@@ -3885,6 +3885,19 @@ type FSharpCheckFileResults
             return results
         }
 
+/// What a compile of a checked project needs, from the results of its check.
+[<NoEquality; NoComparison>]
+type internal CheckedProjectCompilation =
+    {
+        TcConfig: TcConfig
+        TcGlobals: TcGlobals
+        TcImports: TcImports
+        ThisCcu: CcuThunk
+        Signature: ModuleOrNamespaceType
+        TopAttributes: TopAttribs
+        ImplementationFiles: CheckedImplFile list
+    }
+
 [<Sealed>]
 // 'details' is an option because the creation of the tcGlobals etc. for the project may have failed.
 type FSharpCheckProjectResults
@@ -3950,6 +3963,28 @@ type FSharpCheckProjectResults
             | Some mimpls -> mimpls
 
         tcGlobals, thisCcu, tcImports, mimpls
+
+    member internal _.CompilationData =
+        if not keepAssemblyContents then
+            invalidOp
+                "The 'keepAssemblyContents' flag must be set to true on the FSharpChecker in order to access the checked contents of assemblies"
+
+        let tcGlobals, tcImports, thisCcu, ccuSig, _, topAttribs, _, _, _, tcAssemblyExpr, _, _ =
+            getDetails ()
+
+        match topAttribs with
+        | None -> ValueNone
+        | Some topAttribs ->
+            ValueSome
+                {
+                    TcConfig = getTcConfig ()
+                    TcGlobals = tcGlobals
+                    TcImports = tcImports
+                    ThisCcu = thisCcu
+                    Signature = ccuSig
+                    TopAttributes = topAttribs
+                    ImplementationFiles = tcAssemblyExpr |> Option.defaultValue []
+                }
 
     member info.AssemblyContents =
         if not keepAssemblyContents then

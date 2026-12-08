@@ -55,5 +55,22 @@ val CompileFromCommandLineArguments:
     dynamicAssemblyCreator: (TcConfig * TcGlobals * string * ILModuleDef -> unit) option ->
         unit
 
+/// Writes the output of a project that FCS has already checked to outfile, through the phases that fsc
+/// runs after type checking. main2 adds the assembly attributes to the contents of generatedCcu, so the
+/// caller passes a CCU of its own.
+val CompileFromCheckedProject:
+    ctok: CompilationThreadToken *
+    tcConfig: TcConfig *
+    tcGlobals: TcGlobals *
+    tcImports: TcImports *
+    generatedCcu: FSharp.Compiler.TypedTree.CcuThunk *
+    typedImplFiles: FSharp.Compiler.TypedTree.CheckedImplFile list *
+    topAttrs: FSharp.Compiler.CheckDeclarations.TopAttribs *
+    sourceFiles: string list *
+    outfile: string *
+    diagnosticsLogger: DiagnosticsLogger *
+    exiter: Exiter ->
+        unit
+
 /// Read the parallelReferenceResolution flag from environment variables
 val internal getParallelReferenceResolutionFromEnvironment: unit -> ParallelReferenceResolution option

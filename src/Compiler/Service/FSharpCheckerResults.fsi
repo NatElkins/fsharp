@@ -531,6 +531,17 @@ and [<RequireQualifiedAccess>] public FSharpCheckFileAnswer =
     /// Success
     | Succeeded of FSharpCheckFileResults
 
+/// What a compile of a checked project needs, from the results of its check.
+[<NoEquality; NoComparison>]
+type internal CheckedProjectCompilation =
+    { TcConfig: TcConfig
+      TcGlobals: TcGlobals
+      TcImports: TcImports
+      ThisCcu: CcuThunk
+      Signature: ModuleOrNamespaceType
+      TopAttributes: TopAttribs
+      ImplementationFiles: CheckedImplFile list }
+
 /// A handle to the results of CheckFileInProject.
 [<Sealed>]
 type public FSharpCheckProjectResults =
@@ -548,6 +559,10 @@ type public FSharpCheckProjectResults =
     /// receives. Requires 'keepAssemblyContents'.
     member internal OptimizedImplementationFiles:
         TcGlobals * CcuThunk * ModuleOrNamespaceType * TcImports * CheckedImplFile list
+
+    /// What a compile of the project needs, or None when the check has no assembly attributes.
+    /// Requires 'keepAssemblyContents'.
+    member internal CompilationData: CheckedProjectCompilation voption
 
     /// Get a view of the overall contents of the assembly. Only valid to use if HasCriticalErrors is false.
     member AssemblyContents: FSharpAssemblyContents

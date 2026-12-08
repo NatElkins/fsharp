@@ -1252,6 +1252,61 @@ let main6
 
     ReportTime tcConfig "Exiting"
 
+/// Writes the output of a project that FCS has already checked, through the phases that fsc runs after
+/// type checking, so the output is the one fsc writes for the same options.
+let CompileFromCheckedProject
+    (
+        ctok,
+        tcConfig: TcConfig,
+        tcGlobals: TcGlobals,
+        tcImports: TcImports,
+        generatedCcu: CcuThunk,
+        typedImplFiles,
+        topAttrs,
+        sourceFiles,
+        outfile: string,
+        diagnosticsLogger,
+        exiter: Exiter
+    ) =
+    // FCS creates its configuration without the settings that main1 pins for the compile.
+    let tcConfigB = tcConfig.CloneToBuilder()
+    tcConfigB.outputFile <- Some outfile
+    applyHotReloadOptions tcConfigB
+    let outfile, pdbfile, _ = tcConfigB.DecideNames sourceFiles
+    // The checked CCU took its name from the options that FCS checked with, as in TypeCheck.
+    let assemblyName = generatedCcu.AssemblyName
+    let tcConfig = TcConfig.Create(tcConfigB, validate = false)
+    AbortOnError(diagnosticsLogger, exiter)
+
+    let frameworkTcImports = tcImports.Base |> Option.defaultValue tcImports
+
+    let ilSourceDocs =
+        [
+            for sourceFile in sourceFiles -> tcGlobals.memoize_file (FileIndex.fileIndexOfFile sourceFile)
+        ]
+
+    Args(
+        ctok,
+        tcGlobals,
+        tcImports,
+        frameworkTcImports,
+        generatedCcu,
+        typedImplFiles,
+        topAttrs,
+        tcConfig,
+        outfile,
+        pdbfile,
+        assemblyName,
+        diagnosticsLogger,
+        exiter,
+        ilSourceDocs
+    )
+    |> main2
+    |> main3
+    |> main4 (None, None)
+    |> main5
+    |> main6 None
+
 /// The main (non-incremental) compilation entry point used by fsc.exe
 let CompileFromCommandLineArguments
     (
