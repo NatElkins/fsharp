@@ -210,6 +210,10 @@
     <Compile Include="DeltaMetadata\FSharpDeltaMetadataWriterTests.fs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="HotReload\DeltaBuilderTests.fs" />
+  </ItemGroup>
+
 	<ItemGroup>
 		<None Include="..\service\data\SyntaxTree\**\*.*" Exclude="@(Compile)">
 			<Link>SyntaxTreeTestSource\%(RecursiveDir)\%(Extension)\%(Filename)%(Extension)</Link>
