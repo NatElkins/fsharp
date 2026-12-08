@@ -246,7 +246,11 @@ type TypedTreeDiffTests() =
     [<InlineData("let a = System.Console.ReadLine()\nlet b = System.Console.ReadLine()",
                  "let b = System.Console.ReadLine()\nlet a = System.Console.ReadLine()",
                  "Unsupported")>]
-    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2", "Unsupported")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2\ndo first <- 3", "Unsupported")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 2\nlet mutable second = 2", "Unsupported")>]
+    [<InlineData("let mutable first = 1\nlet mutable other = 3",
+                 "let mutable other = 3\nlet mutable first = 1\nlet mutable second = 2",
+                 "Unsupported")>]
     [<InlineData("let mutable total = 1", "[<System.ComponentModel.Description(\"a\")>]\nlet mutable total = 1", "SignatureChange")>]
     [<InlineData("let f () = 1", "[<ReflectedDefinition>]\nlet f () = 1", "SignatureChange")>]
     [<InlineData("type C() =\n    member _.P = 1",
@@ -298,7 +302,12 @@ type TypedTreeDiffTests() =
     [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1", "Field", "Slot")>]
     [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let mutable total = 1\n    member _.M() = total", "Field", "total")>]
     [<InlineData("", "let mutable total = 41", "Value", "total")>]
-    member _.``an instance field of a class or the first initialized value of a file is a declaration addition``
+    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2", "Value", "second")>]
+    [<InlineData("do printfn \"a\"\nlet mutable first = 1",
+                 "do printfn \"a\"\nlet mutable second = 2\nlet mutable first = 1",
+                 "Value",
+                 "second")>]
+    member _.``an instance field of a class or a value that adds to the initialization of a file is a declaration addition``
         (before: string, after: string, kind: string, name: string)
         =
         use harness = new DiffTestHarness()

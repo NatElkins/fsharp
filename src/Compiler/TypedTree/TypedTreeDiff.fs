@@ -1722,9 +1722,10 @@ let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Ma
 
     rude
 
-/// True when the baseline file has no initialization and every action of the updated file
-/// initializes a module value that the edit adds. The added initialization then runs for the first
-/// time, so nothing runs again.
+/// True when the actions of the updated file are those of the baseline, in the same order, and the
+/// initializers of module values that the edit adds. The type initializer of the file gets the added
+/// initializers. The runtime runs it only if the file has not initialized yet, so nothing runs again,
+/// and the values of a file that has initialized start with their default values.
 let private initializesOnlyAddedValues (baseline: FileSnapshot) (updated: FileSnapshot) =
     let addedInitializers =
         updated.Bindings
@@ -1737,9 +1738,9 @@ let private initializesOnlyAddedValues (baseline: FileSnapshot) (updated: FileSn
                 |> Seq.map (fun _ -> identityNode "initializer" [ key ]))
         |> fun actions -> HashSet(actions, StringComparer.Ordinal)
 
-    baseline.ModuleActions.IsEmpty
-    && updated.ModuleActions
-       |> List.forall (fun struct (_, action) -> addedInitializers.Contains action)
+    updated.ModuleActions
+    |> List.filter (fun struct (_, action) -> not (addedInitializers.Contains action))
+    |> (=) baseline.ModuleActions
 
 /// Compares checked files without code emission. Identity resolution propagates cancellation.
 let diffImplementationFile (g: TcGlobals) (baseline: CheckedImplFile) (updated: CheckedImplFile) : TypedTreeDiffResult =

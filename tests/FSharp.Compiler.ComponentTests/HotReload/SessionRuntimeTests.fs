@@ -45,6 +45,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
         |> Async.RunSynchronously
 
     let mutable references: string list = []
+    let mutable extraOptions: string list = []
 
     let options () =
         { scriptOptions with
@@ -54,6 +55,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
                     yield! [| "--target:library"; "--langversion:preview"; "--optimize-"; "--debug:portable"; "--deterministic"; $"--out:{outputPath}" |]
                     for reference in references do
                         yield $"-r:{reference}"
+                    yield! extraOptions
                     yield! scriptOptions.OtherOptions
                 |]
         }
@@ -62,6 +64,11 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
     member _.References
         with get () = references
         and set value = references <- value
+
+    /// Compiler options that the next build adds after the defaults, such as another target.
+    member _.Options
+        with get () = extraOptions
+        and set value = extraOptions <- value
 
     member _.Snapshot =
         FSharpProjectSnapshot.FromOptions(options (), DocumentSource.FileSystem)
@@ -474,10 +481,33 @@ let ``An added module value waits for the static field capability and then reads
     session.Commit()
     Assert.Equal(8, read ())
 
-    // The file's initializer has run now, so it would not run the initializer of a second value.
-    let second = moduleValueSource $"{total}\nlet mutable extra = 7" "total + extra"
-    Assert.Contains("cannot be reapplied", project.Edit(session, second) |> expectRestart)
-    Assert.Equal(8, read ())
+    // The file has initialized now. An edit that changes its startup code, or adds a side effect to
+    // it, is refused whole, and the values keep their state.
+    let extra = "let mutable extra = 7"
+    let changedTotal = total.Replace("41", "42")
+
+    for source, reason in
+        [
+            moduleValueSource $"{total}\n{extra}\ndo total <- 100" "total + extra", "cannot be reapplied"
+            moduleValueSource $"{changedTotal}\n{extra}" "total + extra", "cannot be reapplied"
+            // The existing value moves down a line, which renames the field that its initializer sets.
+            moduleValueSource $"{extra}\n{total}" "total + extra", "total@"
+        ] do
+        Assert.Contains(reason, project.Edit(session, source) |> expectRestart)
+        Assert.Equal(8, read ())
+
+    // A second value goes into the type initializer of the file. The runtime does not run it again,
+    // so the value starts at its default value.
+    apply assembly (project.Edit(session, moduleValueSource $"{total}\n{extra}" "total + extra") |> expectDelta)
+    session.Commit()
+    let extraProperty = counter.GetProperty("extra")
+    Assert.Equal(0, extraProperty.GetValue(null) :?> int)
+    Assert.Equal(7, read ())
+    extraProperty.SetValue(null, 13)
+    Assert.Equal(13, extraProperty.GetValue(null) :?> int)
+    Assert.Equal(7, property.GetValue(null) :?> int)
+    property.SetValue(null, 9)
+    Assert.Equal(22, read ())
 #endif
 
 [<FactForNETCOREAPP>]
@@ -668,3 +698,52 @@ let ``An edit that changes only a parameter default is refused, and a retry that
     Assert.Equal(box 2, factor.DefaultValue)
 #endif
 
+[<FactForNETCOREAPP>]
+let ``A value added to the entry file of an executable after its entry point ran starts at its default value`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let source declarations readBody = moduleValueSource declarations readBody + "\n[<EntryPoint>]\nlet main _ = 0\n"
+    let total = "let mutable total = 41"
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "EntryFileValue", source total "total", Options = [ "--target:exe" ])
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    assembly.EntryPoint.Invoke(null, [| box Array.empty<string> |]) |> ignore
+    let counter = assembly.GetType("Sample.Counter")
+    let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(41, read ())
+
+    apply assembly (project.Edit(session, source $"{total}\nlet mutable extra = 7" "total + extra") |> expectDelta)
+    session.Commit()
+    Assert.Equal(41, read ())
+    counter.GetProperty("extra").SetValue(null, 13)
+    Assert.Equal(54, read ())
+#endif
+
+/// An executable whose last file has no entry point sets its values in 'main@'. A --realsig+ build
+/// sets them in a method that the type initializer of the module calls.
+[<Theory>]
+[<InlineData("--target:exe", "no single initializer")>]
+[<InlineData("--realsig+", "does not set the field")>]
+let ``A value whose field the type initializer does not set is refused and stages nothing`` (option: string, reason: string) =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let total = "let mutable total = 41"
+    let name = if option = "--realsig+" then "RealsigValue" else "MainValue"
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, moduleValueSource total "total", Options = [ option ])
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+
+    match assembly.EntryPoint with
+    | null -> ()
+    | entryPoint -> entryPoint.Invoke(null, [||]) |> ignore
+
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(41, read ())
+    Assert.Contains(reason, project.Edit(session, moduleValueSource $"{total}\nlet mutable extra = 7" "total + extra") |> expectRestart)
+    apply assembly (project.Edit(session, moduleValueSource total "total + 1") |> expectDelta)
+    Assert.Equal(42, read ())
+#endif

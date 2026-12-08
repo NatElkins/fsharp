@@ -207,7 +207,8 @@ module DeltaBuilderTests =
     let private backingField = fieldKey startup "total@4" "System.Int32"
     let private trigger = fieldKey startup "init@" "System.Int32"
 
-    let private resolveModuleValue (running: DefinitionTokens) =
+    /// Resolves the added value 'total'. The fresh initializer sets its field when initializerSetsField.
+    let private resolveModuleValue initializerSetsField (running: DefinitionTokens) =
         let fresh =
             definitions [ "Sample.Counter"; startup ] [ getter; setter; initializer ]
             |> withFields [ backingField; fieldKey startup "other@9" "System.Int32"; trigger ]
@@ -224,20 +225,32 @@ module DeltaBuilderTests =
             (fun _ -> None)
             (fun _ -> DeltaBuilder.AddedValueShape.ModuleValue true)
             (fun key -> if key = getter then ValueSome backingField else ValueNone)
+            (fun method field -> initializerSetsField && method = initializer && field = backingField)
             [ added SymbolKind.Value [ "Sample"; "Counter" ] "total" ]
 
     [<Fact>]
     let ``An added module value declares its accessors, the field its getter reads and the new initializer of that field`` () =
-        match resolveModuleValue (definitions [ "Sample.Counter"; startup ] []) with
+        match resolveModuleValue true (definitions [ "Sample.Counter"; startup ] []) with
         | Ok members ->
             Assert.Equal<MethodDefinitionKey list>([ getter; setter; initializer ], members.Methods)
             // The other new field of the startup class is not this value's, so it stays undeclared.
             Assert.Equal<FieldDefinitionKey list>([ backingField; trigger ], members.Fields)
+            Assert.Empty(members.UpdatedInitializers)
         | Error refused -> failwith $"Expected the value to resolve, got %A{refused}"
 
     [<Fact>]
-    let ``An added module value is refused when the running module already initializes its field's class`` () =
-        match resolveModuleValue (definitions [ "Sample.Counter"; startup ] [ initializer ]) with
-        | Error [ refused ] -> Assert.Contains("would not run", refused.Message)
-        | result -> failwith $"Expected a refusal, got %A{result}"
+    let ``An added module value updates the running initializer of its field's class`` () =
+        match resolveModuleValue true (definitions [ "Sample.Counter"; startup ] [ initializer ] |> withFields [ trigger ]) with
+        | Ok members ->
+            Assert.Equal<MethodDefinitionKey list>([ getter; setter ], members.Methods)
+            Assert.Equal<FieldDefinitionKey list>([ backingField ], members.Fields)
+            Assert.Equal<MethodDefinitionKey list>([ initializer ], members.UpdatedInitializers)
+        | Error refused -> failwith $"Expected the value to resolve, got %A{refused}"
 
+    [<Fact>]
+    let ``An added module value is refused when the initializer of its field's class does not set the field`` () =
+        // Under --realsig+ the field is on the module class, and its initializer calls a method that sets it.
+        for running in [ definitions [ "Sample.Counter"; startup ] []; definitions [ "Sample.Counter"; startup ] [ initializer ] ] do
+            match resolveModuleValue false running with
+            | Error [ refused ] -> Assert.Contains("does not set the field", refused.Message)
+            | result -> failwith $"Expected a refusal, got %A{result}"

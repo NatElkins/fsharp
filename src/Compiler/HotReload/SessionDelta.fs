@@ -4,6 +4,8 @@ module internal FSharp.Compiler.HotReload.SessionDelta
 open System
 open System.Buffers.Binary
 open System.Collections.Immutable
+open System.Reflection
+open System.Reflection.Emit
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
@@ -131,6 +133,79 @@ let private staticFieldReadBy (image: byte[]) (fresh: DefinitionTokens) getter =
                     ValueSome(fieldDefinitionKey reader (MetadataTokens.FieldDefinitionHandle(fieldToken &&& 0x00FFFFFF)))
                 else
                     ValueNone
+
+/// The operand type of each IL opcode, by opcode value.
+let private operandTypes =
+    lazy
+        (typeof<OpCodes>.GetFields(BindingFlags.Public ||| BindingFlags.Static)
+         |> Seq.map (fun field ->
+             let opCode = field.GetValue(null) :?> OpCode
+             int (uint16 opCode.Value), opCode.OperandType)
+         |> dict)
+
+/// The size of an IL operand that starts at an offset, or ValueNone for one that cannot be read.
+let private operandSize (il: byte[]) offset operandType =
+    match operandType with
+    | OperandType.InlineNone -> ValueSome 0
+    | OperandType.ShortInlineBrTarget
+    | OperandType.ShortInlineI
+    | OperandType.ShortInlineVar -> ValueSome 1
+    | OperandType.InlineVar -> ValueSome 2
+    | OperandType.InlineBrTarget
+    | OperandType.InlineField
+    | OperandType.InlineI
+    | OperandType.InlineMethod
+    | OperandType.InlineSig
+    | OperandType.InlineString
+    | OperandType.InlineTok
+    | OperandType.InlineType
+    | OperandType.ShortInlineR -> ValueSome 4
+    | OperandType.InlineI8
+    | OperandType.InlineR -> ValueSome 8
+    | OperandType.InlineSwitch when offset + 4 <= il.Length ->
+        ValueSome(4 + 4 * BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, offset, 4)))
+    | _ -> ValueNone
+
+/// True when a method of the fresh image stores a static field: its body has an `stsfld` of the
+/// field. False for a body that cannot be read.
+let private storesStaticField (image: byte[]) (fresh: DefinitionTokens) method field =
+    match fresh.Methods.TryFind method, fresh.Fields.TryFind field with
+    | Some methodToken, Some fieldToken ->
+        use pe = new PEReader(ImmutableArray.Create<byte>(image))
+
+        let methodDef =
+            pe.GetMetadataReader().GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(methodToken &&& 0x00FFFFFF))
+
+        match
+            if methodDef.RelativeVirtualAddress = 0 then
+                null
+            else
+                pe.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()
+        with
+        | null -> false
+        | il ->
+            let rec scan offset =
+                if offset >= il.Length then
+                    false
+                else
+                    let opCode, operand =
+                        if il[offset] = 0xFEuy && offset + 1 < il.Length then
+                            0xFE00 ||| int il[offset + 1], offset + 2
+                        else
+                            int il[offset], offset + 1
+
+                    match operandTypes.Value.TryGetValue opCode with
+                    | false, _ -> false
+                    | true, operandType ->
+                        match operandSize il operand operandType with
+                        | ValueSome size when operand + size <= il.Length ->
+                            (opCode = int ILOpCode.Stsfld
+                             && BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, operand, 4)) = fieldToken)
+                            || scan (operand + size)
+                        | _ -> false
+
+            scan 0
+    | _ -> false
 
 /// A build without hot reload names puts the source line of a closure or state machine class after
 /// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
@@ -479,6 +554,7 @@ let emit
                     containingTypeOf
                     shapeOf
                     (staticFieldReadBy image freshDefinitions)
+                    (storesStaticField image freshDefinitions)
                     addedValues
 
             let fields =
@@ -490,6 +566,10 @@ let emit
                 | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
                 | Ok evidence ->
                     let pairs = methodTokenPairs committed freshDefinitions
+
+                    let updatedMethods =
+                        [ yield! updatedMethods; yield! addedValues.UpdatedInitializers ]
+                        |> List.distinct
 
                     let updatedTokens =
                         updatedMethods

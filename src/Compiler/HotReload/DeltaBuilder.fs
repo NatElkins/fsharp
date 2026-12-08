@@ -218,6 +218,9 @@ type AddedMembers =
     {
         Methods: MethodDefinitionKey list
         Fields: FieldDefinitionKey list
+        /// The type initializers of the running module that set the added fields. The runtime runs
+        /// one only if its class has not initialized yet.
+        UpdatedInitializers: MethodDefinitionKey list
     }
 
 let private collectResolved (resolved: Result<'T, RudeEdit> list) =
@@ -251,13 +254,15 @@ let private resolveAccessor (fresh: DefinitionTokens) declaringType name paramet
 let private int32Type = RuntimeTypeIdentity.NamedType("System.Int32", [])
 
 /// The rows of an added module value: its accessors, and the static field that its getter reads.
-/// A field needs the static initializer of its type to set it, so the running module must not
-/// hold that initializer yet: one that already ran would not run the added initialization. The
-/// initializer and the 'init@' field that triggers it are then new, and they come with the value.
+/// The type initializer of the field's class must set the field. A new initializer comes with the
+/// value, with the 'init@' field that triggers it. An initializer of the running module is updated
+/// instead. The runtime does not run it again, so in a class that has initialized, the value
+/// starts with its default value.
 let private resolveModuleValue
     (running: DefinitionTokens)
     (fresh: DefinitionTokens)
     (staticFieldReadBy: MethodDefinitionKey -> FieldDefinitionKey voption)
+    (storesStaticField: MethodDefinitionKey -> FieldDefinitionKey -> bool)
     (symbol: SymbolId)
     (signature: MemberSignature)
     declaringType
@@ -280,7 +285,13 @@ let private resolveModuleValue
         let accessors = getter :: setter
 
         match staticFieldReadBy getter with
-        | ValueNone -> Ok { Methods = accessors; Fields = [] }
+        | ValueNone ->
+            Ok
+                {
+                    Methods = accessors
+                    Fields = []
+                    UpdatedInitializers = []
+                }
         | ValueSome field when ilTypeIdentity field.FieldType <> valueType || running.Fields.ContainsKey field ->
             Error $"The getter of '{describeSymbol symbol}' reads a field that the value does not add."
         | ValueSome field ->
@@ -292,9 +303,15 @@ let private resolveModuleValue
                 |> Seq.toList
 
             match initializerOf running, initializerOf fresh with
-            | _ :: _, _ ->
-                Error
-                    $"The running module already initializes '{field.DeclaringType}', so the initializer of '{describeSymbol symbol}' would not run."
+            | _, [ initializer ] when not (storesStaticField initializer field) ->
+                Error $"The type initializer of '{field.DeclaringType}' does not set the field of '{describeSymbol symbol}'."
+            | [ _ ], [ initializer ] ->
+                Ok
+                    {
+                        Methods = accessors
+                        Fields = [ field ]
+                        UpdatedInitializers = [ initializer ]
+                    }
             | [], [ initializer ] ->
                 let trigger =
                     fresh.Fields.Keys
@@ -309,8 +326,9 @@ let private resolveModuleValue
                     {
                         Methods = [ yield! accessors; initializer ]
                         Fields = [ field; yield! trigger ]
+                        UpdatedInitializers = []
                     }
-            | [], _ -> Error $"The fresh image has no single initializer of '{field.DeclaringType}' for '{describeSymbol symbol}'."
+            | _ -> Error $"The fresh image has no single initializer of '{field.DeclaringType}' for '{describeSymbol symbol}'."
 
 /// The methods and fields of the fresh image that added values compile to. A function or member
 /// resolves by runtime signature like an updated member, so each accessor of an overloaded indexer
@@ -324,6 +342,7 @@ let resolveAddedValues
     (containingTypeOf: Stamp -> string option)
     (shapeOf: Stamp -> AddedValueShape)
     (staticFieldReadBy: MethodDefinitionKey -> FieldDefinitionKey voption)
+    (storesStaticField: MethodDefinitionKey -> FieldDefinitionKey -> bool)
     (added: RudeEdit list)
     =
     added
@@ -333,11 +352,16 @@ let resolveAddedValues
             match shapeOf symbol.Stamp, signatureOf symbol.Stamp with
             | AddedValueShape.Method, _ ->
                 resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
-                |> Result.map (fun key -> { Methods = [ key ]; Fields = [] })
+                |> Result.map (fun key ->
+                    {
+                        Methods = [ key ]
+                        Fields = []
+                        UpdatedInitializers = []
+                    })
             | AddedValueShape.ModuleValue isMutable, ValueSome signature ->
                 resolveDeclaringType fresh symbol None
                 |> Result.bind (fun declaringType ->
-                    resolveModuleValue running fresh staticFieldReadBy symbol signature declaringType isMutable)
+                    resolveModuleValue running fresh staticFieldReadBy storesStaticField symbol signature declaringType isMutable)
             | AddedValueShape.ModuleValue _, ValueNone ->
                 Error $"Unable to resolve '{describeSymbol symbol}' because its runtime type is unknown."
             |> Result.mapError (fun reason -> { edit with Message = reason })
@@ -347,6 +371,7 @@ let resolveAddedValues
         {
             Methods = members |> List.collect _.Methods |> List.distinct
             Fields = members |> List.collect _.Fields |> List.distinct
+            UpdatedInitializers = members |> List.collect _.UpdatedInitializers |> List.distinct
         })
 
 /// The fields of the fresh image that instance fields added to classes of the running module
