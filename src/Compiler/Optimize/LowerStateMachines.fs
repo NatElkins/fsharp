@@ -151,7 +151,8 @@ type LoweredStateMachine =
          thisVars: ValRef list *
          moveNext: (Val * Expr) *
          setStateMachine: (Val * Val * Expr) *
-         afterCode: (Val * Expr)
+         afterCode: (Val * Expr) *
+         resumePointCount: int
 
 type LoweredStateMachineResult =
     /// A state machine was recognised and was compilable
@@ -439,7 +440,8 @@ type LowerStateMachine(g: TcGlobals, outerResumableCodeDefns: ValMap<Expr>) =
                     (templateStructTy, dataTy, stateVars, thisVars,
                         (moveNextThisVar, moveNextExprR),
                         (setStateMachineThisVar, setStateMachineStateVar, setStateMachineBodyR),
-                        (afterCodeThisVar, afterCodeBodyR))
+                        (afterCodeThisVar, afterCodeBodyR),
+                        pcCount)
             ValueSome (env, remake2, moveNextBody)
         | _ ->
             ValueNone

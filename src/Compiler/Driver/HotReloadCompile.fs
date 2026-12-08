@@ -35,8 +35,15 @@ let prepareCodegen (g: TcGlobals) (CheckedAssemblyAfterOptimization implFiles) =
         Names = ClosureNameAllocationState.installClosureNameState compilerGlobalState (assignedClosureNames members)
     }
 
-/// The EnC lambda maps of the closures that took occurrence names, by method name, for the
-/// portable PDB.
+/// The EnC lambda maps of the closures that took occurrence names and the EnC state maps of the
+/// state machines, by method name, for the portable PDB.
 let methodDebugInfoRows (codegen: HotReloadCodegen) (ilModule: ILModuleDef) =
-    emittedClosures codegen.Members (codegen.Names.EmittedNames()) ilModule
-    |> lambdaMapRows
+    let isUniqueMethodName = uniqueMethodNames ilModule
+
+    let lambdaMaps =
+        emittedClosures codegen.Members (codegen.Names.EmittedNames()) isUniqueMethodName
+        |> lambdaMapRows
+
+    (lambdaMaps, stateMapRows (codegen.Names.StateMachines()) isUniqueMethodName)
+    ||> Map.fold (fun rows methodName stateMap ->
+        Map.add methodName [ yield! Map.tryFind methodName rows |> Option.defaultValue []; stateMap ] rows)

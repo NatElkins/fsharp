@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All Rights Reserved.
 
-/// Names the closures of a hot reload compile by lambda occurrence, and writes the EnC lambda
-/// maps from which a session started from disk reads the names back.
+/// Names the closures of a hot reload compile by lambda occurrence, and writes the EnC lambda maps
+/// from which a session started from disk reads the names back, and the EnC state machine state maps.
 module internal FSharp.Compiler.HotReloadClosureNames
 
 open System
@@ -84,7 +84,7 @@ let assignedClosureNames (members: NamedMember list) =
 
 /// The method names that identify exactly one IL method of the module. The PDB writer attaches
 /// debug information to no other name.
-let private uniqueMethodNames (ilModule: ILModuleDef) =
+let uniqueMethodNames (ilModule: ILModuleDef) =
     let counts = Dictionary<string, int>(StringComparer.Ordinal)
 
     let rec countTypeDef (typeDef: ILTypeDef) =
@@ -105,9 +105,7 @@ let private uniqueMethodNames (ilModule: ILModuleDef) =
 
 /// The closures that IlxGen emitted under occurrence names, by the compiled name of their member.
 /// A lambda that IlxGen did not lower to a closure, such as one in resumable code, has no entry.
-let emittedClosures (members: NamedMember list) (emittedNamesByStamp: Map<int64, string>) (ilModule: ILModuleDef) =
-    let isUniqueMethodName = uniqueMethodNames ilModule
-
+let emittedClosures (members: NamedMember list) (emittedNamesByStamp: Map<int64, string>) isUniqueMethodName =
     members
     |> List.choose (fun namedMember ->
         let closures =
@@ -154,3 +152,33 @@ let lambdaMapRows (emitted: Map<string, EmittedClosure list>) =
             }
 
         [ row ])
+
+/// The EnC state machine state map of each method that starts one state machine with resume points.
+/// The lowering numbers the resume points in order, so the ordinal of a state is its key.
+let stateMapRows (resumePointCountsByMethodName: Map<string, int list>) isUniqueMethodName =
+    resumePointCountsByMethodName
+    |> Map.toSeq
+    |> Seq.choose (fun (methodName, counts) ->
+        match counts with
+        | [ count ] when count > 0 && isUniqueMethodName methodName ->
+            let info =
+                { EncMethodDebugInformation.Empty with
+                    StateMachineStates =
+                        [
+                            for ordinal in 0 .. count - 1 ->
+                                {
+                                    StateNumber = ordinal + 1
+                                    SyntaxOffset = ordinal
+                                }
+                        ]
+                }
+
+            let row: PdbMethodCustomDebugInfo =
+                {
+                    KindGuid = PortableCustomDebugInfoKinds.encStateMachineStateMap
+                    Blob = serializeStateMachineStates info
+                }
+
+            Some(methodName, row)
+        | _ -> None)
+    |> Map.ofSeq
