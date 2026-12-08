@@ -982,6 +982,12 @@ let main4
     ReportTime tcConfig "TAST -> IL"
     use _ = UseBuildPhase BuildPhase.IlxGen
 
+    let hotReloadCodegen =
+        if tcConfig.hotReloadDeltas then
+            ValueSome(HotReloadCompile.prepareCodegen tcGlobals optimizedImpls)
+        else
+            ValueNone
+
     // traitCtxtNone: post-typecheck codegen — SRTP constraints already resolved, no TcEnv available (audited for RFC FS-1043)
     let ilxGenerator =
         CreateIlxAssemblyGenerator(
@@ -1054,6 +1060,7 @@ let main4
         outfile,
         pdbfile,
         ilxMainModule,
+        hotReloadCodegen,
         signingInfo,
         exiter,
         ilSourceDocs,
@@ -1072,6 +1079,7 @@ let main5
           outfile,
           pdbfile,
           ilxMainModule,
+          hotReloadCodegen,
           signingInfo,
           exiter: Exiter,
           ilSourceDocs,
@@ -1098,6 +1106,7 @@ let main5
         tcGlobals,
         diagnosticsLogger,
         ilxMainModule,
+        hotReloadCodegen,
         outfile,
         pdbfile,
         signingInfo,
@@ -1116,6 +1125,7 @@ let main6
           tcGlobals: TcGlobals,
           diagnosticsLogger: DiagnosticsLogger,
           ilxMainModule,
+          hotReloadCodegen,
           outfile,
           pdbfile,
           signingInfo,
@@ -1215,7 +1225,10 @@ let main6
                             referenceAssemblySignatureHash = None
                             pathMap = tcConfig.pathMap
                             moduleCustomDebugInfoRows = []
-                            methodCustomDebugInfoRows = Map.empty
+                            methodCustomDebugInfoRows =
+                                match hotReloadCodegen with
+                                | ValueSome codegen -> HotReloadCompile.methodDebugInfoRows codegen ilxMainModule
+                                | ValueNone -> Map.empty
                         },
                         ilxMainModule,
                         normalizeAssemblyRefs
