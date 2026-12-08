@@ -131,6 +131,9 @@ type DeltaChain =
         /// The shape of each type that deltas added, by TypeDef row. A later delta checks a
         /// compiler-generated class against it, as it checks an original class against its image.
         AddedTypes: Map<int, HotReloadMetadataIdentity.TypeShape>
+        /// The names that deltas gave parameters of methods that the original image holds, by
+        /// Param row.
+        ParameterNames: Map<int, string>
         /// The last code of each method whose code a delta changed, by method token, as
         /// IlxDeltaEmitter compares bodies.
         ChangedCode: Map<int, byte[]>
@@ -159,6 +162,7 @@ let emptyDeltaChain =
         AddedProperties = Set.empty
         AddedEvents = Set.empty
         AddedTypes = Map.empty
+        ParameterNames = Map.empty
         ChangedCode = Map.empty
         UnprovenClasses = Set.empty
     }
