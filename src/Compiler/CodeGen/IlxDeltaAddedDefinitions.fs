@@ -315,6 +315,15 @@ type AddedDefinitions
 
     member _.Methods = methods
 
+    /// The TypeDef rows that declare an added method or field.
+    member _.DeclaringTypeRows =
+        [
+            for added in methods do
+                added.DeclaringTypeRow
+            for added in fields do
+                added.DeclaringTypeRow
+        ]
+
     member _.TryMethod(freshHandle: MethodDefinitionHandle) =
         methods |> List.tryFind (fun added -> added.FreshHandle = freshHandle)
 
