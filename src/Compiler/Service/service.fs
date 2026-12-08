@@ -3,6 +3,7 @@
 namespace FSharp.Compiler.CodeAnalysis
 
 open System
+open System.IO
 open Internal.Utilities.Collections
 open Internal.Utilities.Library
 open FSharp.Compiler
@@ -16,6 +17,8 @@ open FSharp.Compiler.CompilerOptions
 open FSharp.Compiler.Diagnostics
 open FSharp.Compiler.Driver
 open FSharp.Compiler.DiagnosticsLogger
+open FSharp.Compiler.EditAndContinue
+open FSharp.Compiler.HotReload
 open FSharp.Compiler.Symbols
 open FSharp.Compiler.Tokenization
 open FSharp.Compiler.Text
@@ -169,6 +172,39 @@ type FSharpChecker
 
         withEnvOverride
 
+    let tryGetOutputPathFromCommandLineOptions (projectFileName: string) (otherOptions: string array) =
+        let projectDirectory =
+            if String.IsNullOrWhiteSpace projectFileName then
+                Directory.GetCurrentDirectory()
+            else
+                match Path.GetDirectoryName(Path.GetFullPath projectFileName) with
+                | null
+                | "" -> Directory.GetCurrentDirectory()
+                | directory -> directory
+
+        let resolve (path: string) =
+            Path.GetFullPath(Path.Combine(projectDirectory, path.Trim().Trim('"')))
+
+        let inlineOutput =
+            otherOptions
+            |> Array.tryPick (fun option ->
+                [ "--out:"; "-o:" ]
+                |> List.tryPick (fun prefix ->
+                    if option.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) then
+                        Some(resolve (option.Substring prefix.Length))
+                    else
+                        None))
+
+        match inlineOutput with
+        | Some path -> Some path
+        | None ->
+            match
+                otherOptions
+                |> Array.tryFindIndex (fun option -> String.Equals(option, "-o", StringComparison.OrdinalIgnoreCase))
+            with
+            | Some index when index + 1 < otherOptions.Length -> Some(resolve otherOptions[index + 1])
+            | _ -> None
+
     static member getParallelReferenceResolutionFromEnvironment() =
         getParallelReferenceResolutionFromEnvironment ()
 
@@ -244,6 +280,25 @@ type FSharpChecker
             useTransparentCompiler,
             ?transparentCompilerCacheSizes = transparentCompilerCacheSizes
         )
+
+    member this.CreateHotReloadSession(?capabilities: string seq) =
+        if not keepAssemblyContents then
+            invalidOp
+                "Hot reload APIs require the checker to be created with keepAssemblyContents=true. Pass keepAssemblyContents=true when calling FSharpChecker.Create."
+
+        use _ = Activity.startNoTags "FSharpChecker.CreateHotReloadSession"
+
+        new FSharpHotReloadSession(
+            (fun projectSnapshot opName -> this.ParseAndCheckProject(projectSnapshot, userOpName = opName)),
+            (fun projectSnapshot ->
+                tryGetOutputPathFromCommandLineOptions projectSnapshot.ProjectFileName (List.toArray projectSnapshot.OtherOptions)),
+            capabilities
+            |> Option.map EditAndContinueCapabilities.Parse
+            |> Option.defaultValue EditAndContinueCapabilities.BaselineOnly
+        )
+
+    member _.HotReloadCapabilities =
+        FSharpHotReloadCapabilities.FromInternalFlags HotReloadCapability.current.Flags
 
     member _.UsesTransparentCompiler = useTransparentCompiler = Some true
 

@@ -1,0 +1,274 @@
+/// Builds the update for one project of a hot reload session from a fresh on-disk compile.
+module internal FSharp.Compiler.HotReload.SessionDelta
+
+open System
+open System.Buffers.Binary
+open System.Collections.Immutable
+open System.Reflection.Metadata
+open System.Reflection.PortableExecutable
+
+open FSharp.Compiler.AbstractIL.BinaryConstants
+open FSharp.Compiler.AbstractIL.IL
+open FSharp.Compiler.AbstractIL.ILBinaryReader
+open FSharp.Compiler.CodeGen
+open FSharp.Compiler.HotReload.DeltaBuilder
+open FSharp.Compiler.HotReload.MemberSignatures
+open FSharp.Compiler.HotReload.SequencePoints
+open FSharp.Compiler.HotReloadMetadataIdentity
+open FSharp.Compiler.HotReloadState
+open FSharp.Compiler.IlxDeltaAddedDefinitions
+open FSharp.Compiler.IlxDeltaEmitter
+open FSharp.Compiler.TcGlobals
+open FSharp.Compiler.TypedTree
+
+[<RequireQualifiedAccess>]
+type HotReloadError =
+    | NoChanges
+    /// The edit changes code, but the build output is the one the session already holds.
+    | StaleOutput
+    | UnsupportedEdit of RudeEditDiagnostic list
+
+type AddedOrChangedMethod =
+    {
+        MethodToken: int
+        LocalSignatureToken: int
+        /// The offset of the method body header in the delta's IL.
+        CodeOffset: int
+        CodeLength: int
+    }
+
+/// An update for the host to apply, and the generation the session stages until the host commits
+/// or discards it.
+type SessionUpdate =
+    {
+        Delta: IlxDelta
+        AddedOrChangedMethods: AddedOrChangedMethod list
+        Pending: HotReloadProjectGeneration
+    }
+
+[<Literal>]
+let PendingUpdateMessage =
+    "A hot reload update is already pending. Commit or discard it before emitting another update."
+
+/// True when the portable PDB was written with the image, so its debug data describes it.
+let pdbMatchesImage (image: byte[]) (pdb: byte[]) =
+    match ILBaselineReader.readCodeViewContentIdFromBytes image, ILBaselineReader.readPortablePdbMetadata pdb with
+    | Some contentId, Some metadata -> metadata.ContentId.AsSpan().SequenceEqual(ReadOnlySpan contentId)
+    | _ -> false
+
+/// The sequence points of a module's methods, by MethodDef token.
+let readSequencePoints (pdb: byte[] option) =
+    pdb |> Option.map decodeMethodSequencePoints |> Option.defaultValue Map.empty
+
+// The typed tree diff does not see assembly and module attributes, and a delta cannot carry them.
+let private moduleLevelAttributes (image: byte[]) =
+    let options: ILReaderOptions =
+        {
+            pdbDirPath = None
+            reduceMemoryUsage = ReduceMemoryFlag.Yes
+            metadataOnly = MetadataOnlyFlag.Yes
+            tryGetMetadataSnapshot = fun _ -> None
+        }
+
+    use reader = OpenILModuleReaderFromBytes "hot-reload-image" image options
+    let ilModule = reader.ILModuleDef
+
+    let assemblyAttributes =
+        match ilModule.Manifest with
+        | Some manifest -> manifest.CustomAttrs.AsList()
+        | None -> []
+
+    struct (ilModule.CustomAttrs.AsList(), assemblyAttributes)
+
+/// Pairs the MethodDef token of each method of the fresh image with the running module's token.
+let private methodTokenPairs (committed: HotReloadProjectGeneration) (image: byte[]) =
+    use pe = new PEReader(ImmutableArray.Create<byte>(image))
+    let fresh = readDefinitionTokens (pe.GetMetadataReader())
+
+    [
+        for KeyValue(key, freshToken) in fresh.Methods do
+            match committed.Baseline.Definitions.Methods.TryFind key with
+            | Some token -> freshToken, token
+            | None -> ()
+    ]
+
+type private LineAnalysis =
+    {
+        /// Running-module tokens of the methods the edit does not update but whose sequence points
+        /// changed. The delta recompiles them, so the debugger takes their new lines from its PDB.
+        Recompile: int list
+        /// The fresh sequence points by running-module token, or None without a usable fresh PDB.
+        Fresh: Map<int, MethodSequencePoints> option
+    }
+
+/// Compares the sequence points of every method the edit does not update with the ones the
+/// debugger holds.
+let private analyzeLines (committed: Map<int, MethodSequencePoints>) (freshPdb: byte[] option) pairs (updatedTokens: Set<int>) =
+    match freshPdb with
+    | Some pdb when not committed.IsEmpty ->
+        let freshPoints = decodeMethodSequencePoints pdb
+
+        let recompile =
+            pairs
+            |> List.filter (fun (freshToken, token) ->
+                not (updatedTokens.Contains token)
+                && Map.tryFind token committed <> Map.tryFind freshToken freshPoints)
+            |> List.map snd
+
+        {
+            Recompile = recompile |> List.distinct |> List.sort
+            Fresh =
+                pairs
+                |> List.choose (fun (freshToken, token) -> Map.tryFind freshToken freshPoints |> Option.map (fun points -> token, points))
+                |> Map.ofList
+                |> Some
+        }
+    | _ -> { Recompile = []; Fresh = None }
+
+/// The method bodies a delta carries, read back from its MethodDef rows and body headers.
+let private methodBodies (delta: IlxDelta) =
+    use provider =
+        MetadataReaderProvider.FromMetadataImage(ImmutableArray.Create<byte>(delta.Metadata))
+
+    let reader = provider.GetMetadataReader()
+
+    // The rows of a delta table are in the order of the table's EncMap entries.
+    let methodTokens =
+        delta.EncMap
+        |> Array.choose (fun (table, row) ->
+            if table = TableNames.Method then
+                Some(0x06000000 ||| row)
+            else
+                None)
+
+    let readInt32 offset =
+        BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(delta.IL, offset, 4))
+
+    reader.MethodDefinitions
+    |> Seq.mapi (fun row handle -> methodTokens[row], reader.GetMethodDefinition(handle).RelativeVirtualAddress)
+    |> Seq.filter (fun (_, offset) -> offset > 0)
+    |> Seq.map (fun (token, offset) ->
+        let isFat = delta.IL[offset] &&& 3uy = 3uy
+
+        {
+            MethodToken = token
+            LocalSignatureToken = if isFat then readInt32 (offset + 8) else 0
+            CodeOffset = offset
+            CodeLength =
+                if isFat then
+                    readInt32 (offset + 4)
+                else
+                    int (delta.IL[offset] >>> 2)
+        })
+    |> Seq.toList
+
+let private refuse diagnostics =
+    Error(HotReloadError.UnsupportedEdit diagnostics)
+
+let private emitBodies (session: HotReloadSession) methods image pdb =
+    match methods with
+    | [] -> Ok ValueNone
+    | methods ->
+        let request =
+            {
+                Baseline = session.Project.Committed.Baseline
+                UpdatedMethods = methods
+                Additions = DefinitionAdditions.None
+                Image = image
+                Pdb = pdb
+                ProvenClosureClasses = Map.empty
+            }
+
+        match emitMethodBodyDelta request with
+        | Error refusal -> refuse [ RudeEditDiagnostics.unsupported refusal.Message ]
+        | Ok ValueNone -> Ok ValueNone
+        | Ok(ValueSome delta) ->
+            match delta.RequiredCapabilities |> List.filter (session.Capabilities.Supports >> not) with
+            | [] -> Ok(ValueSome delta)
+            | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
+
+let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+    let committed = session.Project.Committed
+
+    match delta with
+    | ValueNone -> Error HotReloadError.NoChanges
+    | ValueSome delta ->
+        Ok
+            {
+                Delta = delta
+                AddedOrChangedMethods = methodBodies delta
+                Pending =
+                    {
+                        Baseline = delta.NextBaseline
+                        SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
+                        ImplementationFiles = fresh
+                        Output = observed
+                    }
+            }
+
+/// <summary>
+/// Builds the update for a project from a fresh compile: its checked implementation files, and the
+/// image and portable PDB that the build wrote. Nothing is staged. The caller stages
+/// <c>SessionUpdate.Pending</c>.
+/// </summary>
+let emit
+    (g: TcGlobals)
+    (session: HotReloadSession)
+    (fresh: CheckedAssemblyAfterOptimization)
+    (image: byte[])
+    (pdb: byte[] option)
+    (observed: ObservedOutput)
+    =
+    let committed = session.Project.Committed
+
+    let valsByStamp =
+        Map.foldBack Map.add (valsByStamp committed.ImplementationFiles) (valsByStamp fresh)
+
+    let signatureOf stamp =
+        match valsByStamp.TryFind stamp with
+        | Some var -> tryMemberSignature g var
+        | None -> ValueNone
+
+    let diff = diffImplementations g committed.ImplementationFiles fresh
+
+    match session.Project.Pending, diff.RudeEdits with
+    | Some _, _ -> refuse [ RudeEditDiagnostics.unsupported PendingUpdateMessage ]
+    | None, _ :: _ -> refuse (RudeEditDiagnostics.ofRudeEdits diff.RudeEdits)
+    | None, [] ->
+        match resolveUpdatedMethods committed.Baseline.Definitions signatureOf diff.SemanticEdits with
+        | Error messages -> refuse (messages |> List.map RudeEditDiagnostics.unsupported)
+        | Ok updatedMethods when
+            (not updatedMethods.IsEmpty
+             || observed.TrackedInputs <> committed.Output.TrackedInputs)
+            && observed.ImageHash = committed.Output.ImageHash
+            ->
+            Error HotReloadError.StaleOutput
+        | Ok _ when moduleLevelAttributes committed.Baseline.Image <> moduleLevelAttributes image ->
+            refuse
+                [
+                    RudeEditDiagnostics.unsupported "Adding, removing or changing an assembly or module attribute requires a rebuild."
+                ]
+        | Ok updatedMethods ->
+            let pairs = methodTokenPairs committed image
+
+            let updatedTokens =
+                updatedMethods
+                |> List.choose committed.Baseline.Definitions.Methods.TryFind
+                |> Set.ofList
+
+            let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
+
+            let keyOfToken =
+                committed.Baseline.Definitions.Methods
+                |> Seq.map (fun (KeyValue(key, token)) -> token, key)
+                |> Map.ofSeq
+
+            let methods =
+                [
+                    yield! updatedMethods
+                    yield! lines.Recompile |> List.choose keyOfToken.TryFind
+                ]
+                |> List.distinct
+
+            emitBodies session methods image pdb
+            |> Result.bind (fun delta -> finish session fresh lines delta observed)
