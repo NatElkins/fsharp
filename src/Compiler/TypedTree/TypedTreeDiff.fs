@@ -872,6 +872,14 @@ and private attribIdentityCore denv traversal (Attrib(typeRef, kind, unnamedArgs
 let private exprIdentity denv expr =
     exprIdentityCore denv (ExpressionIdentityTraversal()) expr
 
+/// The identity that binding comparison gives an expression, or ValueNone when the expression is
+/// too deep or cyclic for it. Lambda occurrence alignment uses it to tell closure bodies apart.
+let internal tryExprIdentity (g: TcGlobals) (expr: Expr) =
+    try
+        ValueSome(exprIdentity (DisplayEnv.Empty g) expr)
+    with ExpressionIdentityTraversalFailed _ ->
+        ValueNone
+
 let private slotSignatureIdentity denv signature =
     slotSignatureIdentityCore denv (ExpressionIdentityTraversal()) signature
 

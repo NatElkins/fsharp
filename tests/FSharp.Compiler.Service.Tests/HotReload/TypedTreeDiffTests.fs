@@ -10,6 +10,7 @@ open Internal.Utilities.Library
 
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Diagnostics
+open FSharp.Compiler.LambdaOccurrences
 open FSharp.Compiler.Text
 open FSharp.Compiler.TypedTree
 open FSharp.Compiler.TypedTreeBasics
@@ -929,3 +930,140 @@ module Library =
 
         Assert.Empty(result.SemanticEdits)
         Assert.Empty(result.RudeEdits)
+
+type LambdaOccurrenceTests() =
+
+    static let occurrencesOf (memberName: string) withBodies (tcGlobals, implFile) =
+        collectMemberLambdaOccurrences tcGlobals withBodies implFile
+        |> List.find (fun item -> item.CompiledName = memberName)
+        |> _.Extraction
+        |> function
+            | LambdaOccurrenceExtraction.Extracted occurrences -> occurrences
+            | LambdaOccurrenceExtraction.Unsupported reason -> failwith reason
+
+    static let handlers (bodies: string list) =
+        [
+            yield Sources.moduleHeader + "let register (handlers: System.Collections.Generic.Dictionary<string, int -> int>) ="
+
+            for index, body in List.indexed bodies do
+                yield $"    handlers[\"{index}\"] <- (fun x -> {body})"
+        ]
+        |> String.concat "\n"
+
+    static let align harness (baselineBodies: string list) (freshBodies: string list) =
+        let compile bodies =
+            (harness: DiffTestHarness).Rewrite(handlers bodies)
+            harness.Compile() |> occurrencesOf "register" true |> List.toArray
+
+        let baseline = compile baselineBodies
+        let fresh = compile freshBodies
+        alignOccurrences baseline fresh
+
+    /// Ordinals and parent chains name closures in the debug information, so the walk must
+    /// visit lambda occurrences in source order: the function before its arguments, a binding
+    /// before its body, loop operands and match targets in order, and a lambda before the
+    /// lambdas inside it.
+    [<Fact>]
+    member _.``lambda occurrences keep source order and parent chains`` () =
+        use harness = new DiffTestHarness()
+
+        harness.Rewrite(
+            Sources.moduleHeader
+            + "let ordered (values: int list) =\n"
+            + "    let offset = 1\n"
+            + "    let mapped = values |> List.map (fun v -> v + offset)\n"
+            + "    let nested = List.map (fun v -> List.map (fun u -> u + v) [ v ]) mapped\n"
+            + "    for items in nested do\n"
+            + "        List.iter (fun u -> ignore (u + offset)) items\n"
+            + "    let rec count n = if n = 0 then 0 else List.sumBy (fun v -> v + n) mapped + count (n - 1)\n"
+            + "    match mapped with\n"
+            + "    | [] -> List.sumBy (fun v -> v * 2) values + count 1\n"
+            + "    | _ -> List.sumBy (fun v -> v + offset) values\n"
+        )
+
+        let occurrences =
+            harness.Compile()
+            |> occurrencesOf "ordered" false
+            |> List.map (fun occurrence -> occurrence.Range.StartLine, occurrence.Id.Ordinal, occurrence.Id.ParentChain)
+
+        Assert.Equal<(int * int * int list) list>(
+            [
+                4, 0, []
+                5, 1, []
+                5, 2, [ 1 ]
+                7, 3, []
+                8, 4, []
+                8, 5, [ 4 ]
+                10, 6, []
+                11, 7, []
+            ],
+            occurrences
+        )
+
+    [<Fact>]
+    member _.``a body edit at a stable site pairs each closure with itself`` () =
+        use harness = new DiffTestHarness()
+        let pairs = align harness [ "x + 1"; "x * 10" ] [ "x + 2"; "x * 10" ]
+        Assert.Equal<(int * int) list>([ 0, 0; 1, 1 ], pairs)
+
+    [<Fact>]
+    member _.``same-shaped closures that trade places keep their bodies`` () =
+        use harness = new DiffTestHarness()
+        let pairs = align harness [ "x + 1"; "x * 10" ] [ "x * 10"; "x + 1" ]
+        Assert.Equal<(int * int) list>([ 0, 1; 1, 0 ], pairs)
+
+    [<Fact>]
+    member _.``a closure added before existing closures leaves them paired`` () =
+        use harness = new DiffTestHarness()
+        let pairs = align harness [ "x + 1"; "x * 10" ] [ "x - 5"; "x + 1"; "x * 10" ]
+        Assert.Equal<(int * int) list>([ 0, 1; 1, 2 ], pairs)
+
+    [<Fact>]
+    member _.``a lambda's site is its receiver, which a body edit keeps`` () =
+        use harness = new DiffTestHarness()
+
+        let sitesOf bodies =
+            harness.Rewrite(handlers bodies)
+            harness.Compile() |> occurrencesOf "register" true |> List.map _.Site
+
+        let baseline = sitesOf [ "x + 1"; "x * 10" ]
+
+        Assert.True(baseline |> List.forall _.IsSome)
+        Assert.NotEqual(baseline[0], baseline[1])
+        Assert.Equal<int64 voption list>(baseline, sitesOf [ "x + 2"; "x * 10" ])
+
+    /// A pattern can rebind tuple elements to any names, and the targets of a match share their
+    /// receiver, so neither identifies one lambda.
+    [<Fact>]
+    member _.``tuple elements and match targets anchor no lambda`` () =
+        use harness = new DiffTestHarness()
+
+        harness.Rewrite(
+            Sources.moduleHeader
+            + "let pick flag =\n"
+            + "    let first, second = (fun (x: int) -> x + 1), (fun (x: int) -> x * 10)\n"
+            + "    if flag then (fun (x: int) -> first x) else (fun (x: int) -> second x)\n"
+        )
+
+        match harness.Compile() |> occurrencesOf "pick" true |> List.map _.Site with
+        | [ firstSite; secondSite; thenSite; elseSite ] ->
+            Assert.True(firstSite.IsNone && secondSite.IsNone)
+            Assert.Equal(thenSite, elseSite)
+        | sites -> failwith $"Expected four lambdas, got %A{sites}"
+
+    [<Fact>]
+    member _.``a closure body past the identity depth budget has the same code as no closure`` () =
+        use harness = new DiffTestHarness()
+
+        harness.Rewrite(
+            Sources.moduleHeader
+            + "let deep (values: int list) =\n"
+            + "    values |> List.map (fun x -> x"
+            + String.replicate 600 " + 1"
+            + ")\n"
+        )
+
+        let occurrence = harness.Compile() |> occurrencesOf "deep" true |> List.exactlyOne
+
+        Assert.True(occurrence.BodyHash.IsNone)
+        Assert.False(sameCode occurrence occurrence)
