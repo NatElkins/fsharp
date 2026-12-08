@@ -126,7 +126,132 @@ let getValue () = Ops.Shift 41
         emitBodies (baselineOf original) fresh [ "Shift" ]
     )
 
+let private attributeSource (description: string) =
+    let attribute =
+        if description = "" then
+            ""
+        else
+            $"[<System.ComponentModel.Description(\"{description}\")>]"
+
+    $"""
+module Sample
+
+{attribute}
+let existing () = 1
+
+let getValue () = existing () + 41
+"""
+
+type private AttributeEdits =
+    {
+        Original: Image
+        /// Adds the attribute with "a".
+        First: IlxDelta
+        /// Changes the argument to "b".
+        Second: IlxDelta
+        /// Removes the attribute.
+        Third: IlxDelta
+    }
+
+let private emitAttributeEdits assemblyName =
+    let original = compileImage assemblyName (attributeSource "")
+
+    let next (previous: HotReloadBaseline.FSharpEmitBaseline) description =
+        emitBodies previous (compileImage assemblyName (attributeSource description)) [ "existing" ]
+        |> emitted
+
+    let first = next (baselineOf original) "a"
+    let second = next first.NextBaseline "b"
+
+    {
+        Original = original
+        First = first
+        Second = second
+        Third = next second.NextBaseline ""
+    }
+
+let private attributeRows (delta: IlxDelta) =
+    fst (encTables delta)
+    |> Array.choose (fun (table, row, _) -> if table = TableNames.CustomAttribute.Index then Some row else None)
+    |> Array.toList
+
+[<Fact>]
+let ``An attribute added, changed and removed reuses one CustomAttribute row`` () =
+    let edits = emitAttributeEdits "AttributeEdit"
+    let baseline = baselineOf edits.Original
+    let row = baseline.Metadata.TableRowCounts[TableNames.CustomAttribute.Index] + 1
+    let existing = methodKey edits.Original "existing"
+    let existingRow = baseline.Definitions.Methods[existing] &&& 0x00FFFFFF
+    let changeAttributes = [ EditAndContinueCapability.Baseline; EditAndContinueCapability.ChangeCustomAttributes ]
+
+    // Generation 1 adds the row, generation 2 updates it in place, and generation 3 zeroes it.
+    for delta in [ edits.First; edits.Second; edits.Third ] do
+        Assert.Equal<int list>([ row ], attributeRows delta)
+        Assert.Contains((TableNames.CustomAttribute.Index, row), snd (encTables delta))
+        Assert.Equal<EditAndContinueCapability list>(changeAttributes, delta.RequiredCapabilities)
+
+    withDeltaReader edits.First.Metadata (fun reader ->
+        let attribute = reader.GetCustomAttribute(MetadataTokens.CustomAttributeHandle 1)
+        Assert.Equal(0x06000000 ||| existingRow, MetadataTokens.GetToken attribute.Parent))
+
+    withDeltaReader edits.Third.Metadata (fun reader ->
+        let attribute = reader.GetCustomAttribute(MetadataTokens.CustomAttributeHandle 1)
+        Assert.True(attribute.Parent.IsNil, "The zeroed row keeps a parent")
+        Assert.True(attribute.Constructor.IsNil, "The zeroed row keeps a constructor")
+        Assert.True(attribute.Value.IsNil, "The zeroed row keeps a value"))
+
+    Assert.Equal<int list>([ row ], edits.Second.NextBaseline.Chain.MethodAttributes[existingRow] |> List.map _.Row)
+    Assert.Empty(edits.Third.NextBaseline.Chain.MethodAttributes[existingRow])
+
+    // The same attribute again is no attribute edit.
+    let unchanged =
+        emitBodies edits.First.NextBaseline (compileImage "AttributeEdit" (attributeSource "a")) [ "existing" ]
+        |> emitted
+
+    Assert.Empty(attributeRows unchanged)
+    Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], unchanged.RequiredCapabilities)
+
+[<Fact>]
+let ``An attribute added to a parameter is refused`` () =
+    let source (attribute: string) =
+        $"""
+module Sample
+
+let shift ({attribute}amount: int) = amount + 1
+
+let getValue () = shift 41
+"""
+
+    let original = compileImage "ParameterAttribute" (source "")
+
+    let fresh =
+        compileImage "ParameterAttribute" (source "[<System.ComponentModel.Description(\"a\")>] ")
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.MetadataChanged("Sample::shift", "the attributes of its parameters")),
+        emitBodies (baselineOf original) fresh [ "shift" ]
+    )
+
 #if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An attribute added, changed and removed applies through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let edits = emitAttributeEdits "AttributeEditRuntime"
+    let assembly = Assembly.Load edits.Original.Assembly
+    let sample = assembly.GetType("Sample", true)
+
+    let descriptions () =
+        sample.GetMethod("existing").GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.map (fun attribute -> (attribute :?> System.ComponentModel.DescriptionAttribute).Description)
+        |> Array.toList
+
+    Assert.Empty(descriptions ())
+
+    for delta, expected in [ edits.First, [ "a" ]; edits.Second, [ "b" ]; edits.Third, [] ] do
+        applyWithHandlers assembly delta
+        Assert.Equal<string list>(expected, descriptions ())
+        Assert.Equal(42, sample.GetMethod("getValue").Invoke(null, [||]) :?> int)
+
 [<FactForNETCOREAPP>]
 let ``A parameter renamed in two generations applies through the runtime`` () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
