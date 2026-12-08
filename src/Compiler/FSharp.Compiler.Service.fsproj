@@ -498,6 +498,8 @@
     <Compile Include="CodeGen\IlxDeltaMethodMetadata.fs" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fsi" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fs" />
+    <Compile Include="HotReload\MemberSignatures.fs" />
+    <Compile Include="HotReload\DeltaBuilder.fs" />
     <Compile Include="Driver\FxResolver.fsi" />
     <Compile Include="Driver\FxResolver.fs" />
     <Compile Include="DependencyManager/AssemblyResolveHandler.fsi">
