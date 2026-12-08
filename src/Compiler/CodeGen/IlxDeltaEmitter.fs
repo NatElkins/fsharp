@@ -1267,7 +1267,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 additions.NestedClassRows
                 interfaceImplRows
                 methodImplRows
-                []
+                additions.ConstantRows
                 methodRows
                 additions.ParameterRows
                 fieldRows

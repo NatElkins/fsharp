@@ -280,8 +280,9 @@ let updatedAddedMethodRow
 /// members, and a property or event with its accessors: the edit declares the accessor methods, and
 /// the property or event must be new to its type. The constructor refuses an addition that needs
 /// rows this module does not write: a generic or compiler-generated type, a type with an explicit
-/// layout, an abstract method, a literal, static data, a parameter or generic parameter with
-/// metadata, or an instance field of a value type that the running module holds.
+/// layout, an abstract method, static data, a parameter or generic parameter with metadata, or an
+/// instance field of a value type that the running module holds. A literal field gets its Constant
+/// row.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
@@ -453,12 +454,6 @@ type AddedDefinitions
 
             if attributes.HasFlag FieldAttributes.HasFieldRVA then
                 refuse (AdditionRefusal.Unsupported(name, "static data"))
-
-            if
-                attributes.HasFlag FieldAttributes.Literal
-                || attributes.HasFlag FieldAttributes.HasDefault
-            then
-                refuse (AdditionRefusal.Unsupported(name, "the literal field"))
 
             if attributes.HasFlag FieldAttributes.HasFieldMarshal then
                 refuse (AdditionRefusal.Unsupported(name, "the marshalled field"))
@@ -783,6 +778,27 @@ type AddedDefinitions
                     | "" -> None
                     | name -> Some name
                 NameOffset = None
+            })
+
+    /// The Constant rows of the added literal fields. The table is sorted by its parent, and the
+    /// fields are in row order.
+    member _.ConstantRows: ConstantRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.Constant + 1
+
+        fields
+        |> List.choose (fun added ->
+            let value = fresh.GetFieldDefinition(added.FreshHandle).GetDefaultValue()
+
+            if value.IsNil then
+                None
+            else
+                Some(added.Row, fresh.GetConstant value))
+        |> List.mapi (fun index (row, constant) ->
+            {
+                RowId = firstRow + index
+                TypeCode = byte constant.TypeCode
+                Parent = HC_Field(FieldHandle row)
+                Value = fresh.GetBlobBytes constant.Value
             })
 
     member _.FieldRows(remapSignature: byte[] -> byte[]) : FieldDefinitionRowInfo list =
