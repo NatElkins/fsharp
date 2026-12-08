@@ -120,16 +120,14 @@ let private ownerKind (owner: AccessorOwner) =
     | AccessorOwner.Property _ -> "property"
     | AccessorOwner.Event _ -> "event"
 
-/// Two properties are the same when their names and index parameter types match. The property
-/// type alone does not tell two properties apart, so a match that ignores it stays conservative.
-let private sameProperty (key: PropertyDefinitionKey) (other: PropertyDefinitionKey) =
-    key.DeclaringType = other.DeclaringType
-    && key.Name = other.Name
-    && key.IndexParameterTypes = other.IndexParameterTypes
+/// The declaring type, name and index parameter types tell two properties apart. The property type
+/// is left out, so a property that differs from a held one only in its type matches it and stays
+/// refused.
+let private propertyIdentity (key: PropertyDefinitionKey) =
+    key.DeclaringType, key.Name, key.IndexParameterTypes
 
-/// An event cannot be overloaded, so two events are the same when their names match.
-let private sameEvent (key: EventDefinitionKey) (other: EventDefinitionKey) =
-    key.DeclaringType = other.DeclaringType && key.Name = other.Name
+/// An event cannot be overloaded, so its declaring type and name tell it apart.
+let private eventIdentity (key: EventDefinitionKey) = key.DeclaringType, key.Name
 
 /// The property or event that has the method as an accessor.
 let private accessorOwner (reader: MetadataReader) (handle: MethodDefinitionHandle) =
@@ -406,21 +404,21 @@ type AddedDefinitions
 
             match owner with
             | AccessorOwner.Property handle ->
-                let key = propertyDefinitionKey fresh declaringType handle
+                let identity = propertyIdentity (propertyDefinitionKey fresh declaringType handle)
 
-                baseline.Chain.AddedProperties |> Seq.exists (sameProperty key)
+                baseline.Chain.AddedProperties.Contains identity
                 || originalDef
                    |> ValueOption.exists (fun typeDef ->
                        typeDef.GetProperties()
-                       |> Seq.exists (fun held -> sameProperty key (propertyDefinitionKey original originalType held)))
+                       |> Seq.exists (fun held -> propertyIdentity (propertyDefinitionKey original originalType held) = identity))
             | AccessorOwner.Event handle ->
-                let key = eventDefinitionKey fresh declaringType handle
+                let identity = eventIdentity (eventDefinitionKey fresh declaringType handle)
 
-                baseline.Chain.AddedEvents |> Seq.exists (sameEvent key)
+                baseline.Chain.AddedEvents.Contains identity
                 || originalDef
                    |> ValueOption.exists (fun typeDef ->
                        typeDef.GetEvents()
-                       |> Seq.exists (fun held -> sameEvent key (eventDefinitionKey original originalType held)))
+                       |> Seq.exists (fun held -> eventIdentity (eventDefinitionKey original originalType held) = identity))
 
         let addMembers (table: TableName) (mapTable: TableName) originalMaps chainMaps ownerOf =
             let owned =
@@ -835,6 +833,24 @@ type AddedDefinitions
                     tokenOf table row.Constraint.RowId))
             |> dict
 
+        let genericParametersByMethod =
+            genericParameters |> List.groupBy (fun (added, _, _) -> added.Row) |> dict
+
+        let genericShape (added: AddedMethod) =
+            match genericParametersByMethod.TryGetValue added.Row with
+            | true, parameters ->
+                [
+                    for _, handle, row in parameters do
+                        let parameter = fresh.GetGenericParameter handle
+
+                        parameter.Attributes,
+                        fresh.GetString parameter.Name,
+                        match constraints.TryGetValue row with
+                        | true, tokens -> tokens
+                        | _ -> []
+                ]
+            | _ -> []
+
         let nextDefinitions =
             { definitions with
                 Methods =
@@ -857,18 +873,7 @@ type AddedDefinitions
                         Name = row.Name
                         Signature = row.Signature
                         Parameters = parameterShape fresh (fresh.GetMethodDefinition added.FreshHandle)
-                        GenericParameters =
-                            [
-                                for owner, handle, row in genericParameters do
-                                    if owner.Row = added.Row then
-                                        let parameter = fresh.GetGenericParameter handle
-
-                                        parameter.Attributes,
-                                        fresh.GetString parameter.Name,
-                                        match constraints.TryGetValue row with
-                                        | true, tokens -> tokens
-                                        | _ -> []
-                            ]
+                        GenericParameters = genericShape added
                     }
 
                 Map.add added.Row definition map)
@@ -891,12 +896,13 @@ type AddedDefinitions
                 (chain.AddedProperties, members.Properties)
                 ||> List.fold (fun keys added ->
                     match added.Owner with
-                    | AccessorOwner.Property handle -> Set.add (propertyDefinitionKey fresh added.DeclaringType handle) keys
+                    | AccessorOwner.Property handle ->
+                        Set.add (propertyIdentity (propertyDefinitionKey fresh added.DeclaringType handle)) keys
                     | AccessorOwner.Event _ -> keys)
             AddedEvents =
                 (chain.AddedEvents, members.Events)
                 ||> List.fold (fun keys added ->
                     match added.Owner with
-                    | AccessorOwner.Event handle -> Set.add (eventDefinitionKey fresh added.DeclaringType handle) keys
+                    | AccessorOwner.Event handle -> Set.add (eventIdentity (eventDefinitionKey fresh added.DeclaringType handle)) keys
                     | AccessorOwner.Property _ -> keys)
         }
