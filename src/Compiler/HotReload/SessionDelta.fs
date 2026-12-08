@@ -135,6 +135,34 @@ let private movedFamilyMessage (family: string) =
 
     $"The baseline was compiled without hot reload names, and the edit moves or removes the compiler-generated types '{family.Substring(separator + 1)}' in '{family.Substring(0, max separator 0)}'. Their identity cannot be proved. Please rebuild."
 
+/// What a proof of the compiler-generated classes of a fresh image found.
+type ClosureEvidence =
+    {
+        /// The fresh TypeDef token of each class proved to be a class that the running module
+        /// holds, to the running TypeDef token.
+        ProvenClosureClasses: Map<int, int>
+        /// The full names, by typeDefinitionName, of the classes proved new.
+        GeneratedTypes: string list
+    }
+
+    static member None =
+        {
+            ProvenClosureClasses = Map.empty
+            GeneratedTypes = []
+        }
+
+/// Matches the compiler-generated classes of a fresh image (its definitions, image and portable PDB)
+/// to those of the committed generation, or returns the reasons the edit needs a restart.
+type ClosureProof = HotReloadProjectGeneration -> DefinitionTokens -> byte[] -> byte[] option -> Result<ClosureEvidence, string list>
+
+/// The proof for a build without hot reload names. Its closure names carry source lines, so it
+/// refuses an edit that moves them and proves no class.
+let ordinaryClosures: ClosureProof =
+    fun committed fresh _ _ ->
+        match tryMovedFamily committed.Baseline.Definitions fresh with
+        | Some family -> Error [ movedFamilyMessage family ]
+        | None -> Ok ClosureEvidence.None
+
 /// Pairs the MethodDef token of each method of the fresh image with the running module's token.
 let private methodTokenPairs (committed: HotReloadProjectGeneration) (fresh: DefinitionTokens) =
     [
@@ -241,18 +269,18 @@ let private methodBodies (delta: IlxDelta) =
 let private refuse diagnostics =
     Error(HotReloadError.UnsupportedEdit diagnostics)
 
-let private emitBodies (session: HotReloadSession) methods image pdb =
-    match methods with
-    | [] -> Ok ValueNone
-    | methods ->
+let private emitBodies (session: HotReloadSession) methods (additions: DefinitionAdditions) provenClasses image pdb =
+    if List.isEmpty methods && additions = DefinitionAdditions.None then
+        Ok ValueNone
+    else
         let request =
             {
                 Baseline = session.Project.Committed.Baseline
                 UpdatedMethods = methods
-                Additions = DefinitionAdditions.None
+                Additions = additions
                 Image = image
                 Pdb = pdb
-                ProvenClosureClasses = Map.empty
+                ProvenClosureClasses = provenClasses
             }
 
         match emitMethodBodyDelta request with
@@ -320,6 +348,7 @@ let emit
     (image: byte[])
     (pdb: byte[] option)
     (observed: ObservedOutput)
+    (proveClosures: ClosureProof)
     =
     let committed = session.Project.Committed
 
@@ -331,9 +360,37 @@ let emit
         | Some var -> tryMemberSignature g var
         | None -> ValueNone
 
+    let containingTypeOf stamp =
+        valsByStamp.TryFind stamp |> Option.bind tryContainingTypeName
+
+    let freshEntities = entitiesByStamp fresh
+
+    let typeNameOf stamp =
+        freshEntities.TryFind stamp |> Option.bind tryEntityTypeName
+
     let diff = diffImplementations g committed.ImplementationFiles fresh
 
-    match session.Project.Pending, diff.RudeEdits with
+    let added, rudeEdits =
+        diff.RudeEdits
+        |> List.partition (fun edit -> isAddedEntity edit || isAddedValue edit)
+
+    let addedEntities, addedValues = added |> List.partition isAddedEntity
+
+    // An added type comes with its members.
+    let addedEntityStamps =
+        addedEntities
+        |> List.choose (fun edit -> edit.Symbol |> Option.map _.Stamp)
+        |> Set.ofList
+
+    let addedValues =
+        addedValues
+        |> List.filter (fun edit ->
+            edit.Symbol
+            |> Option.bind (fun symbol -> valsByStamp.TryFind symbol.Stamp)
+            |> Option.bind declaringEntityStamp
+            |> Option.forall (addedEntityStamps.Contains >> not))
+
+    match session.Project.Pending, rudeEdits with
     | Some _, _ -> refuse [ RudeEditDiagnostics.unsupported PendingUpdateMessage ]
     | None, _ :: _ -> refuse (RudeEditDiagnostics.ofRudeEdits diff.RudeEdits)
     | None, [] ->
@@ -341,6 +398,7 @@ let emit
         | Error messages -> refuse (messages |> List.map RudeEditDiagnostics.unsupported)
         | Ok updatedMethods when
             (not updatedMethods.IsEmpty
+             || not added.IsEmpty
              || observed.TrackedInputs <> committed.Output.TrackedInputs)
             && observed.ImageHash = committed.Output.ImageHash
             ->
@@ -353,29 +411,46 @@ let emit
         | Ok updatedMethods ->
             let freshDefinitions = readImageDefinitions image
 
-            match tryMovedFamily committed.Baseline.Definitions freshDefinitions with
-            | Some family -> refuse [ RudeEditDiagnostics.unsupported (movedFamilyMessage family) ]
-            | None ->
-                let pairs = methodTokenPairs committed freshDefinitions
+            match
+                resolveAddedTypes committed.Baseline.Definitions freshDefinitions typeNameOf addedEntities,
+                resolveAddedMethods freshDefinitions signatureOf containingTypeOf addedValues
+            with
+            | Error refusedTypes, Error refusedValues ->
+                refuse (RudeEditDiagnostics.ofRudeEdits [ yield! refusedTypes; yield! refusedValues ])
+            | Error refused, Ok _
+            | Ok _, Error refused -> refuse (RudeEditDiagnostics.ofRudeEdits refused)
+            | Ok addedTypes, Ok addedMethods ->
+                match proveClosures committed freshDefinitions image pdb with
+                | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
+                | Ok evidence ->
+                    let pairs = methodTokenPairs committed freshDefinitions
 
-                let updatedTokens =
-                    updatedMethods
-                    |> List.choose committed.Baseline.Definitions.Methods.TryFind
-                    |> Set.ofList
+                    let updatedTokens =
+                        updatedMethods
+                        |> List.choose committed.Baseline.Definitions.Methods.TryFind
+                        |> Set.ofList
 
-                let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
+                    let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
 
-                let keyOfToken =
-                    committed.Baseline.Definitions.Methods
-                    |> Seq.map (fun (KeyValue(key, token)) -> token, key)
-                    |> Map.ofSeq
+                    let keyOfToken =
+                        committed.Baseline.Definitions.Methods
+                        |> Seq.map (fun (KeyValue(key, token)) -> token, key)
+                        |> Map.ofSeq
 
-                let methods =
-                    [
-                        yield! updatedMethods
-                        yield! lines.Recompile |> List.choose keyOfToken.TryFind
-                    ]
-                    |> List.distinct
+                    let methods =
+                        [
+                            yield! updatedMethods
+                            yield! lines.Recompile |> List.choose keyOfToken.TryFind
+                        ]
+                        |> List.distinct
 
-                emitBodies session methods image pdb
-                |> Result.bind (fun delta -> finish session fresh lines delta observed)
+                    let additions =
+                        {
+                            Types = addedTypes
+                            GeneratedTypes = evidence.GeneratedTypes
+                            Methods = addedMethods
+                            Fields = []
+                        }
+
+                    emitBodies session methods additions evidence.ProvenClosureClasses image pdb
+                    |> Result.bind (fun delta -> finish session fresh lines delta observed)

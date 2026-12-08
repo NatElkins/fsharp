@@ -417,7 +417,7 @@ type FSharpHotReloadSession
 
                     let result =
                         try
-                            Ok(emit g session files image pdb observed)
+                            Ok(emit g session files image pdb observed ordinaryClosures)
                         with RecoverableException ex ->
                             Error ex.Message
 

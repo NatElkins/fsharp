@@ -4,6 +4,7 @@ module internal FSharp.Compiler.HotReload.MemberSignatures
 
 open Internal.Utilities.Library
 open FSharp.Compiler.AbstractIL.IL
+open FSharp.Compiler.DiagnosticsLogger
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
 open FSharp.Compiler.TypedTreeBasics
@@ -243,3 +244,66 @@ let valsByStamp (CheckedAssemblyAfterOptimization files) =
         allValsOfModDef contents)
     |> Seq.map (fun var -> var.Stamp, var)
     |> Map.ofSeq
+
+/// The compiled name of the type that declares a member, the name the classifier gives the
+/// containing entity of an updated member. None for a module value, whose path names its module.
+let tryContainingTypeName (var: Val) =
+    match var.MemberInfo with
+    | Some memberInfo ->
+        let owner =
+            if var.IsExtensionMember then
+                (mkLocalValRef var).DeclaringEntity
+            else
+                memberInfo.ApparentEnclosingEntity
+
+        try
+            Some owner.CompiledRepresentationForNamedType.FullName
+        with RecoverableException _ ->
+            None
+    | None -> None
+
+/// The stamp of the type or module that declares a value.
+let declaringEntityStamp (var: Val) =
+    match var.TryDeclaringEntity with
+    | Parent entity -> Some entity.Stamp
+    | ParentNone -> None
+
+let rec private entitiesOfModDef (contents: ModuleOrNamespaceContents) =
+    seq {
+        match contents with
+        | TMDefRec(tycons = tycons; bindings = bindings) ->
+            yield! tycons
+
+            for binding in bindings do
+                match binding with
+                | ModuleOrNamespaceBinding.Module(entity, nested) ->
+                    yield entity
+                    yield! entitiesOfModDef nested
+                | ModuleOrNamespaceBinding.Binding _ -> ()
+        | TMDefs defs ->
+            for def in defs do
+                yield! entitiesOfModDef def
+        | TMDefOpens _
+        | TMDefLet _
+        | TMDefDo _ -> ()
+    }
+
+/// The types and modules that the implementation files define, by stamp, as the classifier walks them.
+let entitiesByStamp (CheckedAssemblyAfterOptimization files) =
+    files
+    |> Seq.collect (fun file ->
+        let (CheckedImplFile(contents = contents)) = file.ImplFile
+        entitiesOfModDef contents)
+    |> Seq.map (fun entity -> entity.Stamp, entity)
+    |> Map.ofSeq
+
+/// The compiled name of the type that an entity compiles to. None for an abbreviation, which
+/// compiles to no type.
+let tryEntityTypeName (entity: Entity) =
+    if entity.IsTypeAbbrev then
+        None
+    else
+        try
+            Some entity.CompiledRepresentationForNamedType.FullName
+        with RecoverableException _ ->
+            None

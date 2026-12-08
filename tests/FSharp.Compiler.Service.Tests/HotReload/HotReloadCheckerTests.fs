@@ -810,42 +810,32 @@ module Shapes =
             with _ -> ()
 
     [<Fact>]
-    let ``A body edit with an uncalled added function is refused whole and a retry without it applies`` () =
-        // One edit changes an existing body and adds a function nothing calls. The session must
-        // apply neither change: it refuses the whole edit and stages nothing.
-        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-mixed-edit", Guid.NewGuid().ToString("N"))
+    let ``An added indexer overload and an added read-write property declare each of their accessors`` () =
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-added-accessors", Guid.NewGuid().ToString("N"))
         Directory.CreateDirectory(projectDir) |> ignore
 
         let fsPath = Path.Combine(projectDir, "Library.fs")
         let dllPath = Path.Combine(projectDir, "Library.dll")
 
-        let baseline =
-            """
-module Sample.Library
+        let source (additions: string) =
+            $"""
+namespace Sample
 
-let message () = "baseline"
+type Store() =
+    let mutable value = 0
+    member _.Item with get (index: int) = index + value
+    member _.Read() = value
+{additions}"""
+
+        let added =
+            """    member _.Item with get (key: string) = key.Length + value
+    member _.Value with get () = value and set (next: int) = value <- next
 """
 
-        let withAddition =
-            """
-module Sample.Library
-
-let message () = "updated"
-
-let added (x: int) = x + 1
-"""
-
-        let bodyOnly =
-            """
-module Sample.Library
-
-let message () = "updated"
-"""
-
-        File.WriteAllText(fsPath, baseline)
+        File.WriteAllText(fsPath, source "")
 
         let checker = createChecker ()
-        let projectOptions = prepareProjectOptions checker fsPath dllPath baseline
+        let projectOptions = prepareProjectOptions checker fsPath dllPath (source "")
 
         checker.InvalidateAll()
         compileProject checker projectOptions
@@ -856,33 +846,108 @@ let message () = "updated"
         | Error error -> failwithf "Failed to start session: %A" error
         | Ok () -> ()
 
+        let methodCount = (getMethodTokenInfos dllPath).Length
+        let storeType =
+            use peReader = new PEReader(File.OpenRead dllPath)
+            let reader = peReader.GetMetadataReader()
+
+            let handle =
+                reader.TypeDefinitions
+                |> Seq.find (fun handle -> reader.GetString(reader.GetTypeDefinition(handle).Name) = "Store")
+
+            MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit handle: EntityHandle)
+
+        File.WriteAllText(fsPath, source added)
+        checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+        compileProject checker projectOptions
+
+        match session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Ok delta ->
+            // get_Item(string), get_Value and set_Value, each as a new row.
+            Assert.Equal<int list>([ for row in methodCount + 1 .. methodCount + 3 -> 0x06000000 + row ], List.sort delta.UpdatedMethods)
+            Assert.Equal<int list>([ storeType ], delta.UpdatedTypes)
+        | Error error -> failwithf "Expected the accessors to be added, got: %A" error
+
+        try Directory.Delete(projectDir, true) with _ -> ()
+
+    [<Fact>]
+    let ``A body edit with an uncalled added function waits for the runtime capability and then applies both`` () =
+        // One edit changes an existing body and adds a function nothing calls. Without the
+        // capability the session refuses the whole edit and stages nothing.
+        let projectDir = Path.Combine(Path.GetTempPath(), "fcs-hotreload-mixed-edit", Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(projectDir) |> ignore
+
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+
+        let source (message: string) (addedBody: string option) =
+            let added =
+                addedBody
+                |> Option.map (fun body -> $"\nlet added (x: int) = {body}\n")
+                |> Option.defaultValue ""
+
+            $"\nmodule Sample.Library\n\nlet message () = \"{message}\"\n{added}"
+
+        File.WriteAllText(fsPath, source "baseline" None)
+
+        let checker = createChecker ()
+        let projectOptions = prepareProjectOptions checker fsPath dllPath (source "baseline" None)
+
+        checker.InvalidateAll()
+        compileProject checker projectOptions
+
+        use session = checker.CreateHotReloadSession([ "Baseline" ])
+
+        match session.AddProject(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate with
+        | Error error -> failwithf "Failed to start session: %A" error
+        | Ok () -> ()
+
         let messageToken = getMethodToken dllPath "Library" "message"
 
-        let edit (source: string) =
-            File.WriteAllText(fsPath, source)
-            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
-            compileProject checker projectOptions
+        // A delta appends the added method after the last MethodDef row of the running module.
+        let addedToken = 0x06000001 + (getMethodTokenInfos dllPath).Length
+
+        let emit () =
             session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate
 
-        let expectRefusal result =
+        let edit (text: string) =
+            File.WriteAllText(fsPath, text)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compileProject checker projectOptions
+            emit ()
+
+        let expectCapabilityRefusal result =
             match result with
-            | Ok _ -> failwith "Expected the edit with an added function to be refused"
             | Error (FSharpHotReloadError.UnsupportedEdit edits) ->
                 let edit = Assert.Single(edits)
-                Assert.Equal("FSHRDL004", edit.Id)
-                Assert.Equal(Some "Sample.Library.added", edit.SymbolName)
-            | Error other -> failwithf "Expected UnsupportedEdit, got: %A" other
+                Assert.Equal("FSHRDL016", edit.Id)
+                Assert.Contains("AddMethodToExistingType", edit.Message)
+            | other -> failwithf "Expected a capability refusal, got: %A" other
 
-        expectRefusal (edit withAddition)
+        let expectBoth result =
+            match result with
+            | Ok (delta: FSharpHotReloadDelta) -> Assert.Equal<int list>([ messageToken; addedToken ], List.sort delta.UpdatedMethods)
+            | Error error -> failwithf "Expected the body edit and the addition to emit, got: %A" error
+
+        expectCapabilityRefusal (edit (source "updated" (Some "x + 1")))
 
         // Had the refused emit staged the body change, this commit would move the committed
         // state past it and the next emit would refuse no longer.
         session.Commit()
-        expectRefusal (session.EmitDelta(createProjectSnapshot projectOptions) |> Async.RunSynchronouslyImmediate)
+        expectCapabilityRefusal (emit ())
 
-        match edit bodyOnly with
-        | Error error -> failwithf "Expected the body edit alone to emit, got: %A" error
-        | Ok delta -> Assert.Equal<int list>([ messageToken ], delta.UpdatedMethods)
+        session.UpdateCapabilities([ "Baseline"; "AddMethodToExistingType" ])
+        expectBoth (emit ())
+
+        // A discarded addition is offered again in full.
+        session.Discard()
+        expectBoth (emit ())
+        session.Commit()
+
+        // The next generation updates the added method by the row the last delta gave it.
+        match edit (source "updated" (Some "x + 2")) with
+        | Ok delta -> Assert.Equal<int list>([ addedToken ], delta.UpdatedMethods)
+        | Error error -> failwithf "Expected the added method to update, got: %A" error
 
         try Directory.Delete(projectDir, true) with _ -> ()
 
