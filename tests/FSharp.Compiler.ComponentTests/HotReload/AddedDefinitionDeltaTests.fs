@@ -1896,6 +1896,17 @@ let ``Abstract and runtime methods of added types get rows without code`` () =
     for hasNoBody, rva in methods do
         Assert.Equal(hasNoBody, (rva = 0))
 
+[<Fact>]
+let ``Added enum, interface and delegate deltas validate with mdv`` () =
+    let original = compileImage "AddedEnumMdv" (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedEnumMdv" (typeSource enumSource "    41 + int Color.Red")
+    let enumDelta = addTypes baseline fresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta
+    Assert.Contains("Constant (0x0b)", mdvDump "AddedEnumMdv" original [ enumDelta ])
+
+    let bodylessOriginal, bodyless = emitBodyless "AddedBodylessMdv"
+    Assert.Contains("'BeginInvoke'", mdvDump "AddedBodylessMdv" bodylessOriginal [ bodyless ])
+
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``An added interface and delegate run through the runtime`` () =
