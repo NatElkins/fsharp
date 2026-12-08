@@ -734,13 +734,6 @@ type private EmittedMethod =
         Body: MethodBodyUpdate
     }
 
-let private parameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
-    methodDef.GetParameters()
-    |> Seq.map (fun handle ->
-        let parameter = reader.GetParameter handle
-        parameter.SequenceNumber, parameter.Attributes, reader.GetString parameter.Name)
-    |> Seq.toList
-
 let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
     methodDef.GetGenericParameters()
     |> Seq.map (fun handle ->

@@ -6,13 +6,11 @@
 module HotReload.AddedDefinitionDeltaTests
 
 open System
-open System.Collections.Immutable
 open System.Diagnostics
 open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
-open System.Reflection.PortableExecutable
 open Xunit
 
 open FSharp.Compiler
@@ -21,52 +19,8 @@ open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.IlxDeltaAddedDefinitions
 open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Test
-open FSharp.Test.Compiler
 
-type private Image = { Assembly: byte[]; Pdb: byte[] }
-
-let private compileImage (assemblyName: string) (source: string) =
-    let output =
-        FSharp source
-        |> withName assemblyName
-        |> asLibrary
-        |> withPortablePdb
-        |> withNoOptimize
-        |> withOutputDirectory (Some(TestFramework.createTemporaryDirectory ()))
-        |> compile
-        |> shouldSucceed
-
-    let assemblyPath = Option.get output.OutputPath
-
-    {
-        Assembly = File.ReadAllBytes assemblyPath
-        Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
-    }
-
-let private withImageReader (assembly: byte[]) (read: MetadataReader -> 'T) =
-    use pe = new PEReader(ImmutableArray.Create<byte>(assembly))
-    read (pe.GetMetadataReader())
-
-let private methodKey (image: Image) (name: string) =
-    withImageReader image.Assembly (fun reader ->
-        reader.MethodDefinitions
-        |> Seq.filter (fun handle -> reader.GetString(reader.GetMethodDefinition(handle).Name) = name)
-        |> Seq.exactlyOne
-        |> HotReloadMetadataIdentity.methodDefinitionKey reader)
-
-let private fieldKey (image: Image) (name: string) =
-    withImageReader image.Assembly (fun reader ->
-        match
-            reader.FieldDefinitions
-            |> Seq.filter (fun handle -> reader.GetString(reader.GetFieldDefinition(handle).Name) = name)
-            |> Seq.toList
-        with
-        | [ handle ] -> HotReloadMetadataIdentity.fieldDefinitionKey reader handle
-        | _ ->
-            let names =
-                reader.FieldDefinitions |> Seq.map (fun handle -> reader.GetString(reader.GetFieldDefinition(handle).Name))
-
-            failwith $"""The image has no single field '{name}': {String.Join(", ", names)}""")
+open HotReload.CompiledImages
 
 /// An edit of the fresh image: the methods whose bodies changed and the definitions it adds.
 type private Edit =
@@ -98,23 +52,19 @@ let private emitted baseline image edit =
 
 /// The EncLog of the emitted metadata bytes as (table, row, operation), and the EncMap as (table, row).
 let private encTables (delta: IlxDelta) =
-    use provider =
-        MetadataReaderProvider.FromMetadataImage(ImmutableArray.Create<byte>(delta.Metadata))
+    withDeltaReader delta.Metadata (fun reader ->
+        let decode (handle: EntityHandle) =
+            let token = MetadataTokens.GetToken handle
+            token >>> 24, token &&& 0x00FFFFFF
 
-    let reader = provider.GetMetadataReader()
+        let log =
+            reader.GetEditAndContinueLogEntries()
+            |> Seq.map (fun entry ->
+                let table, row = decode entry.Handle
+                table, row, int entry.Operation)
+            |> Seq.toArray
 
-    let decode (handle: EntityHandle) =
-        let token = MetadataTokens.GetToken handle
-        token >>> 24, token &&& 0x00FFFFFF
-
-    let log =
-        reader.GetEditAndContinueLogEntries()
-        |> Seq.map (fun entry ->
-            let table, row = decode entry.Handle
-            table, row, int entry.Operation)
-        |> Seq.toArray
-
-    log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray
+        log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
 
 let private update (table: TableName) row = table.Index, row, 0
 
@@ -180,7 +130,7 @@ let private emitGenerations assemblyName =
 
     let first =
         emitted
-            (HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb))
+            (baselineOf original)
             firstImage
             {
                 Updated = [ ".ctor"; "Next" ]
@@ -208,7 +158,7 @@ let private emitGenerations assemblyName =
 [<Fact>]
 let ``Added methods and fields get rows in generation 1 and update in place in generation 2`` () =
     let generations = emitGenerations "AddedMembersLayout"
-    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes generations.Original.Assembly (Some generations.Original.Pdb)
+    let baseline = baselineOf generations.Original
     let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
     let counterRow = baseline.Definitions.Types["Sample.Counter"] &&& 0x00FFFFFF
     let scaleRow = rowCount TableNames.Method + 1
@@ -353,7 +303,7 @@ let ``Added methods and fields apply through the runtime for two generations`` (
 /// Adds the curried module function combine, which nothing calls, so the edit updates no method.
 let private emitAddedFunction assemblyName =
     let original = compileImage assemblyName (counterSource baselineMembers)
-    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb)
+    let baseline = baselineOf original
     let fresh = compileImage assemblyName (sampleSource "" baselineMembers "let combine (a: int) (b: int) = a * 10 + b")
 
     let delta =
@@ -397,12 +347,10 @@ let ``An added function that nothing calls gets its method, parameter and attrib
     Assert.Contains(update TableNames.CustomAttribute attributeRow, log)
     Assert.Contains((TableNames.CustomAttribute.Index, attributeRow), map)
 
-    use provider =
-        MetadataReaderProvider.FromMetadataImage(ImmutableArray.Create<byte>(delta.Metadata))
+    let attributeParent =
+        withDeltaReader delta.Metadata (fun reader -> reader.GetCustomAttribute(Seq.exactlyOne reader.CustomAttributes).Parent)
 
-    let reader = provider.GetMetadataReader()
-    let attribute = reader.GetCustomAttribute(Seq.exactlyOne reader.CustomAttributes)
-    Assert.Equal(0x06000000 ||| combineRow, MetadataTokens.GetToken attribute.Parent)
+    Assert.Equal(0x06000000 ||| combineRow, MetadataTokens.GetToken attributeParent)
     Assert.Equal<EditAndContinueCapability list>(
         [ EditAndContinueCapability.Baseline; EditAndContinueCapability.AddMethodToExistingType ],
         delta.RequiredCapabilities
@@ -456,7 +404,7 @@ let ``An addition that needs rows the emitter does not write is refused``
     (reason: string)
     =
     let original = compileImage "AddedRefused" (sampleSource "" baselineMembers baselineItems)
-    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb)
+    let baseline = baselineOf original
     let fresh = compileImage "AddedRefused" (sampleSource "" (baselineMembers + members) freshItems)
     let names name = if String.IsNullOrEmpty name then [] else [ name ]
 
@@ -475,7 +423,7 @@ let ``An addition that needs rows the emitter does not write is refused``
 [<Fact>]
 let ``A declared addition that the running module already holds is refused`` () =
     let original = compileImage "AddedHeld" (counterSource baselineMembers)
-    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb)
+    let baseline = baselineOf original
 
     let result =
         emit
@@ -521,7 +469,7 @@ let private extraField = "    [<DefaultValue>]\n    val mutable Extra: int\n"
 /// Adds Extra to Holder and changes the body of Counter.Next.
 let private emitOwners assemblyName =
     let original = compileImage assemblyName (ownerSource "" "" 1)
-    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb)
+    let baseline = baselineOf original
     let fresh = compileImage assemblyName (ownerSource extraField "" 2)
 
     let delta =

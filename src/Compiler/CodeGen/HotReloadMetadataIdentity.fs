@@ -250,6 +250,14 @@ let private decodeTypeDefOrSpec (reader: MetadataReader) arity (handle: EntityHa
         reader.GetTypeSpecification(TypeSpecificationHandle.op_Explicit handle).DecodeSignature(scopelessTypes, arity)
     | kind -> failMalformed $"Unexpected base type handle kind {kind}."
 
+/// The sequence number, attributes and name of each Param row of a method, in row order.
+let parameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
+    methodDef.GetParameters()
+    |> Seq.map (fun handle ->
+        let parameter = reader.GetParameter handle
+        parameter.SequenceNumber, parameter.Attributes, reader.GetString parameter.Name)
+    |> Seq.toList
+
 let typeShape (reader: MetadataReader) (handle: TypeDefinitionHandle) =
     let typeDef = reader.GetTypeDefinition handle
     let arity = typeDef.GetGenericParameters().Count

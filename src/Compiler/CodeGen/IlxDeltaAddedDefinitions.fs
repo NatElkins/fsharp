@@ -56,13 +56,6 @@ let private currentRowCount (baseline: HotReloadBaseline.FSharpEmitBaseline) (ta
     baseline.Metadata.TableRowCounts[table.Index]
     + baseline.Chain.TableEntriesAdded[table.Index]
 
-let private parameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
-    methodDef.GetParameters()
-    |> Seq.map (fun handle ->
-        let parameter = reader.GetParameter handle
-        int parameter.SequenceNumber, parameter.Attributes, reader.GetString parameter.Name)
-    |> Seq.toList
-
 /// The kind and name of the property or event that has the method as an accessor.
 let private accessorOwner (reader: MetadataReader) (handle: MethodDefinitionHandle) =
     let declaringType =
