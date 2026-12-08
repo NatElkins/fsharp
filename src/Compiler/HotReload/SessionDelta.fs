@@ -80,11 +80,58 @@ let private moduleLevelAttributes (image: byte[]) =
 
     struct (ilModule.CustomAttrs.AsList(), assemblyAttributes)
 
-/// Pairs the MethodDef token of each method of the fresh image with the running module's token.
-let private methodTokenPairs (committed: HotReloadProjectGeneration) (image: byte[]) =
+let private readImageDefinitions (image: byte[]) =
     use pe = new PEReader(ImmutableArray.Create<byte>(image))
-    let fresh = readDefinitionTokens (pe.GetMetadataReader())
+    readDefinitionTokens (pe.GetMetadataReader())
 
+/// A build without hot reload names puts the source line of a closure or state machine class after
+/// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
+/// Splits such a name into the family of definitions it belongs to and its line part.
+let private tryLineNamedType (fullName: string) =
+    let marker = fullName.LastIndexOf '@'
+
+    let isLinePart (part: string) =
+        part.Length > 0
+        && Char.IsDigit part[0]
+        && part |> Seq.forall (fun c -> Char.IsDigit c || c = '-')
+
+    if marker > 0 && isLinePart (fullName.Substring(marker + 1)) then
+        let basicName = fullName.Substring(0, marker)
+
+        let family =
+            match basicName.LastIndexOf(" at line ", StringComparison.Ordinal) with
+            | -1 -> basicName
+            | pipeLine -> basicName.Substring(0, pipeLine)
+
+        Some(family, fullName.Substring family.Length)
+    else
+        None
+
+let private lineNamedFamilies (typeNames: seq<string>) =
+    typeNames
+    |> Seq.choose tryLineNamedType
+    |> Seq.groupBy fst
+    |> Seq.map (fun (family, names) -> family, names |> Seq.map snd |> Set.ofSeq)
+    |> Map.ofSeq
+
+/// The first family of line-named types that the edit moves or removes in part. Their names show
+/// only source lines, so the fresh image cannot show which running type each definition is.
+let private tryMovedFamily (running: DefinitionTokens) (fresh: DefinitionTokens) =
+    let freshFamilies = lineNamedFamilies fresh.Types.Keys
+
+    lineNamedFamilies running.Types.Keys
+    |> Map.tryPick (fun family lines ->
+        match freshFamilies.TryFind family with
+        | Some freshLines when not (Set.isSubset lines freshLines) -> Some family
+        | _ -> None)
+
+let private movedFamilyMessage (family: string) =
+    let separator = family.LastIndexOf '.'
+
+    $"The baseline was compiled without hot reload names, and the edit moves or removes the compiler-generated types '{family.Substring(separator + 1)}' in '{family.Substring(0, max separator 0)}'. Their identity cannot be proved. Please rebuild."
+
+/// Pairs the MethodDef token of each method of the fresh image with the running module's token.
+let private methodTokenPairs (committed: HotReloadProjectGeneration) (fresh: DefinitionTokens) =
     [
         for KeyValue(key, freshToken) in fresh.Methods do
             match committed.Baseline.Definitions.Methods.TryFind key with
@@ -249,26 +296,31 @@ let emit
                     RudeEditDiagnostics.unsupported "Adding, removing or changing an assembly or module attribute requires a rebuild."
                 ]
         | Ok updatedMethods ->
-            let pairs = methodTokenPairs committed image
+            let freshDefinitions = readImageDefinitions image
 
-            let updatedTokens =
-                updatedMethods
-                |> List.choose committed.Baseline.Definitions.Methods.TryFind
-                |> Set.ofList
+            match tryMovedFamily committed.Baseline.Definitions freshDefinitions with
+            | Some family -> refuse [ RudeEditDiagnostics.unsupported (movedFamilyMessage family) ]
+            | None ->
+                let pairs = methodTokenPairs committed freshDefinitions
 
-            let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
+                let updatedTokens =
+                    updatedMethods
+                    |> List.choose committed.Baseline.Definitions.Methods.TryFind
+                    |> Set.ofList
 
-            let keyOfToken =
-                committed.Baseline.Definitions.Methods
-                |> Seq.map (fun (KeyValue(key, token)) -> token, key)
-                |> Map.ofSeq
+                let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
 
-            let methods =
-                [
-                    yield! updatedMethods
-                    yield! lines.Recompile |> List.choose keyOfToken.TryFind
-                ]
-                |> List.distinct
+                let keyOfToken =
+                    committed.Baseline.Definitions.Methods
+                    |> Seq.map (fun (KeyValue(key, token)) -> token, key)
+                    |> Map.ofSeq
 
-            emitBodies session methods image pdb
-            |> Result.bind (fun delta -> finish session fresh lines delta observed)
+                let methods =
+                    [
+                        yield! updatedMethods
+                        yield! lines.Recompile |> List.choose keyOfToken.TryFind
+                    ]
+                    |> List.distinct
+
+                emitBodies session methods image pdb
+                |> Result.bind (fun delta -> finish session fresh lines delta observed)
