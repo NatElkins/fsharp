@@ -72,9 +72,9 @@ let private emitRenames assemblyName =
         Second = second
     }
 
-let private parameterRow (image: Image) =
+let private parameterRow (methodName: string) (image: Image) =
     withImageReader image.Assembly (fun reader ->
-        let shift = reader.GetMethodDefinition(findMethod reader "shift")
+        let shift = reader.GetMethodDefinition(findMethod reader methodName)
         MetadataTokens.GetRowNumber(ParameterHandle.op_Implicit (Seq.exactlyOne (shift.GetParameters())): EntityHandle))
 
 let private paramUpdate row =
@@ -83,7 +83,7 @@ let private paramUpdate row =
 [<Fact>]
 let ``A renamed parameter updates its Param row in place in each generation`` () =
     let renames = emitRenames "ParameterRename"
-    let row = parameterRow renames.Original
+    let row = parameterRow "shift" renames.Original
     let log1, map1 = encTables renames.First
 
     Assert.Contains(paramUpdate row, log1)
@@ -232,7 +232,63 @@ let getValue () = shift 41
         emitBodies (baselineOf original) fresh [ "shift" ]
     )
 
+let private optionalSource (name: string) (defaultValue: int) (increment: int) =
+    $"""
+module Sample
+
+open System.Runtime.InteropServices
+
+type Ops =
+    static member Shift([<Optional; DefaultParameterValue({defaultValue})>] {name}: int) = {name} + {increment}
+"""
+
+/// Changes the default of Shift from 3 to 8, which is refused, then retries with the body edit and
+/// a rename that keep the default.
+let private emitDefaultEdits assemblyName =
+    let original = compileImage assemblyName (optionalSource "amount" 3 1)
+    let baseline = baselineOf original
+
+    let refused =
+        emitBodies baseline (compileImage assemblyName (optionalSource "amount" 8 2)) [ "Shift" ]
+
+    let retry =
+        emitBodies baseline (compileImage assemblyName (optionalSource "value" 3 2)) [ "Shift" ]
+        |> emitted
+
+    original, refused, retry
+
+[<Fact>]
+let ``A changed parameter default is refused and a retry that keeps it applies`` () =
+    let original, refused, retry = emitDefaultEdits "ParameterDefault"
+
+    Assert.Equal(Result.Error(BodyEditRefusal.MetadataChanged("Sample.Ops::Shift", "the default values of its parameters")), refused)
+
+    // The retry renames the parameter and keeps its default: the Param row updates and the
+    // Constant row stays.
+    let log, _ = encTables retry
+    Assert.Contains(paramUpdate (parameterRow "Shift" original), log)
+    Assert.DoesNotContain(log, fun (table, _, _) -> table = TableNames.Constant.Index)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.UpdateParameters ],
+        retry.RequiredCapabilities
+    )
+
 #if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``A retry that keeps the parameter default applies through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, retry = emitDefaultEdits "ParameterDefaultRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let shift = assembly.GetType("Sample+Ops", true).GetMethod("Shift")
+    Assert.Equal(13, shift.Invoke(null, [| box 12 |]) :?> int)
+
+    applyWithHandlers assembly retry
+    let parameter = shift.DeclaringType.GetMethod("Shift").GetParameters().[0]
+    Assert.Equal(12, shift.Invoke(null, [| box 10 |]) :?> int)
+    Assert.Equal("value", parameter.Name)
+    Assert.Equal(3, parameter.DefaultValue :?> int)
+
 [<FactForNETCOREAPP>]
 let ``An attribute added, changed and removed applies through the runtime`` () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")

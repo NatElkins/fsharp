@@ -1205,11 +1205,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         then
             changed "its type parameters"
 
-    // A held method keeps the attributes of its parameters, and pairs its own attributes with the
-    // rows that the running module holds.
+    // A held method keeps the attributes and default values of its parameters, and pairs its own
+    // attributes with the rows that the running module holds.
     let editAttributes name row (originalDef: MethodDefinition voption) (freshDef: MethodDefinition) =
         if not (sameParameterAttributes originalReader originalDef freshReader freshDef references.Entity) then
             refuse (BodyEditRefusal.MetadataChanged(name, "the attributes of its parameters"))
+
+        if not (sameParameterDefaults originalReader originalDef freshReader freshDef) then
+            refuse (BodyEditRefusal.MetadataChanged(name, "the default values of its parameters"))
 
         match attributeEdit (heldAttributes baseline.Chain originalReader originalDef row) freshReader freshDef references.Entity row with
         | ValueSome edit -> attributeEdits.Add(row, edit)
