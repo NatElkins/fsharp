@@ -67,6 +67,7 @@ let private emitWith pdb (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
             UpdatedMethods = methods |> List.map (methodKey image)
             Image = image.Assembly
             Pdb = pdb
+            ProvenClosureClasses = Map.empty
         }
 
 let private emit baseline (image: Image) methods = emitWith (Some image.Pdb) baseline image methods
@@ -435,6 +436,184 @@ let ``A body edit that changes the captures of a closure class is refused`` () =
         Assert.Equal(closureClassName, definition)
     | refusal -> failwith refusal.Message
 
+let private handler (key: string) (body: string) =
+    $"handlers[\"{key}\"] <- (fun (x: int) -> {body})"
+
+/// `register` stores two handlers whose lambdas have the same shape, and `run` calls the stored delegates.
+let private handlersSource (first: string) (second: string) =
+    $"""
+module Sample
+
+let handlers = System.Collections.Generic.Dictionary<string, int -> int>()
+
+let register () =
+    {first}
+    {second}
+
+let run () = string (handlers["A"] 5) + "," + string (handlers["B"] 5)
+"""
+
+#if NETCOREAPP
+let private runHandlers (assembly: Assembly) = invoke assembly "run" :?> string
+
+/// What `run` returns in a full build of the source.
+let private fullBuild (source: string) =
+    let assembly = Assembly.Load (compileImage "ClosureIdentity" source).Assembly
+    invoke assembly "register" |> ignore
+    runHandlers assembly
+
+/// Loads the source and calls `register` once, as a running app does at startup.
+let private registered (source: string) =
+    let image = compileImage "ClosureIdentity" source
+    let assembly = Assembly.Load image.Assembly
+    invoke assembly "register" |> ignore
+    assembly, baselineOf image
+
+/// The stored delegates must return what a full build of the source returns when the emitter accepts the
+/// edit, and must not change when it asks for a restart. Returns the next baseline when the edit applied.
+let private appliedOrRefused (assembly: Assembly) (source: string) result =
+    let running = runHandlers assembly
+
+    match result with
+    | Ok(ValueSome(delta: IlxDelta)) ->
+        apply assembly delta
+        Assert.Equal(fullBuild source, runHandlers assembly)
+        ValueSome delta.NextBaseline
+    | Result.Error(BodyEditRefusal.AmbiguousClosureIdentity _) ->
+        Assert.Equal(running, runHandlers assembly)
+        ValueNone
+    | Ok ValueNone -> failwith "The request produced no delta."
+    | Result.Error refusal -> failwith refusal.Message
+
+let private updateHandlers assembly baseline (source: string) =
+    emit baseline (compileImage "ClosureIdentity" source) [ "register" ]
+    |> appliedOrRefused assembly source
+
+/// Pairs the fresh closure classes of register with running classes, in name order, as a caller with a proof
+/// would. `pair` gives the running class of each fresh class.
+let private provenHandlerClasses (baseline: HotReloadBaseline.FSharpEmitBaseline) (pair: string list -> string list) (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        let classes =
+            reader.TypeDefinitions
+            |> Seq.map (fun handle ->
+                HotReloadMetadataIdentity.typeDefinitionName reader handle, MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit handle: EntityHandle))
+            |> Seq.filter (fun (name, _) -> name.Contains("register@", StringComparison.Ordinal))
+            |> Seq.sort
+            |> Seq.toList
+
+        classes
+        |> List.map fst
+        |> pair
+        |> List.map2 (fun (_, fresh) running -> fresh, baseline.Definitions.Types[running]) classes
+        |> Map.ofList)
+#endif
+
+[<FactForNETCOREAPP>]
+let ``Reordered handlers keep the stored delegates correct or ask for a restart that leaves the baseline usable`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let distinct = handlersSource (handler "A" "x + 1") (handler "B" "x * 10")
+    let twins = handlersSource (handler "A" "x + 1") (handler "B" "x + 1")
+
+    for original, reordered, inPlace, inPlaceResult in
+        [
+            // The lines swap. Each class keeps its position, so both get the other lambda's code.
+            distinct, handlersSource (handler "B" "x * 10") (handler "A" "x + 1"), handlersSource (handler "A" "x + 2") (handler "B" "x * 10"), "7,50"
+            // B moves first with an edit. Only the first class changes, to the code of B.
+            distinct, handlersSource (handler "B" "x + 2") (handler "A" "x * 10"), handlersSource (handler "A" "x + 2") (handler "B" "x * 10"), "7,50"
+            // Twins swap and A changes. Only the second class changes, and it held B.
+            twins, handlersSource (handler "B" "x + 1") (handler "A" "x + 2"), handlersSource (handler "A" "x + 1") (handler "B" "x + 2"), "6,7"
+        ]
+        do
+        let assembly, baseline = registered original
+
+        if (updateHandlers assembly baseline reordered).IsNone then
+            apply assembly (emitted baseline (compileImage "ClosureIdentity" inPlace) [ "register" ])
+            Assert.Equal(fullBuild inPlace, runHandlers assembly)
+            Assert.Equal(inPlaceResult, runHandlers assembly)
+#endif
+
+[<FactForNETCOREAPP>]
+let ``Handler edits in place apply when the method that creates the closures keeps its code`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let distinct = handlersSource (handler "A" "x + 1") (handler "B" "x * 10")
+
+    for original, edited, result in
+        [
+            distinct, handlersSource (handler "A" "x + 2") (handler "B" "x * 10"), "7,50"
+            // The closure classes get the code that the swap in the previous test gives them.
+            distinct, handlersSource (handler "A" "x * 10") (handler "B" "x + 1"), "50,6"
+            handlersSource (handler "A" "x + 1") (handler "B" "x + 1"), handlersSource (handler "A" "x + 1") (handler "B" "x + 2"), "6,7"
+        ]
+        do
+        let assembly, baseline = registered original
+        apply assembly (emitted baseline (compileImage "ClosureIdentity" edited) [ "register" ])
+        Assert.Equal(fullBuild edited, runHandlers assembly)
+        Assert.Equal(result, runHandlers assembly)
+#endif
+
+[<FactForNETCOREAPP>]
+let ``A closure edit counts every body that the method creating the closures ran with`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let assembly, baseline = registered (handlersSource (handler "A" "x + 1") (handler "B" "x + 1"))
+    let edited = handlersSource (handler "A" "x + 2") (handler "B" "x + 1")
+    let first = emitted baseline (compileImage "ClosureIdentity" edited) [ "register" ]
+    apply assembly first
+    Assert.Equal("7,6", runHandlers assembly)
+
+    // Only register changes. The first class keeps the code that the first delta gave it.
+    let swapped = handlersSource (handler "B" "x + 2") (handler "A" "x + 1")
+    let second = emitted first.NextBaseline (compileImage "ClosureIdentity" swapped) [ "register" ]
+    apply assembly second
+    invoke assembly "register" |> ignore
+    Assert.Equal(fullBuild swapped, runHandlers assembly)
+    Assert.Equal("6,7", runHandlers assembly)
+
+    // register gets its original code back. The stored delegates still come from the swapped body.
+    let third = emitted second.NextBaseline (compileImage "ClosureIdentity" edited) [ "register" ]
+    apply assembly third
+    Assert.Equal("6,7", runHandlers assembly)
+
+    // A full build gives A x + 5. Applied, the change would reach the stored B delegate instead.
+    updateHandlers assembly third.NextBaseline (handlersSource (handler "A" "x + 5") (handler "B" "x + 1"))
+    |> ignore
+#endif
+
+[<FactForNETCOREAPP>]
+let ``A proof from the caller applies a closure edit whose creating method changed, for the pairing the emitter uses`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+
+    let emitProven pair (source: string) =
+        let assembly, baseline = registered (handlersSource (handler "A" "x + 1") (handler "B" "x * 10"))
+        let image = compileImage "ClosureIdentity" source
+
+        let result =
+            emitMethodBodyDelta
+                {
+                    Baseline = baseline
+                    UpdatedMethods = [ methodKey image "register" ]
+                    Image = image.Assembly
+                    Pdb = Some image.Pdb
+                    ProvenClosureClasses = provenHandlerClasses baseline pair image
+                }
+
+        appliedOrRefused assembly source result
+
+    // register also reads the count on the line of B, and A changes in place. Each class keeps its lambda.
+    let edited =
+        handlersSource (handler "A" "x + 2") (handler "B" "x * 10" + "; ignore handlers.Count")
+
+    Assert.True((emitProven id edited).IsSome)
+
+    // In the reviewed reorder each running class has its lambda in the other fresh class. The emitter pairs
+    // a fresh class with the running class of its name, so it cannot apply that proof.
+    emitProven List.rev (handlersSource (handler "B" "x + 2") (handler "A" "x * 10"))
+    |> ignore
+#endif
+
 [<FactForNETCOREAPP>]
 let ``A body edit pairs static data with the baseline field that holds the same bytes`` () =
 #if NETCOREAPP
@@ -598,6 +777,7 @@ let ``An empty edit produces no generation`` () =
                 UpdatedMethods = []
                 Image = image.Assembly
                 Pdb = Some image.Pdb
+                ProvenClosureClasses = Map.empty
             }
 
     Assert.Equal(Ok ValueNone, result)
