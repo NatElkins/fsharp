@@ -145,6 +145,37 @@ module SessionApp
 let appValue () = "app generation {generation}"
 """
 
+    [<Fact>]
+    let ``A PDB from the previous build cannot supply debug information for a different DLL`` () =
+        withProjectDir "fcs-hotreload-stale-pdb" (fun projectDir ->
+            let sourcePath = Path.Combine(projectDir, "Library.fs")
+            let outputPath = Path.Combine(projectDir, "Library.dll")
+            let pdbPath = Path.ChangeExtension(outputPath, ".pdb")
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker sourcePath outputPath (libSource 0) []
+            writeAndCompile checker sourcePath options (libSource 0)
+            let originalPdb = File.ReadAllBytes pdbPath
+            use session = checker.CreateHotReloadSession()
+            addProjectOrFail session (createProjectSnapshot options)
+
+            writeAndCompile checker sourcePath options (libSource 1)
+            File.WriteAllBytes(pdbPath, originalPdb)
+            let snapshot = createProjectSnapshot options
+
+            match session.EmitDelta(snapshot) |> Async.RunSynchronouslyImmediate with
+            | Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) -> Assert.Contains("portable PDB", edit.Message)
+            | other -> failwithf "Expected the edit without matching debug data to be refused, got %A" other
+
+            use nextSession = checker.CreateHotReloadSession()
+            addProjectOrFail nextSession snapshot
+            Assert.True((projectViewOrFail nextSession snapshot).Project.Committed.Baseline.PortablePdb.IsNone)
+
+            // The refusal staged nothing, so the rebuilt PDB makes the same edit apply.
+            writeAndCompile checker sourcePath options (libSource 1)
+            let delta = emitOrFail session snapshot
+            Assert.NotEmpty(delta.IL)
+            Assert.True(delta.Pdb.IsSome))
+
     /// Rebuilds the output and restores its previous timestamp, so only the bytes identify the new image.
     let private rebuildKeepingTimestamp checker sourcePath (outputPath: string) options source =
         let writeTime = File.GetLastWriteTimeUtc outputPath
@@ -680,6 +711,51 @@ let appValue () = "app generation {generation}: " + SessionLib.libValue ()
             Assert.Equal(delta2.GenerationId, delta3.BaseGenerationId)
 
             session.Commit())
+
+    [<Fact>]
+    let ``An edit that only moves code recompiles each method whose sequence points changed`` () =
+        withProjectDir "fcs-hotreload-session-moved-code" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+
+            let source (padding: string) =
+                $"""module Sample.Lib
+
+let helper () = 1
+
+let target () ={padding}41
+"""
+
+            File.WriteAllText(fsPath, source " ")
+
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker fsPath dllPath (source " ") []
+
+            checker.InvalidateAll()
+            compileProject checker options
+
+            use session = checker.CreateHotReloadSession()
+            let snapshot = createProjectSnapshot options
+            addProjectOrFail session snapshot
+
+            let targetToken =
+                (projectViewOrFail session snapshot).Project.Committed.Baseline.Definitions.Methods
+                |> Seq.pick (fun (KeyValue(key, token)) -> if key.Name = "target" then Some token else None)
+
+            // The body of 'target' moves one column. The typed tree is the same, but the debugger
+            // needs the new column, so the delta recompiles 'target' and only 'target'.
+            writeAndCompile checker fsPath options (source "  ")
+            let delta = emitOrFail session (createProjectSnapshot options)
+            Assert.Equal<int list>([ targetToken ], delta.UpdatedMethods)
+            Assert.True(delta.Pdb.IsSome)
+
+            // The commit keeps the new sequence points, so the same build has nothing left to emit.
+            session.Commit()
+
+            match session.EmitDelta(createProjectSnapshot options) |> Async.RunSynchronouslyImmediate with
+            | Error FSharpHotReloadError.NoChanges -> ()
+            | Error other -> failwithf "Expected NoChanges after the commit, got %A" other
+            | Ok _ -> failwith "The committed method was emitted a second time.")
 
     [<Fact>]
     let ``Capabilities are session-wide across projects`` () =
