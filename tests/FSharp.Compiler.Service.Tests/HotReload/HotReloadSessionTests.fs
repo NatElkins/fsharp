@@ -36,6 +36,39 @@ open FSharp.Compiler.Service.Tests.Common
 module HotReloadSessionTests =
 
     [<Fact>]
+    let ``Stable-file wait does not treat a missing output as stable`` () =
+        let projectDir =
+            Path.Combine(Path.GetTempPath(), "fcs-hotreload-stable-file-appearance", Guid.NewGuid().ToString("N"))
+
+        Directory.CreateDirectory projectDir |> ignore
+
+        try
+            let outputPath = Path.Combine(projectDir, "Delayed.dll")
+            let waitTask = FSharpHotReloadFileSystem.waitForStableFile outputPath |> Async.StartAsTask
+
+            Thread.Sleep 150
+            Assert.False(waitTask.IsCompleted, "A missing file must not satisfy the stability threshold.")
+
+            File.WriteAllBytes(outputPath, [| 1uy; 2uy; 3uy |])
+            Assert.True(waitTask.Wait(TimeSpan.FromSeconds 2.0), "The wait did not observe the materialized stable file.")
+        finally
+            Directory.Delete(projectDir, true)
+
+    [<Fact>]
+    let ``Stable-file wait observes request cancellation`` () =
+        let outputPath = Path.Combine(Path.GetTempPath(), $"fcs-hotreload-missing-{Guid.NewGuid():N}.dll")
+        use cancellation = new CancellationTokenSource()
+        let pending =
+            Async.StartImmediateAsTask(
+                FSharpHotReloadFileSystem.waitForStableFile outputPath,
+                cancellationToken = cancellation.Token)
+
+        cancellation.Cancel()
+        let completed = Task.WhenAny(pending :> Task, Task.Delay(TimeSpan.FromSeconds 1.0)).GetAwaiter().GetResult()
+        Assert.Same(pending, completed)
+        Assert.ThrowsAny<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult()) |> ignore
+
+    [<Fact>]
     let ``Optional debug-data read degrades only for ordinary unreadable-file failures`` () =
         let unreadableFailures: exn list =
             [ IOException "I/O failure"
@@ -146,6 +179,11 @@ module HotReloadSessionTests =
         | Ok delta -> delta
         | Error error -> failwithf "EmitDelta failed: %A" error
 
+    let private projectViewOrFail (session: FSharpHotReloadSession) snapshot =
+        match session.TryGetProjectView(snapshot) with
+        | ValueSome view -> view
+        | ValueNone -> failwith "Expected a session view for the project."
+
 
     let private libSource (generation: int) =
         $"""
@@ -154,8 +192,70 @@ module SessionLib
 let libValue () = "lib generation {generation}"
 """
 
+    let private appSource (generation: int) =
+        $"""
+module SessionApp
+
+let appValue () = "app generation {generation}"
+"""
+
+    /// Rebuilds the output and restores its previous timestamp, so only the bytes identify the new image.
+    let private rebuildKeepingTimestamp checker sourcePath (outputPath: string) options source =
+        let writeTime = File.GetLastWriteTimeUtc outputPath
+        writeAndCompile checker sourcePath options source
+        File.SetLastWriteTimeUtc(outputPath, writeTime)
+
     let private userStringsOf (delta: FSharpHotReloadDelta) =
         delta.UserStringUpdates |> List.map (fun struct (_, _, value) -> value)
+
+    [<Fact>]
+    let ``A rebuilt output with an unchanged timestamp supplies delta method rows from the rebuilt image`` () =
+        withProjectDir "fcs-hotreload-same-timestamp-delta" (fun projectDir ->
+            let sourcePath = Path.Combine(projectDir, "Library.fs")
+            let outputPath = Path.Combine(projectDir, "Library.dll")
+            let otherFunction = "let otherValue () = \"other\"\n"
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker sourcePath outputPath (libSource 0) []
+            writeAndCompile checker sourcePath options (libSource 0 + otherFunction)
+            use session = checker.CreateHotReloadSession()
+            addProjectOrFail session (createProjectSnapshot options)
+
+            // Moving the edited function changes its MethodDef row in the rebuilt image.
+            let reordered =
+                (libSource 1).Replace("let libValue", otherFunction + "let libValue")
+
+            rebuildKeepingTimestamp checker sourcePath outputPath options reordered
+
+            // The move can also recompile 'otherValue', so check only the strings of the edited function.
+            let userStrings = userStringsOf (emitOrFail session (createProjectSnapshot options))
+            Assert.Contains("lib generation 1", userStrings)
+            Assert.DoesNotContain("lib generation 0", userStrings))
+
+    [<Fact>]
+    let ``A rebuilt output with an unchanged timestamp supplies baseline definitions from the rebuilt image`` () =
+        withProjectDir "fcs-hotreload-same-timestamp-baseline" (fun projectDir ->
+            let sourcePath = Path.Combine(projectDir, "Library.fs")
+            let outputPath = Path.Combine(projectDir, "Library.dll")
+
+            let sourceWithAddedFunction (generation: int) =
+                libSource 0 + $"\nlet added () = \"added generation {generation}\"\n"
+
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker sourcePath outputPath (libSource 0) []
+            writeAndCompile checker sourcePath options (libSource 0)
+
+            do
+                use firstSession = checker.CreateHotReloadSession()
+                addProjectOrFail firstSession (createProjectSnapshot options)
+
+            rebuildKeepingTimestamp checker sourcePath outputPath options (sourceWithAddedFunction 1)
+
+            use session = checker.CreateHotReloadSession()
+            addProjectOrFail session (createProjectSnapshot options)
+
+            writeAndCompile checker sourcePath options (sourceWithAddedFunction 2)
+            let delta = emitOrFail session (createProjectSnapshot options)
+            Assert.Equal<string list>([ "added generation 2" ], userStringsOf delta))
 
     [<Fact>]
     let ``A failed AddProject with a new output path keeps the last captured output path`` () =
@@ -192,6 +292,61 @@ let libValue () = "lib generation {generation}"
 
             let delta = emitOrFail session (snapshot ())
             Assert.Equal<string list>([ "lib generation 1" ], userStringsOf delta))
+
+    [<Fact>]
+    let ``Disk baseline tokens retain original metadata order for anonymous records`` () =
+        withProjectDir "fcs-hotreload-session-original-metadata" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+
+            let source greeting =
+                $"""
+namespace Sample
+
+type Type =
+    static member GetMessage() =
+        let value = {{| Name = "watch"; Prefix = "{greeting}" |}}
+        value.Prefix + ", " + value.Name
+"""
+
+            File.WriteAllText(fsPath, source "Hello")
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker fsPath dllPath (source "Hello") []
+            compileProject checker options
+
+            use session = checker.CreateHotReloadSession()
+            let snapshot = createProjectSnapshot options
+            addProjectOrFail session snapshot
+            let baseline = (projectViewOrFail session snapshot).Project.Committed.Baseline
+
+            use peReader = new PEReader(ImmutableArray.CreateRange(File.ReadAllBytes dllPath))
+            let reader = peReader.GetMetadataReader()
+
+            let typeName handle =
+                let definition = reader.GetTypeDefinition handle
+                let ns = reader.GetString definition.Namespace
+                let name = reader.GetString definition.Name
+                if String.IsNullOrEmpty ns then name else ns + "." + name
+
+            for KeyValue(name, token) in baseline.Definitions.Types do
+                Assert.Equal(name, typeName (MetadataTokens.TypeDefinitionHandle(token &&& 0x00ffffff)))
+
+            for KeyValue(key, token) in baseline.Definitions.Methods do
+                let definition = reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token &&& 0x00ffffff))
+                Assert.Equal(key.DeclaringType, typeName (definition.GetDeclaringType()))
+                Assert.Equal(key.Name, reader.GetString definition.Name)
+
+            Assert.Equal<byte>(File.ReadAllBytes(Path.ChangeExtension(dllPath, ".pdb")), baseline.PortablePdb.Value.Bytes)
+
+            writeAndCompile checker fsPath options (source "Welcome")
+            let delta = emitOrFail session (createProjectSnapshot options)
+
+            use deltaProvider = MetadataReaderProvider.FromMetadataImage(ImmutableArray.CreateRange delta.Metadata)
+            let deltaReader = deltaProvider.GetMetadataReader()
+            Assert.Equal(0, deltaReader.GetTableRowCount TableIndex.TypeSpec)
+            Assert.Equal(0, deltaReader.GetTableRowCount TableIndex.MemberRef)
+            let methodToken = Assert.Single(delta.UpdatedMethods)
+            Assert.Equal("GetMessage", reader.GetString(reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(methodToken &&& 0x00ffffff)).Name)))
 
     /// Applies an assembly or module attribute edit with `applyEdit`, which writes the source and emits.
     /// The session must require a restart, and a later edit that restores the attributes must apply.
@@ -303,6 +458,60 @@ let libValue () = "lib generation {generation}"
             writeAndCompile checker path options source
             session.EmitDelta(createProjectSnapshot options) |> Async.RunSynchronouslyImmediate)
 
+    [<Fact>]
+    let ``Two independent sessions emit deltas without interference`` () =
+        withProjectDir "fcs-hotreload-session-independent" (fun projectDir ->
+            let fsPathA = Path.Combine(projectDir, "LibraryA.fs")
+            let dllPathA = Path.Combine(projectDir, "LibraryA.dll")
+            let fsPathB = Path.Combine(projectDir, "LibraryB.fs")
+            let dllPathB = Path.Combine(projectDir, "LibraryB.dll")
+
+            File.WriteAllText(fsPathA, libSource 0)
+            File.WriteAllText(fsPathB, appSource 0)
+
+            let checker = createChecker ()
+            let optionsA = prepareProjectOptions checker fsPathA dllPathA (libSource 0) []
+            let optionsB = prepareProjectOptions checker fsPathB dllPathB (appSource 0) []
+
+            checker.InvalidateAll()
+            compileProject checker optionsA
+            compileProject checker optionsB
+
+            use sessionA = checker.CreateHotReloadSession()
+            let snapshotA = createProjectSnapshot optionsA
+            addProjectOrFail sessionA snapshotA
+
+            // Session A holds an update the host has not applied yet while session B starts.
+            writeAndCompile checker fsPathA optionsA (libSource 1)
+            let deltaA1 = emitOrFail sessionA (createProjectSnapshot optionsA)
+            Assert.NotEmpty(deltaA1.Metadata)
+            Assert.NotEmpty(deltaA1.IL)
+            Assert.NotEmpty(deltaA1.UpdatedMethods)
+
+            use sessionB = checker.CreateHotReloadSession()
+            let snapshotB = createProjectSnapshot optionsB
+            addProjectOrFail sessionB snapshotB
+
+            // Each session tracks exactly its own project, keyed by the snapshot identity.
+            Assert.Equal<FSharpProjectIdentifier list>([ snapshotA.Identifier ], sessionA.ProjectIdentifiers)
+            Assert.Equal<FSharpProjectIdentifier list>([ snapshotB.Identifier ], sessionB.ProjectIdentifiers)
+            Assert.True((projectViewOrFail sessionA snapshotA).Project.Pending.IsSome)
+            Assert.True((projectViewOrFail sessionB snapshotB).Project.Pending.IsNone)
+
+            // Session B emits and commits without touching the update that session A holds.
+            writeAndCompile checker fsPathB optionsB (appSource 1)
+            let deltaB1 = emitOrFail sessionB (createProjectSnapshot optionsB)
+            Assert.NotEmpty(deltaB1.UpdatedMethods)
+            sessionB.Commit()
+            Assert.True((projectViewOrFail sessionA snapshotA).Project.Pending.IsSome)
+
+            // Session A chains its own generations.
+            sessionA.Commit()
+            writeAndCompile checker fsPathA optionsA (libSource 2)
+            let deltaA2 = emitOrFail sessionA (createProjectSnapshot optionsA)
+            Assert.Equal(deltaA1.GenerationId, deltaA2.BaseGenerationId)
+            sessionA.Commit())
+
     [<Theory>]
     [<InlineData("-o:")>]
     [<InlineData("--out:")>]
@@ -356,6 +565,48 @@ let libValue () = "lib generation {generation}"
             session.Commit())
 
     [<Fact>]
+    let ``Disposing a session ends it without affecting other sessions`` () =
+        withProjectDir "fcs-hotreload-session-dispose" (fun projectDir ->
+            let fsPathA = Path.Combine(projectDir, "LibraryA.fs")
+            let dllPathA = Path.Combine(projectDir, "LibraryA.dll")
+            let fsPathB = Path.Combine(projectDir, "LibraryB.fs")
+            let dllPathB = Path.Combine(projectDir, "LibraryB.dll")
+
+            File.WriteAllText(fsPathA, libSource 0)
+            File.WriteAllText(fsPathB, appSource 0)
+
+            let checker = createChecker ()
+            let optionsA = prepareProjectOptions checker fsPathA dllPathA (libSource 0) []
+            let optionsB = prepareProjectOptions checker fsPathB dllPathB (appSource 0) []
+
+            checker.InvalidateAll()
+            compileProject checker optionsA
+            compileProject checker optionsB
+
+            let sessionA = checker.CreateHotReloadSession()
+            use sessionB = checker.CreateHotReloadSession()
+
+            addProjectOrFail sessionA (createProjectSnapshot optionsA)
+            addProjectOrFail sessionB (createProjectSnapshot optionsB)
+
+            (sessionA :> IDisposable).Dispose()
+
+            // The disposed session refuses further work...
+            Assert.Throws<ObjectDisposedException>(fun () -> sessionA.Commit()) |> ignore
+            Assert.Throws<ObjectDisposedException>(fun () -> sessionA.ProjectIdentifiers |> ignore)
+            |> ignore
+
+            Assert.Throws<ObjectDisposedException>(fun () ->
+                sessionA.AddProject(createProjectSnapshot optionsA) |> Async.RunSynchronously |> ignore)
+            |> ignore
+
+            // ...while the other session keeps emitting.
+            writeAndCompile checker fsPathB optionsB (appSource 1)
+            let deltaB = emitOrFail sessionB (createProjectSnapshot optionsB)
+            Assert.NotEmpty(deltaB.Metadata)
+            sessionB.Commit())
+
+    [<Fact>]
     let ``EmitDelta for an untracked project returns NoActiveSession`` () =
         withProjectDir "fcs-hotreload-session-untracked" (fun projectDir ->
             let fsPath = Path.Combine(projectDir, "Library.fs")
@@ -376,6 +627,70 @@ let libValue () = "lib generation {generation}"
             | Error FSharpHotReloadError.NoActiveSession -> ()
             | Error other -> failwithf "Expected NoActiveSession, got %A" other
             | Ok _ -> failwith "Expected EmitDelta to fail for a project the session does not track.")
+
+    [<Fact>]
+    let ``Multi-project session keeps independent baselines and generation chains`` () =
+        withProjectDir "fcs-hotreload-session-multiproject" (fun projectDir ->
+            let libFsPath = Path.Combine(projectDir, "SessionLib.fs")
+            let libDllPath = Path.Combine(projectDir, "SessionLib.dll")
+            let appFsPath = Path.Combine(projectDir, "SessionApp.fs")
+            let appDllPath = Path.Combine(projectDir, "SessionApp.dll")
+
+            let appReferencingSource (generation: int) =
+                $"""
+module SessionApp
+
+let appValue () = "app generation {generation}: " + SessionLib.libValue ()
+"""
+
+            File.WriteAllText(libFsPath, libSource 0)
+            File.WriteAllText(appFsPath, appReferencingSource 0)
+
+            let checker = createChecker ()
+            let libOptions = prepareProjectOptions checker libFsPath libDllPath (libSource 0) []
+
+            // The app project references the library's built output on disk.
+            let appOptions =
+                prepareProjectOptions checker appFsPath appDllPath (appReferencingSource 0) [ $"-r:{libDllPath}" ]
+
+            checker.InvalidateAll()
+            compileProject checker libOptions
+            compileProject checker appOptions
+
+            use session = checker.CreateHotReloadSession()
+
+            // One session, two projects (AddProject twice).
+            addProjectOrFail session (createProjectSnapshot libOptions)
+            addProjectOrFail session (createProjectSnapshot appOptions)
+            Assert.Equal(2, session.ProjectIdentifiers.Length)
+
+            // Edit each project; each delta is emitted against ITS OWN baseline.
+            writeAndCompile checker libFsPath libOptions (libSource 1)
+            let libDelta1 = emitOrFail session (createProjectSnapshot libOptions)
+            Assert.NotEmpty(libDelta1.UpdatedMethods)
+
+            writeAndCompile checker appFsPath appOptions (appReferencingSource 1)
+            let appDelta1 = emitOrFail session (createProjectSnapshot appOptions)
+            Assert.NotEmpty(appDelta1.UpdatedMethods)
+
+            // Distinct projects, distinct generation ids and base chains.
+            Assert.NotEqual<Guid>(libDelta1.GenerationId, appDelta1.GenerationId)
+            Assert.NotEqual<Guid>(libDelta1.GenerationId, appDelta1.BaseGenerationId)
+
+            // Solution-wide commit advances BOTH pending project updates together.
+            session.Commit()
+
+            // The library's next generation chains from the library's own gen-1 id,
+            // interleaved app edits do not perturb the lib chain (and vice versa).
+            writeAndCompile checker libFsPath libOptions (libSource 2)
+            let libDelta2 = emitOrFail session (createProjectSnapshot libOptions)
+            Assert.Equal(libDelta1.GenerationId, libDelta2.BaseGenerationId)
+
+            writeAndCompile checker appFsPath appOptions (appReferencingSource 2)
+            let appDelta2 = emitOrFail session (createProjectSnapshot appOptions)
+            Assert.Equal(appDelta1.GenerationId, appDelta2.BaseGenerationId)
+
+            session.Commit())
 
     [<Fact>]
     let ``Discard drops pending updates so the next emit re-diffs against the committed view`` () =
