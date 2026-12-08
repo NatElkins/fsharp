@@ -1014,6 +1014,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     let userStrings = Dictionary<int, int * string>()
     let definitions = Dictionary<int, int>()
     let renamedParameterRows = ResizeArray<ParameterDefinitionRowInfo>()
+    let attributeEdits = ResizeArray<int * AttributeEdit>()
 
     let originalRow (table: TableName) definition token =
         let row = rowOf token
@@ -1204,6 +1205,16 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         then
             changed "its type parameters"
 
+    // A held method keeps the attributes of its parameters, and pairs its own attributes with the
+    // rows that the running module holds.
+    let editAttributes name row (originalDef: MethodDefinition voption) (freshDef: MethodDefinition) =
+        if not (sameParameterAttributes originalReader originalDef freshReader freshDef references.Entity) then
+            refuse (BodyEditRefusal.MetadataChanged(name, "the attributes of its parameters"))
+
+        match attributeEdit (heldAttributes baseline.Chain originalReader originalDef row) freshReader freshDef references.Entity row with
+        | ValueSome edit -> attributeEdits.Add(row, edit)
+        | ValueNone -> ()
+
     let emitMethod (freshHandle: MethodDefinitionHandle) =
         let key = methodDefinitionKey freshReader freshHandle
         let name = describeMethod key
@@ -1223,9 +1234,11 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 match baseline.Chain.AddedMethods.TryFind(rowOf token) with
                 | Some addedMethod ->
-                    rowOf token,
-                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity,
-                    ValueSome(fun () -> addedMethod.Code)
+                    let row =
+                        updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity
+
+                    editAttributes name row.RowId ValueNone freshDef
+                    row.RowId, row, ValueSome(fun () -> addedMethod.Code)
                 | None ->
                     let row = originalRow TableNames.Method name token
 
@@ -1237,6 +1250,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     match renamedParameters baseline.Chain.ParameterNames originalReader originalDef freshReader freshDef key with
                     | ValueSome rows -> renamedParameterRows.AddRange rows
                     | ValueNone -> refuse (BodyEditRefusal.MetadataChanged(name, "its parameters"))
+
+                    editAttributes name row (ValueSome originalDef) freshDef
 
                     let originalCode () =
                         let originalBody = original.GetMethodBody originalDef.RelativeVirtualAddress
@@ -1434,7 +1449,20 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let propertyRows = additions.PropertyRows references.Signature
         let eventRows = additions.EventRows references.Entity
         let constraintRows = additions.GenericParamConstraintRows references.Entity
-        let customAttributeRows = additions.CustomAttributeRows references.Entity
+
+        let customAttributeRows =
+            [
+                for _, edit in attributeEdits do
+                    yield! edit.Rows
+                yield!
+                    additions.CustomAttributeRows(
+                        references.Entity,
+                        [
+                            for _, edit in attributeEdits do
+                                yield! edit.Additions
+                        ]
+                    )
+            ]
 
         let updates =
             methods
@@ -1528,6 +1556,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let nextChain =
             { chain with
+                MethodAttributes = nextMethodAttributes chain.MethodAttributes [ for row, _ in attributeEdits -> row ] customAttributeRows
                 ParameterNames =
                     (chain.ParameterNames, renamedParameterRows)
                     ||> Seq.fold (fun names row -> Map.add row.RowId (Option.defaultValue "" row.Name) names)
@@ -1574,6 +1603,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                         EditAndContinueCapability.GenericUpdateMethod
                     if renamedParameterRows.Count > 0 then
                         EditAndContinueCapability.UpdateParameters
+                    if attributeEdits.Count > 0 then
+                        EditAndContinueCapability.ChangeCustomAttributes
                     yield! additions.RequiredCapabilities
                 ]
             GenerationId = encId
