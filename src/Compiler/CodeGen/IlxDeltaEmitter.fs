@@ -356,7 +356,12 @@ let private indexReferences (original: MetadataReader) (chain: HotReloadBaseline
 /// reference whose identity the running module holds keeps that row; any other appends a row.
 /// MethodSpec rows are always appended.
 type private ReferenceRemapper
-    (baseline: HotReloadBaseline.FSharpEmitBaseline, fresh: MetadataReader, references: ReferenceIndex, remapDefinition: int -> int) =
+    (
+        baseline: HotReloadBaseline.FSharpEmitBaseline,
+        fresh: MetadataReader,
+        references: ReferenceIndex,
+        remapDefinition: (byte[] -> byte[]) -> int -> int
+    ) =
 
     let mapped = Dictionary<int, int>()
     let lastRows = Dictionary<int, int>()
@@ -489,7 +494,7 @@ type private ReferenceRemapper
 
             let parent =
                 match row.Parent.Kind with
-                | HandleKind.TypeDefinition -> remapDefinition (entityToken row.Parent)
+                | HandleKind.TypeDefinition -> remapDefinitionToken (entityToken row.Parent)
                 | HandleKind.TypeReference -> remapTypeRef (TypeReferenceHandle.op_Explicit row.Parent)
                 | HandleKind.TypeSpecification -> remapTypeSpec (TypeSpecificationHandle.op_Explicit row.Parent)
                 | kind -> refuse (BodyEditRefusal.UnsupportedConstruct $"the member reference '{name}' with a {kind} parent")
@@ -528,7 +533,7 @@ type private ReferenceRemapper
 
             let method =
                 match spec.Method.Kind with
-                | HandleKind.MethodDefinition -> MDOR_MethodDef(MethodDefHandle(rowOf (remapDefinition (entityToken spec.Method))))
+                | HandleKind.MethodDefinition -> MDOR_MethodDef(MethodDefHandle(rowOf (remapDefinitionToken (entityToken spec.Method))))
                 | _ -> MDOR_MemberRef(MemberRefHandle(rowOf (remapMemberRef (MemberReferenceHandle.op_Explicit spec.Method))))
 
             let rowId = allocate TableNames.MethodSpec
@@ -549,12 +554,15 @@ type private ReferenceRemapper
         match tableOf freshToken with
         | 0x02
         | 0x04
-        | 0x06 -> remapDefinition freshToken
+        | 0x06 -> remapDefinitionToken freshToken
         | 0x01 -> remapTypeRef (MetadataTokens.TypeReferenceHandle row)
         | 0x0A -> remapMemberRef (MetadataTokens.MemberReferenceHandle row)
         | 0x1B -> remapTypeSpec (MetadataTokens.TypeSpecificationHandle row)
         | 0x2B -> remapMethodSpec (MetadataTokens.MethodSpecificationHandle row)
         | table -> refuse (BodyEditRefusal.UnsupportedConstruct $"the IL token 0x%08X{freshToken} of table 0x%02X{table}")
+
+    and remapDefinitionToken freshToken =
+        remapDefinition (remapSignatureBlob false remapCodedIndex) freshToken
 
     and remapCodedIndex (coded: int) =
         let row = coded >>> 2
@@ -897,7 +905,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let row = rowOf token
 
         if row > originalRowCount baseline table then
-            refuse (BodyEditRefusal.UnsupportedConstruct $"an update of '{definition}', which an earlier delta added")
+            refuse (BodyEditRefusal.UnsupportedConstruct $"'{definition}' from an earlier delta")
 
         row
 
@@ -954,7 +962,13 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             entityToken (FieldDefinitionHandle.op_Implicit candidate)
         | _ -> refuse (BodyEditRefusal.UnsupportedAddition(describeField key, "static data"))
 
-    let lookupDefinition (freshToken: int) =
+    let checkSignature (remapSignature: byte[] -> byte[]) definition (original: BlobHandle) (fresh: BlobHandle) =
+        let freshSignature = remapSignature (freshReader.GetBlobBytes fresh)
+
+        if not (freshSignature.AsSpan().SequenceEqual(ReadOnlySpan(originalReader.GetBlobBytes original))) then
+            refuse (BodyEditRefusal.MetadataChanged(definition, "its signature"))
+
+    let lookupDefinition remapSignature (freshToken: int) =
         let row = rowOf freshToken
 
         match tableOf freshToken with
@@ -983,10 +997,16 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 enqueueMethod handle
 
             let key = methodDefinitionKey freshReader handle
+            let name = describeMethod key
 
             match baseline.Definitions.Methods.TryFind key with
-            | Some token -> token
-            | None -> refuse (BodyEditRefusal.UnsupportedAddition(describeMethod key, "the method"))
+            | Some token ->
+                let original =
+                    originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(originalRow TableNames.Method name token))
+
+                checkSignature remapSignature name original.Signature method.Signature
+                token
+            | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the method"))
         | _ ->
             let handle = MetadataTokens.FieldDefinitionHandle row
             let field = freshReader.GetFieldDefinition handle
@@ -998,16 +1018,22 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 pairStaticData handle
             else
                 let key = fieldDefinitionKey freshReader handle
+                let name = describeField key
 
                 match baseline.Definitions.Fields.TryFind key with
-                | Some token -> token
-                | None -> refuse (BodyEditRefusal.UnsupportedAddition(describeField key, "the field"))
+                | Some token ->
+                    let original =
+                        originalReader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle(originalRow TableNames.Field name token))
 
-    let remapDefinition freshToken =
+                    checkSignature remapSignature name original.Signature field.Signature
+                    token
+                | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the field"))
+
+    let remapDefinition remapSignature freshToken =
         match definitions.TryGetValue freshToken with
         | true, token -> token
         | _ ->
-            let token = lookupDefinition freshToken
+            let token = lookupDefinition remapSignature freshToken
             definitions[freshToken] <- token
             token
 
@@ -1035,11 +1061,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             else
                 changed "its implementation flags"
 
-        let freshSignature =
-            references.Signature(freshReader.GetBlobBytes freshDef.Signature)
-
-        if not (freshSignature.AsSpan().SequenceEqual(ReadOnlySpan(originalReader.GetBlobBytes originalDef.Signature))) then
-            changed "its signature"
+        checkSignature references.Signature name originalDef.Signature freshDef.Signature
 
         if parameterShape originalReader originalDef <> parameterShape freshReader freshDef then
             changed "its parameters"
@@ -1101,7 +1123,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             || freshReader.GetTypeDefinition(declaringType).GetGenericParameters().Count > 0
 
         let declaringTypeRow =
-            rowOf (remapDefinition (entityToken (TypeDefinitionHandle.op_Implicit declaringType)))
+            rowOf (references.Entity(entityToken (TypeDefinitionHandle.op_Implicit declaringType)))
 
         emitted[row] <-
             ({

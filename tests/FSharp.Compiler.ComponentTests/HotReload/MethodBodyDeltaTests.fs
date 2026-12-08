@@ -21,10 +21,11 @@ open FSharp.Test.Compiler
 
 type private Image = { Assembly: byte[]; Pdb: byte[] }
 
-let private compileImage (assemblyName: string) (source: string) =
+let private compileImageWith (references: CompilationUnit list) (assemblyName: string) (source: string) =
     let output =
         FSharp source
         |> withName assemblyName
+        |> withReferences references
         |> asLibrary
         |> withPortablePdb
         |> withNoOptimize
@@ -38,6 +39,8 @@ let private compileImage (assemblyName: string) (source: string) =
         Assembly = File.ReadAllBytes assemblyPath
         Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
     }
+
+let private compileImage = compileImageWith []
 
 let private baselineOf (image: Image) =
     HotReloadBaseline.readFromAssemblyAndPdbBytes image.Assembly (Some image.Pdb)
@@ -460,6 +463,21 @@ let ``A body edit keeps the runtime-async flag and refuses a change to it`` (bas
     | Result.Error(BodyEditRefusal.MetadataChanged(definition, "its runtime-async implementation flag")) when baselineAsync <> updatedAsync ->
         Assert.Equal("Sample::getValue", definition)
     | result -> failwith $"Unexpected result {result}"
+
+[<Theory>]
+[<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null")>]
+[<InlineData("let mutable shared: Shared.T = null\nlet getValue () = if isNull shared then 1 else 2")>]
+let ``A body edit that uses a definition whose type moved to another assembly is refused`` (declarations: string) =
+    let sharedType assemblyName =
+        CSharp "namespace Shared { public class T { } }" |> withName assemblyName
+
+    let source = $"\nmodule Sample\n\n{declarations}\n"
+    let baseline = baselineOf (compileImageWith [ sharedType "SharedA" ] "BodyEditScope" source)
+    let updated = compileImageWith [ sharedType "SharedB" ] "BodyEditScope" source
+
+    match refused baseline updated [ "getValue" ] with
+    | BodyEditRefusal.MetadataChanged(_, "its signature") -> ()
+    | refusal -> failwith refusal.Message
 
 [<Fact>]
 let ``A body edit with a calli instruction is refused`` () =
