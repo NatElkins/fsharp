@@ -1787,3 +1787,134 @@ let ``An added interface and delegate run through the runtime`` () =
     let add = Delegate.CreateDelegate(combiner, assembly.GetType("Sample+Ops", true).GetMethod("Add"))
     Assert.Equal(9, add.DynamicInvoke(box 4, box 5) :?> int)
 #endif
+
+/// The types that the image adds, and the methods and fields that it adds to types the baseline
+/// holds, as a caller that compared the two compiles would declare them.
+let private newDefinitions (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        let held (declaringType: string) key (definitions: Map<_, int>) =
+            baseline.Definitions.Types.ContainsKey declaringType && not (definitions.ContainsKey key)
+
+        {
+            Types =
+                reader.TypeDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.typeDefinitionName reader)
+                |> Seq.filter (baseline.Definitions.Types.ContainsKey >> not)
+                |> Seq.toList
+            GeneratedTypes = []
+            Methods =
+                reader.MethodDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.methodDefinitionKey reader)
+                |> Seq.filter (fun key -> held key.DeclaringType key baseline.Definitions.Methods)
+                |> Seq.toList
+            Fields =
+                reader.FieldDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.fieldDefinitionKey reader)
+                |> Seq.filter (fun key -> held key.DeclaringType key baseline.Definitions.Fields)
+                |> Seq.toList
+        })
+
+let private moduleSource (bump: string) =
+    $"""module Tools =
+    let mutable counter = 5
+
+    let bump (x: int) =
+        counter <- {bump}
+        counter
+
+    module Inner =
+        let triple (x: int) = x * 3
+
+[<Measure>]
+type kg"""
+
+let private moduleRun =
+    "    Tools.bump 1 + Tools.Inner.triple 2 + int (1.0<kg> / 1.0<kg>)"
+
+/// Generation 1 adds the module Tools with a nested module and a mutable value, and the measure
+/// kg. Generation 2 changes the body of Tools.bump.
+let private emitModuleGenerations assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+    let firstImage = compileImage assemblyName (typeSource (moduleSource "counter + x") moduleRun)
+
+    let request baseline (image: Image) updated additions =
+        emitMethodBodyDelta
+            {
+                Baseline = baseline
+                UpdatedMethods = updated |> List.map (methodKey image)
+                Additions = additions
+                Image = image.Assembly
+                Pdb = Some image.Pdb
+            }
+        |> emittedDelta
+
+    let first = request baseline firstImage [ "run" ] (newDefinitions baseline firstImage)
+
+    let second =
+        request
+            first.NextBaseline
+            (compileImage assemblyName (typeSource (moduleSource "counter + x + 100") moduleRun))
+            [ "bump" ]
+            DefinitionAdditions.None
+
+    {
+        Original = original
+        FirstImage = firstImage
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``An added module puts its value on the startup class the running module holds`` () =
+    let generations = emitModuleGenerations "AddedModule"
+    let baseline = baselineOf generations.Original
+    let additions = newDefinitions baseline generations.FirstImage
+
+    Assert.Equal<string list>([ "Sample.Tools"; "Sample.Tools.Inner"; "Sample.kg" ], List.sort additions.Types)
+
+    // The mutable value and the flag of the file's static initialization are fields of the
+    // startup class, which also gets the static constructor that sets them.
+    for key in additions.Fields do
+        Assert.StartsWith("<StartupCode$", key.DeclaringType)
+
+    Assert.Contains(additions.Methods, fun key -> key.Name = ".cctor")
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.NewTypeDefinition
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.AddStaticFieldToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added module, nested module and measure run through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitModuleGenerations "AddedModuleRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    // counter starts at 5, bump 1 makes it 6, triple 2 is 6, and kg cancels out to 1.
+    applyWithHandlers assembly generations.First
+    Assert.Equal(13, run ())
+
+    let tools = assembly.GetType("Sample+Tools", true)
+    let counter = tools.GetProperty("counter")
+    Assert.Equal(6, counter.GetValue(null) :?> int)
+    Assert.Equal(9, assembly.GetType("Sample+Tools+Inner", true).GetMethod("triple").Invoke(null, [| box 3 |]) :?> int)
+
+    let kg = assembly.GetType("Sample+kg", true)
+    Assert.Contains(kg.GetCustomAttributes(false), fun attribute -> attribute :? MeasureAttribute)
+
+    // bump now adds 100 more: counter becomes 107.
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(114, run ())
+    Assert.Equal(107, counter.GetValue(null) :?> int)
+#endif
