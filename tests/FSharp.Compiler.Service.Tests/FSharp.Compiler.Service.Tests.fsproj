@@ -214,6 +214,7 @@
     <Compile Include="HotReload\DeltaBuilderTests.fs" />
     <Compile Include="HotReload\HotReloadSessionTests.fs" />
     <Compile Include="HotReload\HotReloadCheckerTests.fs" />
+    <Compile Include="HotReload\ActiveStatementTests.fs" />
   </ItemGroup>
 
 	<ItemGroup>
