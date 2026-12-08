@@ -440,18 +440,21 @@ let private handler (key: string) (body: string) =
     $"handlers[\"{key}\"] <- (fun (x: int) -> {body})"
 
 /// `register` stores two handlers whose lambdas have the same shape, and `run` calls the stored delegates.
-let private handlersSource (first: string) (second: string) =
+/// `declaration` fills line 5, so it moves no line.
+let private handlersSourceWith (declaration: string) (first: string) (second: string) =
     $"""
 module Sample
 
 let handlers = System.Collections.Generic.Dictionary<string, int -> int>()
-
+{declaration}
 let register () =
     {first}
     {second}
 
 let run () = string (handlers["A"] 5) + "," + string (handlers["B"] 5)
 """
+
+let private handlersSource = handlersSourceWith ""
 
 #if NETCOREAPP
 let private runHandlers (assembly: Assembly) = invoke assembly "run" :?> string
@@ -589,6 +592,7 @@ let ``A proof from the caller applies a closure edit whose creating method chang
     let emitProven pair (source: string) =
         let assembly, baseline = registered (handlersSource (handler "A" "x + 1") (handler "B" "x * 10"))
         let image = compileImage "ClosureIdentity" source
+        let proven = provenHandlerClasses baseline pair image
 
         let result =
             emitMethodBodyDelta
@@ -597,21 +601,34 @@ let ``A proof from the caller applies a closure edit whose creating method chang
                     UpdatedMethods = [ methodKey image "register" ]
                     Image = image.Assembly
                     Pdb = Some image.Pdb
-                    ProvenClosureClasses = provenHandlerClasses baseline pair image
+                    ProvenClosureClasses = proven
                 }
 
-        appliedOrRefused assembly source result
+        proven, assembly, appliedOrRefused assembly source result
 
-    // register also reads the count on the line of B, and A changes in place. Each class keeps its lambda.
-    let edited =
-        handlersSource (handler "A" "x + 2") (handler "B" "x * 10" + "; ignore handlers.Count")
+    // A new type moves the rows of the fresh classes. register also reads the count on the line of B, and A
+    // changes in place, so each class keeps its place.
+    let shifted first (second: string) =
+        handlersSourceWith "type Shift() = member _.Value = 1" first (second + "; ignore handlers.Count")
 
-    Assert.True((emitProven id edited).IsSome)
+    let proven, assembly, next =
+        emitProven id (shifted (handler "A" "x + 2") (handler "B" "x * 10"))
+
+    Assert.True(proven |> Map.exists (<>))
+    Assert.True(next.IsSome)
+    Assert.Equal("7,50", runHandlers assembly)
+
+    // The proof kept both places, so the next edit of B applies without one.
+    let edited = shifted (handler "A" "x + 2") (handler "B" "x * 20")
+    apply assembly (emitted next.Value (compileImage "ClosureIdentity" edited) [ "register" ])
+    Assert.Equal(fullBuild edited, runHandlers assembly)
 
     // In the reviewed reorder each running class has its lambda in the other fresh class. The emitter pairs
     // a fresh class with the running class of its name, so it cannot apply that proof.
-    emitProven List.rev (handlersSource (handler "B" "x + 2") (handler "A" "x * 10"))
-    |> ignore
+    let _, _, _ =
+        emitProven List.rev (handlersSource (handler "B" "x + 2") (handler "A" "x * 10"))
+
+    ()
 #endif
 
 [<FactForNETCOREAPP>]

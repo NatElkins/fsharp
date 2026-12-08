@@ -97,8 +97,11 @@ type DeltaChain =
         MemberReferences: Map<MemberReferenceIdentity, int>
         TypeSpecifications: Map<byte[], int>
         /// The last code of each method whose code a delta changed, by method token, as
-        /// IlxDeltaEmitter compares bodies. Such a method can have run with more than one body.
+        /// IlxDeltaEmitter compares bodies.
         ChangedCode: Map<int, byte[]>
+        /// The compiler-generated classes, by TypeDef token, whose creating method a delta changed
+        /// without proof that each class kept its place. Their instances may hold another lambda's place.
+        UnprovenClasses: Set<int>
     }
 
 let emptyDeltaChain =
@@ -115,6 +118,7 @@ let emptyDeltaChain =
         MemberReferences = Map.empty
         TypeSpecifications = Map.empty
         ChangedCode = Map.empty
+        UnprovenClasses = Set.empty
     }
 
 type FSharpEmitBaseline =
