@@ -427,6 +427,26 @@ let getParallelReferenceResolutionFromEnvironment () =
                 Some ParallelReferenceResolution.Off
         | false, _ -> None)
 
+/// A hot reload compile needs portable debug information and unoptimized code, and must give the
+/// same names and metadata layout each time it compiles the same source.
+let private applyHotReloadOptions (tcConfigB: TcConfigBuilder) =
+    if tcConfigB.hotReloadDeltas then
+        if not tcConfigB.debuginfo then
+            errorR (Error(FSComp.SR.fscHotReloadRequiresDebugInfo (), rangeStartup))
+        elif tcConfigB.embeddedPDB then
+            errorR (Error(FSComp.SR.fscHotReloadRequiresPortableDebugInfo (), rangeStartup))
+
+        if tcConfigB.optSettings.LocalOptimizationsEnabled then
+            errorR (Error(FSComp.SR.fscHotReloadIncompatibleWithOptimization (), rangeStartup))
+
+        tcConfigB.deterministic <- true
+        tcConfigB.parallelIlxGen <- false
+
+        tcConfigB.optSettings <-
+            { tcConfigB.optSettings with
+                processingMode = Optimizer.OptimizationProcessingMode.Sequential
+            }
+
 /// First phase of compilation.
 ///   - Set up console encoding and code page settings
 ///   - Process command line, flags and collect filenames
@@ -520,6 +540,8 @@ let main1
     match getParallelReferenceResolutionFromEnvironment () with
     | Some parallelReferenceResolution -> tcConfigB.parallelReferenceResolution <- parallelReferenceResolution
     | None -> ()
+
+    applyHotReloadOptions tcConfigB
 
     if tcConfigB.utf8output && Console.OutputEncoding <> Encoding.UTF8 then
         let previousEncoding = Console.OutputEncoding
