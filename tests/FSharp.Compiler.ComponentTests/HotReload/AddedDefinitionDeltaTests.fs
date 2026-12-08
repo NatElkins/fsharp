@@ -230,15 +230,14 @@ let ``Added methods and fields get rows in generation 1 and update in place in g
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
     Assert.Equal(generations.First.GenerationId, generations.Second.BaseGenerationId)
 
-[<Fact>]
-let ``Added method and fields generations validate with mdv`` () =
-    let generations = emitGenerations "AddedMembersMdv"
+/// The mdv dump of the original image and its deltas. Skips the test when mdv is not on PATH.
+let private mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
     let directory = TestFramework.createTemporaryDirectory ()
-    let assemblyPath = Path.Combine(directory.FullName, "AddedMembersMdv.dll")
-    File.WriteAllBytes(assemblyPath, generations.Original.Assembly)
+    let assemblyPath = Path.Combine(directory.FullName, $"{assemblyName}.dll")
+    File.WriteAllBytes(assemblyPath, original.Assembly)
 
     let generationArguments =
-        [ generations.First; generations.Second ]
+        deltas
         |> List.mapi (fun index delta ->
             let metadataPath = Path.Combine(directory.FullName, $"{index + 1}.meta")
             let ilPath = Path.Combine(directory.FullName, $"{index + 1}.il")
@@ -260,7 +259,10 @@ let ``Added method and fields generations validate with mdv`` () =
             ValueNone
 
     match mdv with
-    | ValueNone -> Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+    | ValueNone ->
+        // Assert.Skip throws, so no test reads this dump.
+        Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+        ""
     | ValueSome mdv ->
         use mdv = mdv
         let stdout = mdv.StandardOutput.ReadToEndAsync()
@@ -269,9 +271,15 @@ let ``Added method and fields generations validate with mdv`` () =
         let dump = stdout.Result
         Assert.True(mdv.ExitCode = 0 && String.IsNullOrWhiteSpace stderr.Result, $"mdv failed: {stderr.Result}\n{dump}")
         Assert.DoesNotContain("<bad metadata>", dump)
+        dump
 
-        for name in [ "'Scale'"; "'count'"; "'increment'"; "'amount'" ] do
-            Assert.Contains(name, dump)
+[<Fact>]
+let ``Added method and fields generations validate with mdv`` () =
+    let generations = emitGenerations "AddedMembersMdv"
+    let dump = mdvDump "AddedMembersMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Scale'"; "'count'"; "'increment'"; "'amount'" ] do
+        Assert.Contains(name, dump)
 
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
@@ -377,7 +385,6 @@ let ``An added function that nothing calls applies through the runtime with its 
 #endif
 
 [<Theory>]
-[<InlineData("", "    member _.Total = 5", "", "get_Total", "", "Sample.Counter::Total", "an accessor of the property")>]
 [<InlineData("", "    static member Pick<'T>(value: 'T) = value", "", "Pick", "", "Sample.Counter::Pick", "the generic method")>]
 [<InlineData("",
              "    static member Pad([<System.Runtime.InteropServices.Optional; System.Runtime.InteropServices.DefaultParameterValue(3)>] width: int) = width",
@@ -541,4 +548,248 @@ let ``The updated types resolve after the runtime applies an added field`` () =
     extra.SetValue(instance, box 42)
     Assert.Equal(42, extra.GetValue instance :?> int)
     Assert.Equal(2, assembly.GetType("Sample").GetMethod("getValue").Invoke(null, [||]) :?> int)
+#endif
+
+[<Theory>]
+[<InlineData("    member _.Total with get () = 5\n",
+             "    member _.Total with get () = 5 and set (_: int) = ()\n",
+             "set_Total",
+             "Sample.Counter::Total",
+             "an accessor of the existing property")>]
+[<InlineData("",
+             "    member _.Total with get () = 5 and set (_: int) = ()\n",
+             "get_Total",
+             "Sample.Counter::Total",
+             "the property without all of its accessors")>]
+[<InlineData("",
+             "    let changed = Event<int>()\n    [<CLIEvent>]\n    member _.Changed = changed.Publish\n",
+             "add_Changed",
+             "Sample.Counter::Changed",
+             "the event without all of its accessors")>]
+let ``An added accessor needs a new property or event and each of its accessors``
+    (baselineExtra: string)
+    (freshExtra: string)
+    (addedMethod: string)
+    (definition: string)
+    (reason: string)
+    =
+    let original = compileImage "AddedAccessor" (counterSource (baselineExtra + baselineMembers))
+    let fresh = compileImage "AddedAccessor" (counterSource (freshExtra + baselineMembers))
+
+    let result =
+        emit
+            (baselineOf original)
+            fresh
+            {
+                Updated = []
+                AddedMethods = [ addedMethod ]
+                AddedFields = []
+            }
+
+    Assert.Equal(Result.Error(BodyEditRefusal.UnsupportedAddition(definition, reason)), result)
+
+/// Counter in three generations. Generation 0 has the property Start, so Counter has a PropertyMap
+/// row and no EventMap row. Generation 1 adds the event Changed, the auto property Label and the
+/// static val seed, which F# compiles to the field seed@ and a private static property.
+/// Generation 2 adds the property Doubled and the event Reset, so it reuses the original
+/// PropertyMap row and the EventMap row of generation 1.
+let private memberSource generation =
+    [
+        if generation >= 1 then
+            "    let changed = Event<int>()"
+        if generation >= 2 then
+            "    let reset = Event<unit>()"
+        if generation >= 1 then
+            "    [<DefaultValue>]"
+            "    static val mutable private seed: int"
+            "    [<CLIEvent>]"
+            "    member _.Changed = changed.Publish"
+        if generation >= 2 then
+            "    [<CLIEvent>]"
+            "    member _.Reset = reset.Publish"
+        if generation >= 1 then
+            "    member val Label = \"a\" with get, set"
+        "    member _.Start = 0"
+        if generation >= 2 then
+            "    member _.Doubled = Counter.seed * 2"
+        match generation with
+        | 0 -> "    member _.Next() = 1"
+        | 1 ->
+            "    member _.Next() =\n        Counter.seed <- Counter.seed + 1\n        changed.Trigger Counter.seed\n        Counter.seed"
+        | _ ->
+            "    member _.Next() =\n        Counter.seed <- Counter.seed + 10\n        changed.Trigger Counter.seed\n        reset.Trigger()\n        Counter.seed"
+    ]
+    |> String.concat "\n"
+    |> counterSource
+
+type private MemberGenerations =
+    {
+        Original: Image
+        First: IlxDelta
+        Second: IlxDelta
+    }
+
+let private emitMemberGenerations assemblyName =
+    let original = compileImage assemblyName (memberSource 0)
+
+    let first =
+        emitted
+            (baselineOf original)
+            (compileImage assemblyName (memberSource 1))
+            {
+                Updated = [ ".ctor"; "Next" ]
+                AddedMethods = [ "get_seed"; "set_seed"; "add_Changed"; "remove_Changed"; "get_Label"; "set_Label" ]
+                AddedFields = [ "changed"; "seed@"; "Label@" ]
+            }
+
+    let second =
+        emitted
+            first.NextBaseline
+            (compileImage assemblyName (memberSource 2))
+            {
+                Updated = [ ".ctor"; "Next" ]
+                AddedMethods = [ "add_Reset"; "remove_Reset"; "get_Doubled" ]
+                AddedFields = [ "reset" ]
+            }
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``Added properties and events get map, member and semantics rows in two generations`` () =
+    let generations = emitMemberGenerations "AddedPropertiesEvents"
+    let baseline = baselineOf generations.Original
+    let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
+    let counter = baseline.Definitions.Types["Sample.Counter"]
+    Assert.Equal(1, rowCount TableNames.PropertyMap)
+    Assert.Equal(0, rowCount TableNames.EventMap)
+
+    let memberTables =
+        set [ TableNames.EventMap; TableNames.Event; TableNames.PropertyMap; TableNames.Property; TableNames.MethodSemantics ]
+        |> Set.map _.Index
+
+    let memberLog delta =
+        fst (encTables delta) |> Array.filter (fun (table, _, _) -> memberTables.Contains table)
+
+    let property = rowCount TableNames.Property
+    let semantics = rowCount TableNames.MethodSemantics
+
+    // Generation 1 adds two properties under the original PropertyMap row, then the EventMap row
+    // that its event needs. The writer logs properties before events, where Roslyn logs events
+    // first; the runtime needs only each map row before its AddProperty or AddEvent pair. The
+    // writer checks that the six MethodSemantics rows follow their HasSemantics order, in which
+    // event 1 sorts before property 2.
+    Assert.Equal<(int * int * int)[]>(
+        [|
+            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
+            update TableNames.Property (property + 1)
+            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
+            update TableNames.Property (property + 2)
+            update TableNames.EventMap 1
+            add TableNames.EventMap 1 EditAndContinueOperation.AddEvent
+            update TableNames.Event 1
+            for row in semantics + 1 .. semantics + 6 do
+                update TableNames.MethodSemantics row
+        |],
+        memberLog generations.First
+    )
+
+    // Generation 2 reuses the original PropertyMap row and the EventMap row of generation 1.
+    Assert.Equal<(int * int * int)[]>(
+        [|
+            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
+            update TableNames.Property (property + 3)
+            add TableNames.EventMap 1 EditAndContinueOperation.AddEvent
+            update TableNames.Event 2
+            for row in semantics + 7 .. semantics + 9 do
+                update TableNames.MethodSemantics row
+        |],
+        memberLog generations.Second
+    )
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.AddStaticFieldToExistingType
+            EditAndContinueCapability.AddInstanceFieldToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    Assert.Equal<int list>([ counter ], generations.First.UpdatedTypeTokens)
+    Assert.Equal<int list>([ counter ], generations.Second.UpdatedTypeTokens)
+
+    // CLIEvent marks each event, so each generation adds a CustomAttribute row with an Event parent.
+    for delta, eventRow in [ generations.First, 1; generations.Second, 2 ] do
+        let parents =
+            withDeltaReader delta.Metadata (fun reader ->
+                reader.CustomAttributes
+                |> Seq.map (fun handle -> MetadataTokens.GetToken(reader.GetCustomAttribute(handle).Parent))
+                |> Seq.toList)
+
+        Assert.Contains(0x14000000 ||| eventRow, parents)
+
+[<Fact>]
+let ``Added property and event generations validate with mdv`` () =
+    let generations = emitMemberGenerations "AddedPropertiesEventsMdv"
+
+    let dump =
+        mdvDump "AddedPropertiesEventsMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Changed'"; "'Label'"; "'seed'"; "'seed@'"; "'Reset'"; "'Doubled'" ] do
+        Assert.Contains(name, dump)
+
+#if NETCOREAPP
+/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
+/// agent does with the handlers that System.Private.CoreLib names.
+let private applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+
+    let updatedTypes =
+        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
+
+    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
+        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
+
+        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
+        | null -> ()
+        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
+
+[<FactForNETCOREAPP>]
+let ``Added properties and events apply through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitMemberGenerations "AddedPropertiesEventsRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let counterType = assembly.GetType("Sample+Counter", true)
+    let next (counter: obj) = counterType.GetMethod("Next").Invoke(counter, [||]) :?> int
+    applyWithHandlers assembly generations.First
+
+    let counter = Activator.CreateInstance counterType
+    let changes = Collections.Generic.List<int>()
+    counterType.GetEvent("Changed").AddEventHandler(counter, Handler<int>(fun _ value -> changes.Add value))
+    Assert.Equal(1, next counter)
+    Assert.Equal(2, next counter)
+    Assert.Equal<int seq>([ 1; 2 ], changes)
+
+    let label = counterType.GetProperty "Label"
+    Assert.Equal("a", label.GetValue counter :?> string)
+    label.SetValue(counter, "b")
+    Assert.Equal("b", label.GetValue counter :?> string)
+
+    let seed =
+        counterType.GetProperty("seed", BindingFlags.NonPublic ||| BindingFlags.Static)
+
+    Assert.Equal(2, seed.GetValue null :?> int)
+    applyWithHandlers assembly generations.Second
+
+    let counter = Activator.CreateInstance counterType
+    let mutable resets = 0
+    counterType.GetEvent("Reset").AddEventHandler(counter, Handler<unit>(fun _ () -> resets <- resets + 1))
+    Assert.Equal(12, next counter)
+    Assert.Equal(1, resets)
+    Assert.Equal(24, counterType.GetProperty("Doubled").GetValue counter :?> int)
 #endif

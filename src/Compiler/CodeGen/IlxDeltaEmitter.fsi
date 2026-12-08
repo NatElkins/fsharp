@@ -2,7 +2,8 @@
 /// holds. The caller compiles the edited source to a fresh image. The emitter pairs the fresh
 /// definitions with the running module's by structural key and rewrites the updated bodies into
 /// the running module's token space. It also adds the methods and fields that the request declares,
-/// with the rows that IlxDeltaAddedDefinitions writes.
+/// and the new properties and events whose accessors are among those methods, with the rows that
+/// IlxDeltaAddedDefinitions writes.
 module internal FSharp.Compiler.IlxDeltaEmitter
 
 open System
@@ -39,7 +40,8 @@ type MethodBodyDeltaRequest =
         Baseline: HotReloadBaseline.FSharpEmitBaseline
         /// The methods whose bodies the edit changed, keyed as HotReloadMetadataIdentity reads them.
         UpdatedMethods: MethodDefinitionKey list
-        /// The methods and fields that the edit adds to types the running module holds.
+        /// The methods and fields that the edit adds to types the running module holds. Each
+        /// accessor of a new property or event is among the methods.
         Additions: DefinitionAdditions
         /// The PE image of the edited compile.
         Image: byte[]
