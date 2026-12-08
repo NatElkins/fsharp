@@ -5,6 +5,7 @@ open System
 open System.Buffers.Binary
 open System.Collections.Immutable
 open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
@@ -22,6 +23,7 @@ open FSharp.Compiler.IlxDeltaAddedDefinitions
 open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
+open FSharp.Compiler.TypedTreeOps
 
 [<RequireQualifiedAccess>]
 type HotReloadError =
@@ -88,6 +90,47 @@ let private moduleLevelAttributes (image: byte[]) =
 let private readImageDefinitions (image: byte[]) =
     use pe = new PEReader(ImmutableArray.Create<byte>(image))
     readDefinitionTokens (pe.GetMetadataReader())
+
+/// The static field that a getter returns when its body only loads that field: `ldsfld`, then
+/// `ret`, with any `nop` around them. ValueNone for any other body, such as a constant.
+let private staticFieldReadBy (image: byte[]) (fresh: DefinitionTokens) getter =
+    match fresh.Methods.TryFind getter with
+    | None -> ValueNone
+    | Some token ->
+        use pe = new PEReader(ImmutableArray.Create<byte>(image))
+        let reader = pe.GetMetadataReader()
+
+        let methodDef =
+            reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token &&& 0x00FFFFFF))
+
+        match
+            if methodDef.RelativeVirtualAddress = 0 then
+                null
+            else
+                pe.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()
+        with
+        | null -> ValueNone
+        | il ->
+            let rec skipNops index =
+                if index < il.Length && il[index] = byte ILOpCode.Nop then
+                    skipNops (index + 1)
+                else
+                    index
+
+            let load = skipNops 0
+
+            if load + 5 > il.Length || il[load] <> byte ILOpCode.Ldsfld then
+                ValueNone
+            else
+                let fieldToken =
+                    BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, load + 1, 4))
+
+                let ret = skipNops (load + 5)
+
+                if ret = il.Length - 1 && il[ret] = byte ILOpCode.Ret && fieldToken >>> 24 = 0x04 then
+                    ValueSome(fieldDefinitionKey reader (MetadataTokens.FieldDefinitionHandle(fieldToken &&& 0x00FFFFFF)))
+                else
+                    ValueNone
 
 /// A build without hot reload names puts the source line of a closure or state machine class after
 /// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
@@ -368,13 +411,23 @@ let emit
     let typeNameOf stamp =
         freshEntities.TryFind stamp |> Option.bind tryEntityTypeName
 
+    let fieldTypeOf stamp name =
+        freshEntities.TryFind stamp
+        |> Option.bind (fun entity -> tryFieldTypeIdentity g entity name)
+
+    let shapeOf stamp =
+        match valsByStamp.TryFind stamp with
+        | Some var when IsCompiledAsStaticProperty g var -> AddedValueShape.ModuleValue var.IsMutable
+        | _ -> AddedValueShape.Method
+
     let diff = diffImplementations g committed.ImplementationFiles fresh
 
     let added, rudeEdits =
         diff.RudeEdits
-        |> List.partition (fun edit -> isAddedEntity edit || isAddedValue edit)
+        |> List.partition (fun edit -> isAddedEntity edit || isAddedValue edit || isAddedField edit)
 
-    let addedEntities, addedValues = added |> List.partition isAddedEntity
+    let addedEntities, addedMembers = added |> List.partition isAddedEntity
+    let addedFields, addedValues = addedMembers |> List.partition isAddedField
 
     // An added type comes with its members.
     let addedEntityStamps =
@@ -411,15 +464,25 @@ let emit
         | Ok updatedMethods ->
             let freshDefinitions = readImageDefinitions image
 
-            match
-                resolveAddedTypes committed.Baseline.Definitions freshDefinitions typeNameOf addedEntities,
-                resolveAddedMethods freshDefinitions signatureOf containingTypeOf addedValues
-            with
-            | Error refusedTypes, Error refusedValues ->
-                refuse (RudeEditDiagnostics.ofRudeEdits [ yield! refusedTypes; yield! refusedValues ])
-            | Error refused, Ok _
-            | Ok _, Error refused -> refuse (RudeEditDiagnostics.ofRudeEdits refused)
-            | Ok addedTypes, Ok addedMethods ->
+            let running = committed.Baseline.Definitions
+
+            let types = resolveAddedTypes running freshDefinitions typeNameOf addedEntities
+
+            let values =
+                resolveAddedValues
+                    running
+                    freshDefinitions
+                    signatureOf
+                    containingTypeOf
+                    shapeOf
+                    (staticFieldReadBy image freshDefinitions)
+                    addedValues
+
+            let fields =
+                resolveAddedFields running freshDefinitions typeNameOf fieldTypeOf addedFields
+
+            match types, values, fields with
+            | Ok addedTypes, Ok addedValues, Ok addedFields ->
                 match proveClosures committed freshDefinitions image pdb with
                 | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
                 | Ok evidence ->
@@ -448,9 +511,16 @@ let emit
                         {
                             Types = addedTypes
                             GeneratedTypes = evidence.GeneratedTypes
-                            Methods = addedMethods
-                            Fields = []
+                            Methods = addedValues.Methods
+                            Fields = [ yield! addedValues.Fields; yield! addedFields ]
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb
                     |> Result.bind (fun delta -> finish session fresh lines delta observed)
+            | _ ->
+                let refusedBy result =
+                    match result with
+                    | Error refused -> refused
+                    | Ok _ -> []
+
+                refuse (RudeEditDiagnostics.ofRudeEdits [ yield! refusedBy types; yield! refusedBy values; yield! refusedBy fields ])

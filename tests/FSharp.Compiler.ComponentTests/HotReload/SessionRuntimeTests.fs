@@ -383,3 +383,129 @@ let ``An added class applies through the runtime with its members and its method
     session.Commit()
     Assert.Equal(44, count ())
 #endif
+
+let private startSessionWith (checker: FSharpChecker) (project: Project) (capabilities: string list) =
+    let session = checker.CreateHotReloadSession(capabilities)
+
+    match session.AddProject(project.Snapshot) |> Async.RunSynchronously with
+    | Ok() -> session
+    | Result.Error error -> failwithf "AddProject failed: %A" error
+
+let private expectCapabilityRefusal (capability: string) (result: Result<FSharpHotReloadDelta, FSharpHotReloadError>) =
+    match result with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
+        Assert.Equal("FSHRDL016", edit.Id)
+        Assert.Contains(capability, edit.Message)
+    | other -> failwithf "Expected a refusal for the missing %s capability, got %A" capability other
+
+// The declaration line stays empty in the baseline, so no existing method moves.
+let private moduleValueSource (declaration: string) (readBody: string) =
+    $"\nmodule Sample.Counter\n\n{declaration}\nlet read () = {readBody}\n"
+
+[<FactForNETCOREAPP>]
+let ``An added module value waits for the static field capability and then reads and writes its field`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModuleValue", moduleValueSource "" "0")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let counter = assembly.GetType("Sample.Counter")
+    let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(0, read ())
+
+    let added = moduleValueSource "let mutable total = 41" "0"
+    project.Edit(session, added) |> expectCapabilityRefusal "AddStaticFieldToExistingType"
+
+    // Had the refused emit staged the value, this commit would hide it from the retry.
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ])
+    let delta = session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta
+    Assert.Contains("AddStaticFieldToExistingType", delta.RequiredCapabilities)
+    apply assembly delta
+    session.Commit()
+
+    // The file had no static state, so its added initializer runs on first access.
+    let property = counter.GetProperty("total")
+    Assert.Equal(41, property.GetValue(null) :?> int)
+    property.SetValue(null, 7)
+    Assert.Equal(7, property.GetValue(null) :?> int)
+
+    // A later body edit reads the field that the delta added, and the field keeps its state.
+    apply assembly (project.Edit(session, moduleValueSource "let mutable total = 41" "total + 1") |> expectDelta)
+    session.Commit()
+    Assert.Equal(8, read ())
+
+    // The file's initializer has run now, so it would not run the initializer of a second value.
+    let second = moduleValueSource "let mutable total = 41\nlet mutable extra = 7" "total + extra"
+    Assert.Contains("cannot be reapplied", project.Edit(session, second) |> expectRestart)
+    Assert.Equal(8, read ())
+#endif
+
+let private counterClassSource (field: string) (snapshotBody: string) =
+    $"\nmodule Sample.Fields\n\ntype Counter() =\n{field}\n    member _.Snapshot() = {snapshotBody}\n"
+
+[<FactForNETCOREAPP>]
+let ``An added instance field waits for its capability and runs its initializer in instances that the update constructs`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedInstanceField", counterClassSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let counterType = assembly.GetType("Sample.Fields+Counter")
+    let snapshot (instance: obj) = counterType.GetMethod("Snapshot").Invoke(instance, [||]) :?> int
+    let existing = Activator.CreateInstance counterType
+    Assert.Equal(-1, snapshot existing)
+
+    let field = "    let mutable total = 41"
+    project.Edit(session, counterClassSource field "total") |> expectCapabilityRefusal "AddInstanceFieldToExistingType"
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "AddInstanceFieldToExistingType" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+
+    // An instance that the update did not construct holds the default value, as in C#.
+    Assert.Equal(0, snapshot existing)
+    let created = Activator.CreateInstance counterType
+    Assert.Equal(41, snapshot created)
+
+    let total = counterType.GetField("total", BindingFlags.NonPublic ||| BindingFlags.Instance)
+    total.SetValue(created, 5)
+    Assert.Equal(5, snapshot created)
+
+    apply assembly (project.Edit(session, counterClassSource field "total + 1") |> expectDelta)
+    session.Commit()
+    Assert.Equal(6, snapshot created)
+    Assert.Equal(1, snapshot existing)
+#endif
+
+let private holderSource (field: string) (readBody: string) =
+    $"\nmodule Sample.Slots\n\ntype Holder() =\n{field}\n    member this.Read() = {readBody}\n"
+
+[<FactForNETCOREAPP>]
+let ``An added DefaultValue field applies without a method update and a later edit reads it`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedDefaultValueField", holderSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddInstanceFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let holderType = assembly.GetType("Sample.Slots+Holder")
+    let holder = Activator.CreateInstance holderType
+    let read () = holderType.GetMethod("Read").Invoke(holder, [||]) :?> int
+
+    let field = "    [<DefaultValue>] val mutable Slot: int"
+    let added = project.Edit(session, holderSource field "-1") |> expectDelta
+    Assert.Empty(added.UpdatedMethods)
+    apply assembly added
+    session.Commit()
+
+    holderType.GetField("Slot").SetValue(holder, 9)
+    apply assembly (project.Edit(session, holderSource field "this.Slot") |> expectDelta)
+    session.Commit()
+    Assert.Equal(9, read ())
+#endif

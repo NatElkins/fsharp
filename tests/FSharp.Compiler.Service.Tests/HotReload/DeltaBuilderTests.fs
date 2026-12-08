@@ -132,3 +132,112 @@ module DeltaBuilderTests =
         match DeltaBuilder.resolveUpdatedMethods ambiguous signatureOf [ edit ] with
         | Error [ message ] -> Assert.Contains("Ambiguous", message)
         | result -> failwith $"Expected an ambiguity refusal, got %A{result}"
+
+    let private fieldKey declaringType name fieldType : FieldDefinitionKey =
+        {
+            DeclaringType = declaringType
+            Name = name
+            FieldType = ilType fieldType
+        }
+
+    let private added kind (path: string list) (name: string) =
+        {
+            Symbol =
+                Some
+                    {
+                        Path = path
+                        LogicalName = name
+                        Stamp = 7L
+                        Kind = kind
+                        MemberKind = None
+                        IsSynthesized = false
+                        CompiledName = Some name
+                        TotalArgCount = None
+                        GenericArity = None
+                    }
+            Kind = RudeEditKind.DeclarationAdded
+            Message = "added"
+        }
+
+    let private withFields (fields: FieldDefinitionKey list) (tokens: DefinitionTokens) =
+        { tokens with
+            Fields = fields |> List.mapi (fun index key -> key, 0x04000001 + index) |> Map.ofList
+        }
+
+    [<Fact>]
+    let ``An added class field declares only the field of its class with its name and runtime type`` () =
+        let total = fieldKey "Sample.Counter" "total" "System.Int32"
+
+        let fresh =
+            definitions [ "Sample.Counter"; "Sample.Other" ] []
+            |> withFields [ total; fieldKey "Sample.Counter" "extra" "System.Int32"; fieldKey "Sample.Other" "total" "System.Int32" ]
+
+        let resolve fieldType =
+            DeltaBuilder.resolveAddedFields
+                (definitions [ "Sample.Counter"; "Sample.Other" ] [])
+                fresh
+                (fun _ -> Some "Sample.Counter")
+                (fun _ _ -> Some(identity fieldType))
+                [ added SymbolKind.Field [ "Sample"; "Counter" ] "total" ]
+
+        Assert.Equal(Ok [ total ], resolve "System.Int32")
+
+        match resolve "System.String" with
+        | Error [ refused ] -> Assert.Contains("'total'", refused.Message)
+        | result -> failwith $"Expected a refusal for the type mismatch, got %A{result}"
+
+    let private accessor name parameterTypes returnType =
+        {
+            DeclaringType = "Sample.Counter"
+            Name = name
+            GenericArity = 0
+            ParameterTypes = parameterTypes |> List.map ilType
+            ReturnType = returnType
+        }
+
+    let private startup = "<StartupCode$Sample>.$Sample.Counter"
+    let private getter = accessor "get_total" [] (ilType "System.Int32")
+    let private setter = accessor "set_total" [ "System.Int32" ] ILType.Void
+
+    let private initializer =
+        { accessor ".cctor" [] ILType.Void with
+            DeclaringType = startup
+        }
+
+    let private backingField = fieldKey startup "total@4" "System.Int32"
+    let private trigger = fieldKey startup "init@" "System.Int32"
+
+    let private resolveModuleValue (running: DefinitionTokens) =
+        let fresh =
+            definitions [ "Sample.Counter"; startup ] [ getter; setter; initializer ]
+            |> withFields [ backingField; fieldKey startup "other@9" "System.Int32"; trigger ]
+
+        DeltaBuilder.resolveAddedValues
+            running
+            fresh
+            (fun _ ->
+                ValueSome
+                    {
+                        ParameterTypes = []
+                        ReturnType = identity "System.Int32"
+                    })
+            (fun _ -> None)
+            (fun _ -> DeltaBuilder.AddedValueShape.ModuleValue true)
+            (fun key -> if key = getter then ValueSome backingField else ValueNone)
+            [ added SymbolKind.Value [ "Sample"; "Counter" ] "total" ]
+
+    [<Fact>]
+    let ``An added module value declares its accessors, the field its getter reads and the new initializer of that field`` () =
+        match resolveModuleValue (definitions [ "Sample.Counter"; startup ] []) with
+        | Ok members ->
+            Assert.Equal<MethodDefinitionKey list>([ getter; setter; initializer ], members.Methods)
+            // The other new field of the startup class is not this value's, so it stays undeclared.
+            Assert.Equal<FieldDefinitionKey list>([ backingField; trigger ], members.Fields)
+        | Error refused -> failwith $"Expected the value to resolve, got %A{refused}"
+
+    [<Fact>]
+    let ``An added module value is refused when the running module already initializes its field's class`` () =
+        match resolveModuleValue (definitions [ "Sample.Counter"; startup ] [ initializer ]) with
+        | Error [ refused ] -> Assert.Contains("would not run", refused.Message)
+        | result -> failwith $"Expected a refusal, got %A{result}"
+

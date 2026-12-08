@@ -246,6 +246,16 @@ type TypedTreeDiffTests() =
     [<InlineData("let a = System.Console.ReadLine()\nlet b = System.Console.ReadLine()",
                  "let b = System.Console.ReadLine()\nlet a = System.Console.ReadLine()",
                  "Unsupported")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2", "Unsupported")>]
+    [<InlineData("[<Struct; NoComparison; NoEquality>]\ntype S =\n    val X: int",
+                 "[<Struct; NoComparison; NoEquality>]\ntype S =\n    val X: int\n    val Y: int",
+                 "TypeLayoutChange")>]
+    [<InlineData("type C() =\n    member _.M() = 1",
+                 "type C() =\n    [<DefaultValue>] static val mutable private S: int\n    member _.M() = 1",
+                 "TypeLayoutChange")>]
+    [<InlineData("type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1",
+                 "type C() =\n    [<DefaultValue>] val mutable Slot: string\n    member _.M() = 1",
+                 "TypeLayoutChange")>]
     member _.``edits to inferred signatures, entities or startup order require restart``
         (before: string, after: string, expectedKind: string)
         =
@@ -262,6 +272,25 @@ type TypedTreeDiffTests() =
         let changed = harness.Diff baseline (compile after)
         Assert.Empty(changed.SemanticEdits)
         Assert.Contains(changed.RudeEdits, fun edit -> string edit.Kind = expectedKind)
+
+    [<Theory>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1", "Field", "Slot")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let mutable total = 1\n    member _.M() = total", "Field", "total")>]
+    [<InlineData("", "let mutable total = 41", "Value", "total")>]
+    member _.``an instance field of a class or the first initialized value of a file is a declaration addition``
+        (before: string, after: string, kind: string, name: string)
+        =
+        use harness = new DiffTestHarness()
+
+        let compile declaration =
+            harness.Rewrite("module Library\nlet unchanged () = ()\n" + declaration + "\n")
+            harness.Compile()
+
+        let changed = harness.Diff (compile before) (compile after)
+        let edit = Assert.Single(changed.RudeEdits)
+        Assert.Equal(RudeEditKind.DeclarationAdded, edit.Kind)
+        Assert.Equal(kind, string edit.Symbol.Value.Kind)
+        Assert.Equal(name, edit.Symbol.Value.LogicalName)
 
     [<Theory>]
     [<InlineData("type C() =\n    static let x = 1\n    member _.M() = x + 1", "type C() =\n    static let x = 1\n    member _.M() = x + 2", "M")>]

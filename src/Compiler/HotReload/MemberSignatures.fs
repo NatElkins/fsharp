@@ -307,3 +307,18 @@ let tryEntityTypeName (entity: Entity) =
             Some entity.CompiledRepresentationForNamedType.FullName
         with RecoverableException _ ->
             None
+
+/// The runtime type of an instance field of a class, with the type parameters of the class as the
+/// field signature numbers them. None when the class has no such field or the type has no runtime
+/// identity.
+let tryFieldTypeIdentity (g: TcGlobals) (entity: Entity) (fieldName: string) =
+    match entity.GetFieldByName fieldName with
+    | None -> None
+    | Some field ->
+        let typarOrdinals =
+            entity.Typars
+            |> List.filter (fun typar -> not typar.IsErased)
+            |> List.mapi (fun ordinal typar -> typar.Stamp, ordinal)
+            |> Map.ofList
+
+        tryTypeIdentityFromTType g typarOrdinals field.FormalType
