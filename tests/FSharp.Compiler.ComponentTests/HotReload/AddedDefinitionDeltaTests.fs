@@ -37,6 +37,8 @@ let private emit (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image)
             UpdatedMethods = edit.Updated |> List.map (methodKey image)
             Additions =
                 {
+                    Types = []
+                    GeneratedTypes = []
                     Methods = edit.AddedMethods |> List.map (methodKey image)
                     Fields = edit.AddedFields |> List.map (fieldKey image)
                 }
@@ -406,8 +408,14 @@ let ``An added function that nothing calls applies through the runtime with its 
              "Y",
              "Sample.Point::Y",
              "the instance field of a type with a fixed layout")>]
-[<InlineData("", "", "[<Literal>]\nlet Answer = 42", "", "Answer", "Sample::Answer", "the literal field")>]
 [<InlineData("", "", "type Other() =\n    member _.Run() = 1", "Run", "", "Sample.Other", "the type")>]
+[<InlineData("type IShape =\n    abstract Area: unit -> int",
+             "",
+             "type IShape =\n    abstract Area: unit -> int\n    abstract Perimeter: unit -> int",
+             "Perimeter",
+             "",
+             "Sample.IShape::Perimeter",
+             "the method without an IL body")>]
 let ``An addition that needs rows the emitter does not write is refused``
     (baselineItems: string)
     (members: string)
@@ -1082,6 +1090,8 @@ let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: 
             UpdatedMethods = []
             Additions =
                 {
+                    Types = []
+                    GeneratedTypes = []
                     Methods = names |> List.map (newMethodKey baseline image)
                     Fields = []
                 }
@@ -1155,4 +1165,809 @@ let ``Added indexer overloads read through an instance created before the update
     Assert.Equal(6, get 5)
     Assert.Equal(23, get "abc")
     Assert.Equal(8, get 4L)
+#endif
+
+/// A module whose function run uses the types that the edit declares before it.
+let private typeSource (types: string) (run: string) =
+    $"""
+module Sample
+
+{types}
+
+let run () =
+{run}
+"""
+
+let private otherSource (members: string) =
+    $"""
+type Other(seed: int) =
+    member _.Run() = {members}
+    member val Label = "a" with get, set
+    interface System.IDisposable with
+        member _.Dispose() = ()
+
+type Point = {{ X: int; Y: int }}
+"""
+
+/// Generation 1 adds the class Other and the record Point. Generation 2 updates Other.Run and adds
+/// Other.Scale.
+let private firstTypes = otherSource "seed + 1"
+
+let private secondTypes =
+    otherSource "seed + 2\n    member _.Scale(factor: int) = seed * factor"
+
+let private firstRun =
+    """    use other = new Other(41)
+    other.Run() + other.Label.Length + (if { X = 1; Y = 2 } = { X = 1; Y = 2 } then 100 else 0)"""
+
+let private secondRun =
+    """    use other = new Other(41)
+    other.Run() + other.Scale 2 + other.Label.Length + (if { X = 1; Y = 2 } = { X = 1; Y = 2 } then 100 else 0)"""
+
+let private addTypes
+    (baseline: HotReloadBaseline.FSharpEmitBaseline)
+    (image: Image)
+    (updated: string list)
+    (types: string list)
+    (methods: string list)
+    =
+    emitMethodBodyDelta
+        {
+            Baseline = baseline
+            UpdatedMethods = updated |> List.map (methodKey image)
+            Additions =
+                {
+                    Types = types
+                    GeneratedTypes = []
+                    Methods = methods |> List.map (newMethodKey baseline image)
+                    Fields = []
+                }
+            Image = image.Assembly
+            Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
+        }
+
+let private emitTypeGenerations assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let firstImage = compileImage assemblyName (typeSource firstTypes firstRun)
+
+    let first =
+        addTypes (baselineOf original) firstImage [ "run" ] [ "Sample.Other"; "Sample.Point" ] []
+        |> emittedDelta
+
+    let second =
+        addTypes first.NextBaseline (compileImage assemblyName (typeSource secondTypes secondRun)) [ "run"; "Run" ] [] [ "Scale" ]
+        |> emittedDelta
+
+    {
+        Original = original
+        FirstImage = firstImage
+        First = first
+        Second = second
+    }
+
+let private typeDefToken row = (TableNames.TypeDef.Index <<< 24) ||| row
+
+/// The rows of a delta table whose columns are indexes of one size.
+let private indexRows (delta: IlxDelta) (table: TableIndex) columns =
+    withDeltaReader delta.Metadata (fun reader ->
+        let offset = reader.GetTableMetadataOffset table
+        let rowSize = reader.GetTableRowSize table
+        Assert.True(rowSize = 2 * columns || rowSize = 4 * columns, $"{table} row size {rowSize}")
+        let size = rowSize / columns
+
+        [
+            for row in 0 .. reader.GetTableRowCount table - 1 do
+                [
+                    for column in 0 .. columns - 1 do
+                        let position = offset + row * rowSize + column * size
+
+                        if size = 2 then
+                            int (BitConverter.ToUInt16(delta.Metadata, position))
+                        else
+                            BitConverter.ToInt32(delta.Metadata, position)
+                ]
+        ])
+
+[<Fact>]
+let ``Added types get their type, nesting, interface and method implementation rows`` () =
+    let generations = emitTypeGenerations "AddedTypes"
+    let baseline = baselineOf generations.Original
+    let next = generations.First.NextBaseline
+    let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
+    let sampleRow = baseline.Definitions.Types["Sample"] &&& 0x00FFFFFF
+    let otherRow = rowCount TableNames.TypeDef + 1
+    let pointRow = otherRow + 1
+    let log1, map1 = encTables generations.First
+
+    Assert.Equal(typeDefToken otherRow, next.Definitions.Types["Sample.Other"])
+    Assert.Equal(typeDefToken pointRow, next.Definitions.Types["Sample.Point"])
+
+    // The TypeDef row of each added type comes before the entries that add its members.
+    for row in [ otherRow; pointRow ] do
+        let typeDef = Array.findIndex ((=) (update TableNames.TypeDef row)) log1
+
+        let firstMember =
+            log1
+            |> Array.findIndex (fun (table, parent, operation) -> table = TableNames.TypeDef.Index && parent = row && operation <> 0)
+
+        Assert.True(typeDef < firstMember, $"TypeDef {row} is logged at {typeDef}, its first member at {firstMember}")
+        Assert.Contains((TableNames.TypeDef.Index, row), map1)
+
+    Assert.Equal<int list list>(
+        [ [ otherRow; sampleRow ]; [ pointRow; sampleRow ] ],
+        indexRows generations.First TableIndex.NestedClass 2
+    )
+
+    let interfaceCounts, implementations =
+        withImageReader generations.FirstImage.Assembly (fun reader ->
+            let typeDef name =
+                reader.TypeDefinitions
+                |> Seq.find (fun handle -> HotReloadMetadataIdentity.typeDefinitionName reader handle = name)
+                |> reader.GetTypeDefinition
+
+            let count name =
+                typeDef(name).GetInterfaceImplementations().Count
+
+            let implementations =
+                [
+                    for handle in typeDef("Sample.Other").GetMethodImplementations() do
+                        let body = reader.GetMethodImplementation(handle).MethodBody
+                        HotReloadMetadataIdentity.methodDefinitionKey reader (MethodDefinitionHandle.op_Explicit body)
+                ]
+
+            [ otherRow, count "Sample.Other"; pointRow, count "Sample.Point" ], implementations)
+
+    Assert.Equal<int list>(
+        [
+            for row, count in interfaceCounts do
+                yield! List.replicate count row
+        ],
+        indexRows generations.First TableIndex.InterfaceImpl 2 |> List.map List.head
+    )
+
+    // Other implements IDisposable explicitly: the body is the added MethodDef and the
+    // declaration a MemberRef in the MethodDefOrRef coding.
+    let dispose = next.Definitions.Methods[List.exactlyOne implementations] &&& 0x00FFFFFF
+
+    match indexRows generations.First TableIndex.MethodImpl 3 with
+    | [ [ owner; body; declaration ] ] ->
+        Assert.Equal(otherRow, owner)
+        Assert.Equal(dispose <<< 1, body)
+        Assert.Equal(1, declaration &&& 1)
+    | rows -> failwith $"Expected one MethodImpl row: %A{rows}"
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.NewTypeDefinition
+            EditAndContinueCapability.AddExplicitInterfaceImplementation
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    Assert.Equal<int list>(
+        [ sampleRow; otherRow; pointRow ] |> List.map typeDefToken,
+        generations.First.UpdatedTypeTokens
+    )
+
+    // Generation 2 adds a method to Other, which the running module now holds.
+    let log2, _ = encTables generations.Second
+    let scaleRow = next.Metadata.TableRowCounts[TableNames.Method.Index] + next.Chain.TableEntriesAdded[TableNames.Method.Index] + 1
+    Assert.Contains(add TableNames.TypeDef otherRow EditAndContinueOperation.AddMethod, log2)
+    Assert.Contains(update TableNames.Method scaleRow, log2)
+    Assert.DoesNotContain(log2, fun (table, _, operation) -> table = TableNames.TypeDef.Index && operation = 0)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.AddMethodToExistingType ],
+        generations.Second.RequiredCapabilities
+    )
+
+    Assert.Equal<int list>([ sampleRow; otherRow ] |> List.map typeDefToken, generations.Second.UpdatedTypeTokens)
+
+[<Fact>]
+let ``Added type generations validate with mdv`` () =
+    let generations = emitTypeGenerations "AddedTypesMdv"
+    let dump = mdvDump "AddedTypesMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Other'"; "'Point'"; "'Scale'"; "NestedClass"; "MethodImpl"; "InterfaceImpl" ] do
+        Assert.Contains(name, dump)
+
+[<Theory>]
+[<InlineData("type Box<'T>(value: 'T) =\n    member _.Value = value", "Sample.Box`1", "Sample.Box`1", "the generic type")>]
+[<InlineData("[<System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 16)>]\n[<Struct>]\ntype Pair =\n    val mutable A: int",
+             "Sample.Pair",
+             "Sample.Pair",
+             "the type with an explicit layout")>]
+[<InlineData("type Other(seed: int) =\n    member _.Run() = List.map (fun value -> value + seed) [ 1 ]",
+             "Sample.Other,Sample.Other.Run@5",
+             "Sample.Other.Run@5",
+             "the compiler-generated class")>]
+let ``An added type that needs rows the emitter does not write is refused`` (types: string) (declared: string) (definition: string) (reason: string) =
+    let original = compileImage "AddedTypeRefused" (typeSource "" "    1")
+    let fresh = compileImage "AddedTypeRefused" (typeSource types "    1")
+    let result =
+        addTypes (baselineOf original) fresh [] (List.ofArray (declared.Split ',')) []
+
+    Assert.Equal(Result.Error(BodyEditRefusal.UnsupportedAddition(definition, reason)), result)
+
+[<Fact>]
+let ``A declared type that the running module already holds is refused`` () =
+    let original = compileImage "AddedTypeHeld" (typeSource firstTypes firstRun)
+    let result = addTypes (baselineOf original) original [] [ "Sample.Other" ] []
+    Assert.Equal(Result.Error(BodyEditRefusal.NotAnAddition "Sample.Other"), result)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``Added types apply through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitTypeGenerations "AddedTypesRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    // Run is seed + 1, the label is "a", and the two points are equal.
+    applyWithHandlers assembly generations.First
+    Assert.Equal(143, run ())
+
+    let otherType = assembly.GetType("Sample+Other", true)
+    Assert.True(typeof<IDisposable>.IsAssignableFrom otherType)
+    let other = Activator.CreateInstance(otherType, [| box 41 |])
+    Assert.Equal(42, otherType.GetMethod("Run").Invoke(other, [||]) :?> int)
+
+    let mapping =
+        assembly.GetType("Sample+Point", true).GetCustomAttributes(typeof<CompilationMappingAttribute>, false)
+        |> Seq.exactlyOne
+        :?> CompilationMappingAttribute
+
+    Assert.Equal(SourceConstructFlags.RecordType, mapping.SourceConstructFlags)
+
+    // Run becomes seed + 2, and Scale 2 adds 82. The instance from generation 1 sees both.
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(226, run ())
+    Assert.Equal(43, otherType.GetMethod("Run").Invoke(other, [||]) :?> int)
+    Assert.Equal(82, otherType.GetMethod("Scale").Invoke(other, [| box 2 |]) :?> int)
+#endif
+
+/// A module that keeps a delegate from capture, and whose function run the edits change.
+let private closureSource (run: string) =
+    $"""
+module Sample
+
+let mutable retained: System.Func<int, int> = null
+
+let capture () =
+    retained <- System.Func<int, int>(fun value -> value * 2)
+
+let run () =
+{run}
+"""
+
+/// Generation 1 adds a lambda that captures offset, and generation 2 changes its body.
+let private closureRunFrom (offset: int) (body: string) =
+    $"""    let offset = {offset}
+    List.map (fun value -> {body}) [ 1 ] |> List.head"""
+
+let private closureRun = closureRunFrom 41
+
+/// The names of the types that the image holds and the baseline does not, as a caller that
+/// matched the compiler-generated classes would list them.
+let private newTypeNames (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        reader.TypeDefinitions
+        |> Seq.map (HotReloadMetadataIdentity.typeDefinitionName reader)
+        |> Seq.filter (baseline.Definitions.Types.ContainsKey >> not)
+        |> Seq.toList)
+
+/// Pairs each named class of the image with the running class of the same name, as a caller that
+/// proved the classes lists them.
+let private sameClasses (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (names: string list) =
+    withImageReader image.Assembly (fun reader ->
+        reader.TypeDefinitions
+        |> Seq.filter (fun handle -> List.contains (HotReloadMetadataIdentity.typeDefinitionName reader handle) names)
+        |> Seq.map (fun handle ->
+            MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit handle: EntityHandle),
+            baseline.Definitions.Types[HotReloadMetadataIdentity.typeDefinitionName reader handle])
+        |> Map.ofSeq)
+
+let private generateWith
+    (proven: Map<int, int>)
+    (baseline: HotReloadBaseline.FSharpEmitBaseline)
+    (image: Image)
+    (types: string list)
+    (generated: string list)
+    =
+    emitMethodBodyDelta
+        {
+            Baseline = baseline
+            UpdatedMethods = [ methodKey image "run" ]
+            Additions =
+                {
+                    Types = types
+                    GeneratedTypes = generated
+                    Methods = []
+                    Fields = []
+                }
+            Image = image.Assembly
+            Pdb = Some image.Pdb
+            ProvenClosureClasses = proven
+        }
+
+let private addGenerated = generateWith Map.empty
+
+let private emitClosureGenerations assemblyName =
+    let original = compileImage assemblyName (closureSource "    1")
+    let baseline = baselineOf original
+    let firstImage = compileImage assemblyName (closureSource (closureRun "value + offset"))
+    let first = addGenerated baseline firstImage [] (newTypeNames baseline firstImage) |> emittedDelta
+
+    // run keeps its code, so each instance of the class still comes from its lambda.
+    let second =
+        addGenerated first.NextBaseline (compileImage assemblyName (closureSource (closureRun "value + offset + 1"))) [] []
+        |> emittedDelta
+
+    {
+        Original = original
+        FirstImage = firstImage
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``A new closure class is refused until the edit lists it among the generated types`` () =
+    let original = compileImage "AddedClosure" (closureSource "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedClosure" (closureSource (closureRun "value + offset"))
+    let closure = newTypeNames baseline fresh |> List.exactlyOne
+    Assert.Contains("@", closure)
+    let refused = Result.Error(BodyEditRefusal.UnsupportedAddition(closure, "the compiler-generated class"))
+
+    Assert.Equal(refused, addGenerated baseline fresh [] [])
+    Assert.Equal(refused, addGenerated baseline fresh [ closure ] [])
+
+    let delta = addGenerated baseline fresh [] [ closure ] |> emittedDelta
+    let closureRow = baseline.Metadata.TableRowCounts[TableNames.TypeDef.Index] + 1
+    Assert.Equal(typeDefToken closureRow, delta.NextBaseline.Definitions.Types[closure])
+    Assert.Contains(update TableNames.TypeDef closureRow, fst (encTables delta))
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.NewTypeDefinition ],
+        delta.RequiredCapabilities
+    )
+
+[<Fact>]
+let ``A closure class that an earlier delta added updates in place`` () =
+    let generations = emitClosureGenerations "AddedClosureUpdate"
+    let next = generations.First.NextBaseline
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+    let closureRow = next.Definitions.Types[closure] &&& 0x00FFFFFF
+    let log2, map2 = encTables generations.Second
+
+    // The class and its methods keep their rows: generation 2 adds no type and no method.
+    Assert.DoesNotContain(log2, fun (table, _, _) -> table = TableNames.TypeDef.Index)
+    Assert.DoesNotContain(map2, fun (table, _) -> table = TableNames.TypeDef.Index)
+
+    let invoke =
+        next.Definitions.Methods
+        |> Map.toList
+        |> List.pick (fun (key, token) ->
+            if key.DeclaringType = closure && key.Name = "Invoke" then
+                Some(token &&& 0x00FFFFFF)
+            else
+                None)
+
+    Assert.True(Map.containsKey invoke next.Chain.AddedMethods)
+    Assert.Contains(update TableNames.Method invoke, log2)
+    Assert.Contains(typeDefToken closureRow, generations.Second.UpdatedTypeTokens)
+    Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
+
+[<Fact>]
+let ``A closure class that an earlier delta added changes with its creator only with the caller's proof`` () =
+    let generations = emitClosureGenerations "AddedClosureProof"
+    let next = generations.First.NextBaseline
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+
+    // run and the lambda both change. The lambda keeps its line, so the class keeps its name.
+    let changed =
+        compileImage "AddedClosureProof" (closureSource (closureRunFrom 40 "value + offset + 2"))
+
+    Assert.Equal(Result.Error(BodyEditRefusal.AmbiguousClosureIdentity [ closure ]), addGenerated next changed [] [])
+
+    let proven =
+        generateWith (sameClasses next changed [ closure ]) next changed [] []
+        |> emittedDelta
+
+    Assert.False(proven.NextBaseline.Chain.UnprovenClasses.Contains next.Definitions.Types[closure])
+
+    // The chain holds the code that generation 1 added, so the same code is no change and needs
+    // no proof.
+    let unchanged = addGenerated next generations.FirstImage [] [] |> emittedDelta
+
+    for KeyValue(key, token) in next.Definitions.Methods do
+        if key.DeclaringType = closure then
+            Assert.False(unchanged.NextBaseline.Chain.ChangedCode.ContainsKey token, $"{key.Name} changed")
+
+[<Fact>]
+let ``A closure class that an earlier delta added cannot change its shape`` () =
+    let generations = emitClosureGenerations "AddedClosureShape"
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+
+    // Capturing a second value adds a field to the class. The lambda stays on its line, so the
+    // class keeps its name.
+    let captures =
+        compileImage
+            "AddedClosureShape"
+            (closureSource "    let offset, scale = 41, 2\n    List.map (fun value -> value * scale + offset) [ 1 ] |> List.head")
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.MetadataChanged(closure, "the shape of its compiler-generated class")),
+        addGenerated generations.First.NextBaseline captures [] []
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added closure runs and updates while a delegate from before the edits stays`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitClosureGenerations "AddedClosureRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let sample = assembly.GetType("Sample", true)
+    let run () = sample.GetMethod("run").Invoke(null, [||]) :?> int
+    sample.GetMethod("capture").Invoke(null, [||]) |> ignore
+    let retained = sample.GetProperty("retained").GetValue(null) :?> Func<int, int>
+    Assert.Equal(1, run ())
+    Assert.Equal(10, retained.Invoke 5)
+
+    applyWithHandlers assembly generations.First
+    Assert.Equal(42, run ())
+    Assert.Equal(10, retained.Invoke 5)
+
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(43, run ())
+    Assert.Equal(10, retained.Invoke 5)
+#endif
+
+/// A class whose member creates a closure. The closure class nests in the class.
+let private classWithClosure =
+    "type Other(seed: int) =\n    member _.Run() = List.map (fun value -> value + seed) [ 1 ] |> List.head"
+
+let private emitClassWithClosure assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage assemblyName (typeSource classWithClosure "    Other(41).Run()")
+    original, baseline, fresh, addTypes baseline fresh [ "run" ] [ "Sample.Other" ] [] |> emittedDelta
+
+[<Fact>]
+let ``An added type comes with the closure classes nested in it`` () =
+    let _, baseline, fresh, delta = emitClassWithClosure "AddedTypeClosure"
+    let added = newTypeNames baseline fresh
+
+    // A class nested in a new type cannot match a class the running module holds.
+    Assert.Equal(2, added.Length)
+    Assert.Contains(added, fun name -> name.StartsWith("Sample.Other.", StringComparison.Ordinal) && name.Contains "@")
+
+    for name in added do
+        Assert.True(delta.NextBaseline.Definitions.Types.ContainsKey name, $"{name} has no token in the next baseline")
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added type with a nested closure class runs through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, _, delta = emitClassWithClosure "AddedTypeClosureRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+    applyWithHandlers assembly delta
+    Assert.Equal(42, run ())
+#endif
+
+/// The Constant rows of a delta as (parent field row, type code). The value blobs continue the
+/// running module's heap, so a reader of the delta alone cannot read them; the runtime tests read
+/// the values.
+let private constants (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        [
+            for row in 1 .. reader.GetTableRowCount TableIndex.Constant do
+                let constant = reader.GetConstant(MetadataTokens.ConstantHandle row)
+                let parent = MetadataTokens.GetToken constant.Parent
+                Assert.Equal(TableNames.Field.Index, parent >>> 24)
+                parent &&& 0x00FFFFFF, constant.TypeCode
+        ])
+
+let private emitLiteral assemblyName =
+    let original = compileImage assemblyName (counterSource baselineMembers)
+    let baseline = baselineOf original
+    let fresh = compileImage assemblyName (sampleSource "" baselineMembers "[<Literal>]\nlet Answer = 42")
+
+    let delta =
+        emitted
+            baseline
+            fresh
+            {
+                Updated = []
+                AddedMethods = []
+                AddedFields = [ "Answer" ]
+            }
+
+    original, baseline, delta
+
+[<Fact>]
+let ``An added literal field gets its constant after the field`` () =
+    let _, baseline, delta = emitLiteral "AddedLiteral"
+    let answer = baseline.Metadata.TableRowCounts[TableNames.Field.Index] + 1
+    let constant = baseline.Metadata.TableRowCounts[TableNames.Constant.Index] + 1
+    let log, map = encTables delta
+
+    Assert.Equal<(int * ConstantTypeCode) list>([ answer, ConstantTypeCode.Int32 ], constants delta)
+    Assert.True(Array.IndexOf(log, update TableNames.Field answer) < Array.IndexOf(log, update TableNames.Constant constant))
+    Assert.Contains((TableNames.Constant.Index, constant), map)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.AddStaticFieldToExistingType ],
+        delta.RequiredCapabilities
+    )
+
+let private enumSource =
+    "type Color =\n    | Red = 1\n    | Green = 2\n    | Blue = 4"
+
+let private unionSource =
+    "type Shape =\n    | Circle of radius: int\n    | Square of side: int"
+
+let private unionRun =
+    "    match Circle 41 with\n    | Circle radius -> radius + 1\n    | Square side -> side * side"
+
+[<Fact>]
+let ``An added enum gets a constant for each member`` () =
+    let original = compileImage "AddedEnum" (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedEnum" (typeSource enumSource "    41 + int Color.Red")
+    let delta = addTypes baseline fresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta
+    let first = baseline.Metadata.TableRowCounts[TableNames.Field.Index] + 1
+
+    // value__ is the first field and has no constant.
+    Assert.Equal<(int * ConstantTypeCode) list>(
+        [
+            for offset in 1..3 do
+                first + offset, ConstantTypeCode.Int32
+        ],
+        constants delta
+    )
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.NewTypeDefinition ],
+        delta.RequiredCapabilities
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added literal, enum and union run through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, literal = emitLiteral "AddedConstantsRuntime"
+    let assembly = Assembly.Load original.Assembly
+    applyWithHandlers assembly literal
+
+    let answer = assembly.GetType("Sample", true).GetField("Answer")
+    Assert.True answer.IsLiteral
+    Assert.Equal(42, answer.GetRawConstantValue() :?> int)
+
+    let enumOriginal = compileImage "AddedEnumRuntime" (typeSource "" "    1")
+    let enumAssembly = Assembly.Load enumOriginal.Assembly
+    let enumFresh = compileImage "AddedEnumRuntime" (typeSource enumSource "    41 + int Color.Red")
+    applyWithHandlers enumAssembly (addTypes (baselineOf enumOriginal) enumFresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta)
+    Assert.Equal(42, enumAssembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int)
+
+    let color = enumAssembly.GetType("Sample+Color", true)
+    Assert.True color.IsEnum
+    Assert.Equal(4, color.GetField("Blue").GetRawConstantValue() :?> int)
+    Assert.Equal("Green", Enum.GetName(color, box 2))
+    Assert.Equal(4, Convert.ToInt32(Enum.Parse(color, "Blue")))
+
+    let unionOriginal = compileImage "AddedUnionRuntime" (typeSource "" "    1")
+    let unionAssembly = Assembly.Load unionOriginal.Assembly
+    let unionFresh = compileImage "AddedUnionRuntime" (typeSource unionSource unionRun)
+    applyWithHandlers unionAssembly (addTypes (baselineOf unionOriginal) unionFresh [ "run" ] [ "Sample.Shape" ] [] |> emittedDelta)
+    Assert.Equal(42, unionAssembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int)
+
+    let shape = unionAssembly.GetType("Sample+Shape", true)
+    let circle = shape.GetMethod("NewCircle").Invoke(null, [| box 7 |])
+    Assert.Equal(0, shape.GetProperty("Tag").GetValue(circle) :?> int)
+    Assert.True(shape.GetProperty("IsCircle").GetValue(circle) :?> bool)
+    let tags = shape.GetNestedType("Tags", BindingFlags.Public ||| BindingFlags.NonPublic)
+    Assert.Equal(1, tags.GetField("Square").GetRawConstantValue() :?> int)
+#endif
+
+let private interfaceSource =
+    "type IShape =\n    abstract Area: unit -> int\n\ntype Square(side: int) =\n    interface IShape with\n        member _.Area() = side * side"
+
+let private delegateSource =
+    "type Combiner = delegate of int * int -> int\n\ntype Ops() =\n    static member Add(a: int, b: int) = a + b\n    static member Combine(x: int) = Combiner(fun a b -> a + b).Invoke(x, 1)"
+
+let private emitBodyless assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+
+    let fresh =
+        compileImage
+            assemblyName
+            (typeSource (interfaceSource + "\n\n" + delegateSource) "    (Square(6) :> IShape).Area() + Ops.Combine 4")
+
+    original, addTypes baseline fresh [ "run" ] [ "Sample.IShape"; "Sample.Square"; "Sample.Combiner"; "Sample.Ops" ] [] |> emittedDelta
+
+[<Fact>]
+let ``Abstract and runtime methods of added types get rows without code`` () =
+    let _, delta = emitBodyless "AddedBodyless"
+
+    let methods =
+        withDeltaReader delta.Metadata (fun reader ->
+            [
+                for handle in reader.MethodDefinitions do
+                    let methodDef = reader.GetMethodDefinition handle
+
+                    let hasNoBody =
+                        methodDef.Attributes.HasFlag MethodAttributes.Abstract
+                        || methodDef.ImplAttributes &&& MethodImplAttributes.CodeTypeMask = MethodImplAttributes.Runtime
+
+                    hasNoBody, methodDef.RelativeVirtualAddress
+            ])
+
+    // IShape.Area and the delegate's constructor, Invoke, BeginInvoke and EndInvoke.
+    Assert.Equal(5, methods |> List.filter fst |> List.length)
+
+    for hasNoBody, rva in methods do
+        Assert.Equal(hasNoBody, (rva = 0))
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added interface and delegate run through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, delta = emitBodyless "AddedBodylessRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    // 6 * 6 from the interface call and 4 + 1 from the delegate.
+    applyWithHandlers assembly delta
+    Assert.Equal(41, run ())
+
+    let shape = assembly.GetType("Sample+IShape", true)
+    let square = assembly.GetType("Sample+Square", true)
+    Assert.True shape.IsInterface
+    Assert.True(shape.IsAssignableFrom square)
+    Assert.Equal(25, shape.GetMethod("Area").Invoke(Activator.CreateInstance(square, [| box 5 |]), [||]) :?> int)
+
+    let combiner = assembly.GetType("Sample+Combiner", true)
+    Assert.True(combiner.IsSubclassOf typeof<MulticastDelegate>)
+    let add = Delegate.CreateDelegate(combiner, assembly.GetType("Sample+Ops", true).GetMethod("Add"))
+    Assert.Equal(9, add.DynamicInvoke(box 4, box 5) :?> int)
+#endif
+
+/// The types that the image adds, and the methods and fields that it adds to types the baseline
+/// holds, as a caller that compared the two compiles would declare them.
+let private newDefinitions (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        let held (declaringType: string) key (definitions: Map<_, int>) =
+            baseline.Definitions.Types.ContainsKey declaringType && not (definitions.ContainsKey key)
+
+        {
+            Types =
+                reader.TypeDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.typeDefinitionName reader)
+                |> Seq.filter (baseline.Definitions.Types.ContainsKey >> not)
+                |> Seq.toList
+            GeneratedTypes = []
+            Methods =
+                reader.MethodDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.methodDefinitionKey reader)
+                |> Seq.filter (fun key -> held key.DeclaringType key baseline.Definitions.Methods)
+                |> Seq.toList
+            Fields =
+                reader.FieldDefinitions
+                |> Seq.map (HotReloadMetadataIdentity.fieldDefinitionKey reader)
+                |> Seq.filter (fun key -> held key.DeclaringType key baseline.Definitions.Fields)
+                |> Seq.toList
+        })
+
+let private moduleSource (bump: string) =
+    $"""module Tools =
+    let mutable counter = 5
+
+    let bump (x: int) =
+        counter <- {bump}
+        counter
+
+    module Inner =
+        let triple (x: int) = x * 3
+
+[<Measure>]
+type kg"""
+
+let private moduleRun =
+    "    Tools.bump 1 + Tools.Inner.triple 2 + int (1.0<kg> / 1.0<kg>)"
+
+/// Generation 1 adds the module Tools with a nested module and a mutable value, and the measure
+/// kg. Generation 2 changes the body of Tools.bump.
+let private emitModuleGenerations assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+    let firstImage = compileImage assemblyName (typeSource (moduleSource "counter + x") moduleRun)
+
+    let request baseline (image: Image) updated additions =
+        emitMethodBodyDelta
+            {
+                Baseline = baseline
+                UpdatedMethods = updated |> List.map (methodKey image)
+                Additions = additions
+                Image = image.Assembly
+                Pdb = Some image.Pdb
+                ProvenClosureClasses = Map.empty
+            }
+        |> emittedDelta
+
+    let first = request baseline firstImage [ "run" ] (newDefinitions baseline firstImage)
+
+    let second =
+        request
+            first.NextBaseline
+            (compileImage assemblyName (typeSource (moduleSource "counter + x + 100") moduleRun))
+            [ "bump" ]
+            DefinitionAdditions.None
+
+    {
+        Original = original
+        FirstImage = firstImage
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``An added module puts its value on the startup class the running module holds`` () =
+    let generations = emitModuleGenerations "AddedModule"
+    let baseline = baselineOf generations.Original
+    let additions = newDefinitions baseline generations.FirstImage
+
+    Assert.Equal<string list>([ "Sample.Tools"; "Sample.Tools.Inner"; "Sample.kg" ], List.sort additions.Types)
+
+    // The mutable value and the flag of the file's static initialization are fields of the
+    // startup class, which also gets the static constructor that sets them.
+    for key in additions.Fields do
+        Assert.StartsWith("<StartupCode$", key.DeclaringType)
+
+    Assert.Contains(additions.Methods, fun key -> key.Name = ".cctor")
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.NewTypeDefinition
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.AddStaticFieldToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added module, nested module and measure run through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitModuleGenerations "AddedModuleRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    // counter starts at 5, bump 1 makes it 6, triple 2 is 6, and kg cancels out to 1.
+    applyWithHandlers assembly generations.First
+    Assert.Equal(13, run ())
+
+    let tools = assembly.GetType("Sample+Tools", true)
+    let counter = tools.GetProperty("counter")
+    Assert.Equal(6, counter.GetValue(null) :?> int)
+    Assert.Equal(9, assembly.GetType("Sample+Tools+Inner", true).GetMethod("triple").Invoke(null, [| box 3 |]) :?> int)
+
+    let kg = assembly.GetType("Sample+kg", true)
+    Assert.Contains(kg.GetCustomAttributes(false), fun attribute -> attribute :? MeasureAttribute)
+
+    // bump now adds 100 more: counter becomes 107.
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(114, run ())
+    Assert.Equal(107, counter.GetValue(null) :?> int)
 #endif
