@@ -1109,7 +1109,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 match baseline.Chain.AddedMethods.TryFind(rowOf token) with
                 | Some addedMethod ->
-                    rowOf token, updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature
+                    rowOf token,
+                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity
                 | None ->
                     let row = originalRow TableNames.Method name token
 
@@ -1222,6 +1223,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let fieldRows = additions.FieldRows references.Signature
         let propertyRows = additions.PropertyRows references.Signature
         let eventRows = additions.EventRows references.Entity
+        let constraintRows = additions.GenericParamConstraintRows references.Entity
         let customAttributeRows = additions.CustomAttributeRows references.Entity
 
         let updates =
@@ -1268,8 +1270,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 references.MemberRefRows
                 references.MethodSpecRows
                 references.TypeSpecRows
-                []
-                []
+                additions.GenericParamRows
+                constraintRows
                 references.AssemblyRefRows
                 propertyRows
                 eventRows
@@ -1300,7 +1302,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 added[table.Index] <- added[table.Index] + 1
 
         let definitions, chain =
-            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows)
+            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows, constraintRows)
 
         let nextChain =
             { chain with

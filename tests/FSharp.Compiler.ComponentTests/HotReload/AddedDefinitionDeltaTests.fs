@@ -384,7 +384,13 @@ let ``An added function that nothing calls applies through the runtime with its 
 #endif
 
 [<Theory>]
-[<InlineData("", "    static member Pick<'T>(value: 'T) = value", "", "Pick", "", "Sample.Counter::Pick", "the generic method")>]
+[<InlineData("",
+             "    static member Pick<[<System.CLSCompliant(true)>] 'T>(value: 'T) = value",
+             "",
+             "Pick",
+             "",
+             "Sample.Counter::Pick<T>",
+             "the generic parameter with custom attributes")>]
 [<InlineData("",
              "    static member Pad([<System.Runtime.InteropServices.Optional; System.Runtime.InteropServices.DefaultParameterValue(3)>] width: int) = width",
              "",
@@ -870,6 +876,177 @@ let ``Added properties and events apply through the runtime for two generations`
     Assert.Equal(12, next counter)
     Assert.Equal(1, resets)
     Assert.Equal(24, counterType.GetProperty("Doubled").GetValue counter :?> int)
+#endif
+
+/// Generation 1 adds the generic methods Pick and Close, where Close constrains its type parameter
+/// to IDisposable, and calls Pick from Next. Generation 2 changes the body of Pick.
+let private genericSource generation =
+    let pick =
+        if generation = 2 then
+            "    static member Pick<'T>(value: 'T) = [ value; value ]"
+        else
+            "    static member Pick<'T>(value: 'T) = [ value ]"
+
+    match generation with
+    | 0 -> counterSource baselineMembers
+    | _ ->
+        counterSource (
+            String.concat
+                "\n"
+                [
+                    pick
+                    "    static member Close<'T when 'T :> System.IDisposable>(value: 'T) = value.Dispose()"
+                    "    member _.Next() = (Counter.Pick 41).Length + 41"
+                ]
+        )
+
+let private emitGenericGenerations assemblyName =
+    let original = compileImage assemblyName (genericSource 0)
+
+    let first =
+        emitted
+            (baselineOf original)
+            (compileImage assemblyName (genericSource 1))
+            {
+                Updated = [ "Next" ]
+                AddedMethods = [ "Pick"; "Close" ]
+                AddedFields = []
+            }
+
+    let second =
+        emitted
+            first.NextBaseline
+            (compileImage assemblyName (genericSource 2))
+            {
+                Updated = [ "Pick" ]
+                AddedMethods = []
+                AddedFields = []
+            }
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``Added generic methods get generic parameter and constraint rows, and update in place`` () =
+    let generations = emitGenericGenerations "AddedGenericMethods"
+    let baseline = baselineOf generations.Original
+    let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
+    let pickRow = rowCount TableNames.Method + 1
+    let closeRow = pickRow + 1
+    let genericParam = rowCount TableNames.GenericParam
+    let constraintRow = rowCount TableNames.GenericParamConstraint + 1
+
+    let genericLog delta =
+        fst (encTables delta)
+        |> Array.filter (fun (table, _, _) ->
+            table = TableNames.GenericParam.Index
+            || table = TableNames.GenericParamConstraint.Index)
+
+    Assert.Equal<(int * int * int)[]>(
+        [|
+            update TableNames.GenericParam (genericParam + 1)
+            update TableNames.GenericParam (genericParam + 2)
+            update TableNames.GenericParamConstraint constraintRow
+        |],
+        genericLog generations.First
+    )
+
+    // The GenericParam rows name the added methods as their owners, in method row order, and the
+    // constraint names the GenericParam row of Close. A delta's string offsets continue the
+    // baseline heap, so mdv checks the names.
+    withDeltaReader generations.First.Metadata (fun reader ->
+        let owners =
+            [
+                for row in 1..2 do
+                    let parameter = reader.GetGenericParameter(MetadataTokens.GenericParameterHandle row)
+                    MetadataTokens.GetToken(parameter.Parent: EntityHandle), parameter.Index
+            ]
+
+        Assert.Equal<(int * int) list>([ 0x06000000 ||| pickRow, 0; 0x06000000 ||| closeRow, 0 ], owners)
+
+        let constraintDef =
+            reader.GetGenericParameterConstraint(MetadataTokens.GenericParameterConstraintHandle 1)
+
+        Assert.Equal(0x2A000000 ||| (genericParam + 2), MetadataTokens.GetToken(GenericParameterHandle.op_Implicit constraintDef.Parameter: EntityHandle)))
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.GenericAddMethodToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    // Generation 2 updates the body of the generic method that generation 1 added.
+    Assert.Empty(genericLog generations.Second)
+    Assert.Contains(update TableNames.Method pickRow, fst (encTables generations.Second))
+    Assert.Equal<int list>([ 0x06000000 ||| pickRow ], generations.Second.UpdatedMethodTokens)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.GenericUpdateMethod ],
+        generations.Second.RequiredCapabilities
+    )
+
+[<Fact>]
+let ``A later change to the constraint of an added generic method is refused`` () =
+    let generations = emitGenericGenerations "AddedGenericConstraint"
+
+    let changed =
+        (genericSource 1)
+            .Replace("'T when 'T :> System.IDisposable>(value: 'T) = value.Dispose()", "'T when 'T :> System.IComparable>(value: 'T) = ignore value")
+
+    let result =
+        emit
+            generations.First.NextBaseline
+            (compileImage "AddedGenericConstraint" changed)
+            {
+                Updated = [ "Close" ]
+                AddedMethods = []
+                AddedFields = []
+            }
+
+    Assert.Equal(Result.Error(BodyEditRefusal.MetadataChanged("Sample.Counter::Close", "its generic parameters")), result)
+
+[<Fact>]
+let ``Added generic method generations validate with mdv`` () =
+    let generations = emitGenericGenerations "AddedGenericMethodsMdv"
+
+    let dump =
+        mdvDump "AddedGenericMethodsMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Pick'"; "'Close'"; "'T'"; "System.IDisposable" ] do
+        Assert.Contains(name, dump)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``Added generic methods apply through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitGenericGenerations "AddedGenericMethodsRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let counterType = assembly.GetType("Sample+Counter", true)
+    let getValue () = assembly.GetType("Sample").GetMethod("getValue").Invoke(null, [||]) :?> int
+
+    let pick (value: obj) =
+        counterType.GetMethod("Pick").MakeGenericMethod(value.GetType()).Invoke(null, [| value |]) :?> Collections.IEnumerable
+        |> Seq.cast<obj>
+        |> Seq.toList
+
+    Assert.Equal(1, getValue ())
+    applyWithHandlers assembly generations.First
+    Assert.Equal(42, getValue ())
+    Assert.Equal<obj list>([ box "a" ], pick "a")
+
+    let stream = new IO.MemoryStream()
+    counterType.GetMethod("Close").MakeGenericMethod(typeof<IO.MemoryStream>).Invoke(null, [| stream |]) |> ignore
+    Assert.False(stream.CanRead)
+
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(43, getValue ())
+    Assert.Equal<obj list>([ box "a"; box "a" ], pick "a")
 #endif
 
 /// Lookup has the indexer Item(int). Generation 1 adds the overload Item(string), and generation 2

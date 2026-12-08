@@ -54,6 +54,27 @@ let private describeMethod (key: MethodDefinitionKey) = $"{key.DeclaringType}::{
 
 let private describeField (key: FieldDefinitionKey) = $"{key.DeclaringType}::{key.Name}"
 
+let private typeDefOrRef token =
+    match token >>> 24 with
+    | 0x02 -> TDR_TypeDef(TypeDefHandle(rowOf token))
+    | 0x01 -> TDR_TypeRef(TypeRefHandle(rowOf token))
+    | _ -> TDR_TypeSpec(TypeSpecHandle(rowOf token))
+
+/// The attributes, name and constraint tokens of each generic parameter of a method, with the
+/// constraints mapped by remapEntity.
+let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) (remapEntity: int -> int) =
+    [
+        for handle in methodDef.GetGenericParameters() do
+            let parameter = reader.GetGenericParameter handle
+
+            parameter.Attributes,
+            reader.GetString parameter.Name,
+            [
+                for constraintHandle in parameter.GetConstraints() do
+                    remapEntity (entityToken (reader.GetGenericParameterConstraint(constraintHandle).Type))
+            ]
+    ]
+
 let private currentRowCount (baseline: HotReloadBaseline.FSharpEmitBaseline) (table: TableName) =
     baseline.Metadata.TableRowCounts[table.Index]
     + baseline.Chain.TableEntriesAdded[table.Index]
@@ -182,6 +203,7 @@ let updatedAddedMethodRow
     row
     (added: HotReloadBaseline.AddedMethodDefinition)
     (remapSignature: byte[] -> byte[])
+    (remapEntity: int -> int)
     : MethodDefinitionRowInfo =
     let methodDef = fresh.GetMethodDefinition freshHandle
 
@@ -202,6 +224,9 @@ let updatedAddedMethodRow
     if parameterShape fresh methodDef <> added.Parameters then
         changed "its parameters"
 
+    if genericParameterShape fresh methodDef remapEntity <> added.GenericParameters then
+        changed "its generic parameters"
+
     {
         Key = key
         RowId = row
@@ -221,8 +246,8 @@ let updatedAddedMethodRow
 /// allocates the rows in the row order of the fresh image. A property or event is added with its
 /// accessors: the edit declares the accessor methods, and the property or event must be new to its
 /// type. The constructor refuses an addition that needs rows this module does not write: a new
-/// type, a generic method, a literal, static data, a parameter with metadata, or an instance field
-/// of a value type.
+/// type, a literal, static data, a parameter or generic parameter with metadata, or an instance
+/// field of a value type.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
@@ -274,8 +299,22 @@ type AddedDefinitions
             let methodDef = fresh.GetMethodDefinition handle
             let name = describeMethod key
 
-            if methodDef.GetGenericParameters().Count > 0 then
-                refuse (AdditionRefusal.Unsupported(name, "the generic method"))
+            for handle in methodDef.GetGenericParameters() do
+                let parameter = fresh.GetGenericParameter handle
+
+                let hasAttributes =
+                    parameter.GetCustomAttributes().Count > 0
+                    || parameter.GetConstraints()
+                       |> Seq.exists (fun constraintHandle ->
+                           fresh.GetGenericParameterConstraint(constraintHandle).GetCustomAttributes().Count > 0)
+
+                if hasAttributes then
+                    refuse (
+                        AdditionRefusal.Unsupported(
+                            $"{name}<{fresh.GetString parameter.Name}>",
+                            "the generic parameter with custom attributes"
+                        )
+                    )
 
             if methodDef.RelativeVirtualAddress = 0 then
                 refuse (AdditionRefusal.Unsupported(name, "the method without an IL body"))
@@ -467,8 +506,26 @@ type AddedDefinitions
 
         tokens
 
+    /// The added method, handle and GenericParam row of each generic parameter of the added
+    /// methods, in method row and parameter number order.
+    let genericParameters =
+        let firstRow = currentRowCount baseline TableNames.GenericParam + 1
+
+        methods
+        |> List.collect (fun added ->
+            fresh.GetMethodDefinition(added.FreshHandle).GetGenericParameters()
+            |> Seq.map (fun handle -> added, handle)
+            |> Seq.toList)
+        |> List.mapi (fun index (added, handle) -> added, handle, firstRow + index)
+
     let isGenericType (handle: TypeDefinitionHandle) =
         fresh.GetTypeDefinition(handle).GetGenericParameters().Count > 0
+
+    let isGenericMethod (added: AddedMethod) =
+        let methodDef = fresh.GetMethodDefinition added.FreshHandle
+
+        methodDef.GetGenericParameters().Count > 0
+        || isGenericType (methodDef.GetDeclaringType())
 
     let isStatic (added: AddedField) =
         fresh.GetFieldDefinition(added.FreshHandle).Attributes.HasFlag FieldAttributes.Static
@@ -556,6 +613,35 @@ type AddedDefinitions
                 SignatureOffset = None
             })
 
+    member _.GenericParamRows: GenericParamRowInfo list =
+        genericParameters
+        |> List.map (fun (added, handle, row) ->
+            let parameter = fresh.GetGenericParameter handle
+
+            {
+                RowId = row
+                Number = int parameter.Index
+                Attributes = parameter.Attributes
+                Owner = TOMD_MethodDef(MethodDefHandle added.Row)
+                Name = fresh.GetString parameter.Name
+                NameOffset = None
+            })
+
+    member _.GenericParamConstraintRows(remapEntity: int -> int) : GenericParamConstraintRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.GenericParamConstraint + 1
+
+        [
+            for _, handle, row in genericParameters do
+                for constraintHandle in fresh.GetGenericParameter(handle).GetConstraints() do
+                    row, fresh.GetGenericParameterConstraint(constraintHandle).Type
+        ]
+        |> List.mapi (fun index (owner, constraintType) ->
+            {
+                RowId = firstRow + index
+                OwnerGenericParamRowId = owner
+                Constraint = typeDefOrRef (remapEntity (entityToken constraintType))
+            })
+
     member _.PropertyRows(remapSignature: byte[] -> byte[]) : PropertyDefinitionRowInfo list =
         members.Properties
         |> List.choose (fun added ->
@@ -594,11 +680,7 @@ type AddedDefinitions
                         Name = added.Name
                         NameOffset = None
                         Attributes = event.Attributes
-                        EventType =
-                            match eventType >>> 24 with
-                            | 0x02 -> TDR_TypeDef(TypeDefHandle(rowOf eventType))
-                            | 0x01 -> TDR_TypeRef(TypeRefHandle(rowOf eventType))
-                            | _ -> TDR_TypeSpec(TypeSpecHandle(rowOf eventType))
+                        EventType = typeDefOrRef eventType
                     }
             | AccessorOwner.Property _ -> None)
 
@@ -705,10 +787,7 @@ type AddedDefinitions
             if not (List.isEmpty methods) then
                 EditAndContinueCapability.AddMethodToExistingType
 
-            if
-                methods
-                |> List.exists (fun added -> isGenericType (fresh.GetMethodDefinition(added.FreshHandle).GetDeclaringType()))
-            then
+            if methods |> List.exists isGenericMethod then
                 EditAndContinueCapability.GenericAddMethodToExistingType
 
             if fields |> List.exists isStatic then
@@ -730,12 +809,30 @@ type AddedDefinitions
             definitions: DefinitionTokens,
             chain: HotReloadBaseline.DeltaChain,
             methodRows: MethodDefinitionRowInfo list,
-            fieldRows: FieldDefinitionRowInfo list
+            fieldRows: FieldDefinitionRowInfo list,
+            constraintRows: GenericParamConstraintRowInfo list
         ) =
         let rowsByKey =
             methodRows
             |> List.filter _.IsAdded
             |> List.map (fun row -> row.Key, row)
+            |> dict
+
+        // The constraint tokens that the delta wrote, by the GenericParam row that owns them.
+        let constraints =
+            constraintRows
+            |> List.groupBy _.OwnerGenericParamRowId
+            |> List.map (fun (owner, rows) ->
+                owner,
+                rows
+                |> List.map (fun row ->
+                    let table =
+                        match row.Constraint with
+                        | TDR_TypeDef _ -> TableNames.TypeDef
+                        | TDR_TypeRef _ -> TableNames.TypeRef
+                        | TDR_TypeSpec _ -> TableNames.TypeSpec
+
+                    tokenOf table row.Constraint.RowId))
             |> dict
 
         let nextDefinitions =
@@ -760,6 +857,18 @@ type AddedDefinitions
                         Name = row.Name
                         Signature = row.Signature
                         Parameters = parameterShape fresh (fresh.GetMethodDefinition added.FreshHandle)
+                        GenericParameters =
+                            [
+                                for owner, handle, row in genericParameters do
+                                    if owner.Row = added.Row then
+                                        let parameter = fresh.GetGenericParameter handle
+
+                                        parameter.Attributes,
+                                        fresh.GetString parameter.Name,
+                                        match constraints.TryGetValue row with
+                                        | true, tokens -> tokens
+                                        | _ -> []
+                            ]
                     }
 
                 Map.add added.Row definition map)

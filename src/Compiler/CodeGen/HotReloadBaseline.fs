@@ -87,6 +87,9 @@ type AddedMethodDefinition =
         Signature: byte[]
         /// The sequence number, attributes and name of each parameter.
         Parameters: (int * System.Reflection.ParameterAttributes * string) list
+        /// The attributes, name and constraint tokens, in the running module's token space, of each
+        /// generic parameter.
+        GenericParameters: (System.Reflection.GenericParameterAttributes * string * int list) list
     }
 
 /// The deltas applied on top of the original image. The names follow Roslyn's EmitBaseline:
