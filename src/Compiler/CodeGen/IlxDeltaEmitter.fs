@@ -1248,7 +1248,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 let pdbBytes = validateFreshPdb request.Image request.Pdb
 
                 use provider =
-                    MetadataReaderProvider.FromPortablePdbImage(ImmutableArray.Create<byte>(pdbBytes))
+                    MetadataReaderProvider.FromPortablePdbImage(ImmutableCollectionsMarshal.AsImmutableArray pdbBytes)
 
                 emitPdbDelta (provider.GetMetadataReader()) methods)
 
@@ -1301,11 +1301,17 @@ let emitMethodBodyDelta (request: MethodBodyDeltaRequest) =
     match List.distinct request.UpdatedMethods with
     | [] -> Ok ValueNone
     | updatedMethods ->
+        let owned =
+            { request with
+                Image = Array.copy request.Image
+                Pdb = Option.map Array.copy request.Pdb
+            }
+
         try
             use original =
-                new PEReader(ImmutableCollectionsMarshal.AsImmutableArray request.Baseline.Image)
+                new PEReader(ImmutableCollectionsMarshal.AsImmutableArray owned.Baseline.Image)
 
-            use fresh = new PEReader(ImmutableArray.Create<byte>(request.Image))
-            Ok(ValueSome(Emission(request, original, fresh).Run updatedMethods))
+            use fresh = new PEReader(ImmutableCollectionsMarshal.AsImmutableArray owned.Image)
+            Ok(ValueSome(Emission(owned, original, fresh).Run updatedMethods))
         with Refused refusal ->
             Error refusal
