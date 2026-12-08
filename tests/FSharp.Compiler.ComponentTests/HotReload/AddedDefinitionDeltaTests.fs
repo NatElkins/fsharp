@@ -408,7 +408,6 @@ let ``An added function that nothing calls applies through the runtime with its 
              "Y",
              "Sample.Point::Y",
              "the instance field of a type with a fixed layout")>]
-[<InlineData("", "", "[<Literal>]\nlet Answer = 42", "", "Answer", "Sample::Answer", "the literal field")>]
 [<InlineData("", "", "type Other() =\n    member _.Run() = 1", "Run", "", "Sample.Other", "the type")>]
 let ``An addition that needs rows the emitter does not write is refused``
     (baselineItems: string)
@@ -1369,7 +1368,6 @@ let ``Added type generations validate with mdv`` () =
 
 [<Theory>]
 [<InlineData("type Box<'T>(value: 'T) =\n    member _.Value = value", "Sample.Box`1", "Sample.Box`1", "the generic type")>]
-[<InlineData("type Shape =\n    | Circle of int\n    | Square of int", "Sample.Shape", "Sample.Shape.Tags::Circle", "the literal field")>]
 [<InlineData("type IShape =\n    abstract Area: unit -> int", "Sample.IShape", "Sample.IShape::Area", "the method without an IL body")>]
 [<InlineData("[<System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 16)>]\n[<Struct>]\ntype Pair =\n    val mutable A: int",
              "Sample.Pair",
@@ -1654,4 +1652,119 @@ let ``An added type with a nested closure class runs through the runtime`` () =
     Assert.Equal(1, run ())
     applyWithHandlers assembly delta
     Assert.Equal(42, run ())
+#endif
+
+/// The Constant rows of a delta as (parent field row, type code). The value blobs continue the
+/// running module's heap, so a reader of the delta alone cannot read them; the runtime tests read
+/// the values.
+let private constants (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        [
+            for row in 1 .. reader.GetTableRowCount TableIndex.Constant do
+                let constant = reader.GetConstant(MetadataTokens.ConstantHandle row)
+                let parent = MetadataTokens.GetToken constant.Parent
+                Assert.Equal(TableNames.Field.Index, parent >>> 24)
+                parent &&& 0x00FFFFFF, constant.TypeCode
+        ])
+
+let private emitLiteral assemblyName =
+    let original = compileImage assemblyName (counterSource baselineMembers)
+    let baseline = baselineOf original
+    let fresh = compileImage assemblyName (sampleSource "" baselineMembers "[<Literal>]\nlet Answer = 42")
+
+    let delta =
+        emitted
+            baseline
+            fresh
+            {
+                Updated = []
+                AddedMethods = []
+                AddedFields = [ "Answer" ]
+            }
+
+    original, baseline, delta
+
+[<Fact>]
+let ``An added literal field gets its constant after the field`` () =
+    let _, baseline, delta = emitLiteral "AddedLiteral"
+    let answer = baseline.Metadata.TableRowCounts[TableNames.Field.Index] + 1
+    let constant = baseline.Metadata.TableRowCounts[TableNames.Constant.Index] + 1
+    let log, map = encTables delta
+
+    Assert.Equal<(int * ConstantTypeCode) list>([ answer, ConstantTypeCode.Int32 ], constants delta)
+    Assert.True(Array.IndexOf(log, update TableNames.Field answer) < Array.IndexOf(log, update TableNames.Constant constant))
+    Assert.Contains((TableNames.Constant.Index, constant), map)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.AddStaticFieldToExistingType ],
+        delta.RequiredCapabilities
+    )
+
+let private enumSource =
+    "type Color =\n    | Red = 1\n    | Green = 2\n    | Blue = 4"
+
+let private unionSource =
+    "type Shape =\n    | Circle of radius: int\n    | Square of side: int"
+
+let private unionRun =
+    "    match Circle 41 with\n    | Circle radius -> radius + 1\n    | Square side -> side * side"
+
+[<Fact>]
+let ``An added enum gets a constant for each member`` () =
+    let original = compileImage "AddedEnum" (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedEnum" (typeSource enumSource "    41 + int Color.Red")
+    let delta = addTypes baseline fresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta
+    let first = baseline.Metadata.TableRowCounts[TableNames.Field.Index] + 1
+
+    // value__ is the first field and has no constant.
+    Assert.Equal<(int * ConstantTypeCode) list>(
+        [
+            for offset in 1..3 do
+                first + offset, ConstantTypeCode.Int32
+        ],
+        constants delta
+    )
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.NewTypeDefinition ],
+        delta.RequiredCapabilities
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added literal, enum and union run through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, literal = emitLiteral "AddedConstantsRuntime"
+    let assembly = Assembly.Load original.Assembly
+    applyWithHandlers assembly literal
+
+    let answer = assembly.GetType("Sample", true).GetField("Answer")
+    Assert.True answer.IsLiteral
+    Assert.Equal(42, answer.GetRawConstantValue() :?> int)
+
+    let enumOriginal = compileImage "AddedEnumRuntime" (typeSource "" "    1")
+    let enumAssembly = Assembly.Load enumOriginal.Assembly
+    let enumFresh = compileImage "AddedEnumRuntime" (typeSource enumSource "    41 + int Color.Red")
+    applyWithHandlers enumAssembly (addTypes (baselineOf enumOriginal) enumFresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta)
+    Assert.Equal(42, enumAssembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int)
+
+    let color = enumAssembly.GetType("Sample+Color", true)
+    Assert.True color.IsEnum
+    Assert.Equal(4, color.GetField("Blue").GetRawConstantValue() :?> int)
+    Assert.Equal("Green", Enum.GetName(color, box 2))
+    Assert.Equal(4, Convert.ToInt32(Enum.Parse(color, "Blue")))
+
+    let unionOriginal = compileImage "AddedUnionRuntime" (typeSource "" "    1")
+    let unionAssembly = Assembly.Load unionOriginal.Assembly
+    let unionFresh = compileImage "AddedUnionRuntime" (typeSource unionSource unionRun)
+    applyWithHandlers unionAssembly (addTypes (baselineOf unionOriginal) unionFresh [ "run" ] [ "Sample.Shape" ] [] |> emittedDelta)
+    Assert.Equal(42, unionAssembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int)
+
+    let shape = unionAssembly.GetType("Sample+Shape", true)
+    let circle = shape.GetMethod("NewCircle").Invoke(null, [| box 7 |])
+    Assert.Equal(0, shape.GetProperty("Tag").GetValue(circle) :?> int)
+    Assert.True(shape.GetProperty("IsCircle").GetValue(circle) :?> bool)
+    let tags = shape.GetNestedType("Tags", BindingFlags.Public ||| BindingFlags.NonPublic)
+    Assert.Equal(1, tags.GetField("Square").GetRawConstantValue() :?> int)
 #endif
