@@ -23,6 +23,9 @@ type BodyEditRefusal =
     | UnsupportedConstruct of detail: string
     /// The fresh portable PDB is missing or was not written with the fresh image.
     | DebugInformationMismatch of detail: string
+    /// The edit changes compiler-generated classes, and a method that creates their instances changed in
+    /// this edit or an earlier delta, so instances that exist could run another lambda's code.
+    | AmbiguousClosureIdentity of classes: string list
 
     member Message: string
 
@@ -35,6 +38,11 @@ type MethodBodyDeltaRequest =
         Image: byte[]
         /// The portable PDB written with Image. Required when the baseline has a portable PDB.
         Pdb: byte[] option
+        /// Compiler-generated classes that the caller proved, from the fresh TypeDef token in Image to the
+        /// TypeDef token of the running class: every instance that the running module can hold, whichever
+        /// body made it, runs the fresh class's code in a full build. The emitter skips its check of the
+        /// methods that create such a class when it pairs the two definitions the same way. Empty otherwise.
+        ProvenClosureClasses: Map<int, int>
     }
 
 type IlxDelta =

@@ -96,6 +96,9 @@ type DeltaChain =
         TypeReferences: Map<ILTypeRef, int>
         MemberReferences: Map<MemberReferenceIdentity, int>
         TypeSpecifications: Map<byte[], int>
+        /// The last code of each method whose code a delta changed, by method token, as
+        /// IlxDeltaEmitter compares bodies. Such a method can have run with more than one body.
+        ChangedCode: Map<int, byte[]>
     }
 
 let emptyDeltaChain =
@@ -111,6 +114,7 @@ let emptyDeltaChain =
         TypeReferences = Map.empty
         MemberReferences = Map.empty
         TypeSpecifications = Map.empty
+        ChangedCode = Map.empty
     }
 
 type FSharpEmitBaseline =
