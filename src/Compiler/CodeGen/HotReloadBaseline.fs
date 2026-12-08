@@ -87,6 +87,9 @@ type AddedMethodDefinition =
         Signature: byte[]
         /// The sequence number, attributes and name of each parameter.
         Parameters: (int * System.Reflection.ParameterAttributes * string) list
+        /// The attributes, name and constraint tokens, in the running module's token space, of each
+        /// generic parameter.
+        GenericParameters: (System.Reflection.GenericParameterAttributes * string * int list) list
         /// The code that the delta added, as IlxDeltaEmitter compares bodies. A later delta that
         /// changes the method compares with it until DeltaChain.ChangedCode holds the method.
         Code: byte[]
