@@ -1370,43 +1370,44 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
              rowOf localSignature)
 
     // The compiler names a generated class after the position of its lambda, so reordered source can give
-    // the class of one lambda the code of another, and an instance that exists keeps its class. An instance
-    // comes from a method that creates the class, with any body that the method ran. When each such method
-    // ran only with its fresh body, every instance comes from a place that creates the same class in a full
-    // build, so the class's new code is the code of its lambda. Otherwise the emitter cannot tell a reorder
-    // from another edit of that method.
+    // the class of one lambda the code of another, and an instance that exists keeps its class. When no
+    // method that creates a class changes, every instance comes from a place that creates the same class in a
+    // full build, so the class's new code is the code of its lambda. A creating method that changes keeps the
+    // place of its classes only with the caller's proof. Without it a class may have moved, and its code
+    // cannot change again before a restart. Returns the running classes that may move in this edit.
     let checkCreatedClasses () =
         let methods = emitted.Values |> Seq.map fst |> Seq.toList
+        let unknown = ResizeArray<string>()
+        let moved = ResizeArray<int>()
 
-        let ranOnlyFreshBody (method: EmittedMethod) =
-            not method.Changed
-            && not (baseline.Chain.ChangedCode.ContainsKey(tokenOf TableNames.Method method.Row))
+        for handle in checkedTypes do
+            let own, others =
+                methods
+                |> List.partition (fun method -> freshReader.GetMethodDefinition(method.FreshHandle).GetDeclaringType() = handle)
 
-        let unproven =
-            [
-                for handle in checkedTypes do
-                    let own, others =
-                        methods
-                        |> List.partition (fun method -> freshReader.GetMethodDefinition(method.FreshHandle).GetDeclaringType() = handle)
+            let creators = others |> List.filter _.Uses.Contains(handle)
+            let name = typeDefinitionName freshReader handle
+            let running = baseline.Definitions.Types[name]
 
-                    let creators = others |> List.filter _.Uses.Contains(handle)
-                    let name = typeDefinitionName freshReader handle
+            let keepsPlace =
+                not (List.exists _.Changed creators)
+                || request.ProvenClosureClasses.TryFind(entityToken (TypeDefinitionHandle.op_Implicit handle)) = Some running
 
-                    let proven =
-                        match request.ProvenClosureClasses.TryFind(entityToken (TypeDefinitionHandle.op_Implicit handle)) with
-                        | Some running -> baseline.Definitions.Types.TryFind name = Some running
-                        | None -> false
+            if not keepsPlace then
+                moved.Add running
 
-                    if
-                        List.exists _.Changed own
-                        && not proven
-                        && (creators.IsEmpty || not (List.forall ranOnlyFreshBody creators))
-                    then
-                        name
-            ]
+            if
+                List.exists _.Changed own
+                && (creators.IsEmpty
+                    || not keepsPlace
+                    || baseline.Chain.UnprovenClasses.Contains running)
+            then
+                unknown.Add name
 
-        if not unproven.IsEmpty then
-            refuse (BodyEditRefusal.AmbiguousClosureIdentity unproven)
+        if unknown.Count > 0 then
+            refuse (BodyEditRefusal.AmbiguousClosureIdentity(List.ofSeq unknown))
+
+        moved
 
     member _.Run(updatedMethods: MethodDefinitionKey list) =
         for key in updatedMethods do
@@ -1420,7 +1421,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         while queue.Count > 0 do
             emitMethod (queue.Dequeue())
 
-        checkCreatedClasses ()
+        let moved = checkCreatedClasses ()
 
         let methods =
             emitted.Values |> Seq.sortBy (fun (method, _) -> method.Row) |> Seq.toList
@@ -1578,6 +1579,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                             Map.add (tokenOf TableNames.Method method.Row) method.Code code
                         else
                             code)
+                UnprovenClasses = Set.union chain.UnprovenClasses (set moved)
             }
 
         {

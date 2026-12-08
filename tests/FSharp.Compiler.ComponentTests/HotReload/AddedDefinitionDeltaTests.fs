@@ -1413,9 +1413,11 @@ let run () =
 """
 
 /// Generation 1 adds a lambda that captures offset, and generation 2 changes its body.
-let private closureRun (body: string) =
-    $"""    let offset = 41
+let private closureRunFrom (offset: int) (body: string) =
+    $"""    let offset = {offset}
     List.map (fun value -> {body}) [ 1 ] |> List.head"""
+
+let private closureRun = closureRunFrom 41
 
 /// The names of the types that the image holds and the baseline does not, as a caller that
 /// matched the compiler-generated classes would list them.
@@ -1468,13 +1470,9 @@ let private emitClosureGenerations assemblyName =
     let firstImage = compileImage assemblyName (closureSource (closureRun "value + offset"))
     let first = addGenerated baseline firstImage [] (newTypeNames baseline firstImage) |> emittedDelta
 
-    let secondImage =
-        compileImage assemblyName (closureSource (closureRun "value + offset + 1"))
-
-    // run changed in generation 1, so only the caller can show that each instance of the class
-    // comes from the lambda that the class holds now.
+    // run keeps its code, so each instance of the class still comes from its lambda.
     let second =
-        generateWith (sameClasses first.NextBaseline secondImage (newTypeNames baseline firstImage)) first.NextBaseline secondImage [] []
+        addGenerated first.NextBaseline (compileImage assemblyName (closureSource (closureRun "value + offset + 1"))) [] []
         |> emittedDelta
 
     {
@@ -1533,15 +1531,22 @@ let ``A closure class that an earlier delta added updates in place`` () =
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
 
 [<Fact>]
-let ``A closure class that an earlier delta added changes only with the caller's proof`` () =
+let ``A closure class that an earlier delta added changes with its creator only with the caller's proof`` () =
     let generations = emitClosureGenerations "AddedClosureProof"
     let next = generations.First.NextBaseline
     let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
 
+    // run and the lambda both change. The lambda keeps its line, so the class keeps its name.
     let changed =
-        compileImage "AddedClosureProof" (closureSource (closureRun "value + offset + 1"))
+        compileImage "AddedClosureProof" (closureSource (closureRunFrom 40 "value + offset + 2"))
 
     Assert.Equal(Result.Error(BodyEditRefusal.AmbiguousClosureIdentity [ closure ]), addGenerated next changed [] [])
+
+    let proven =
+        generateWith (sameClasses next changed [ closure ]) next changed [] []
+        |> emittedDelta
+
+    Assert.False(proven.NextBaseline.Chain.UnprovenClasses.Contains next.Definitions.Types[closure])
 
     // The chain holds the code that generation 1 added, so the same code is no change and needs
     // no proof.
