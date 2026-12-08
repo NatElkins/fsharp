@@ -65,6 +65,7 @@ let private emitWith pdb (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
         {
             Baseline = baseline
             UpdatedMethods = methods |> List.map (methodKey image)
+            Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
             Image = image.Assembly
             Pdb = pdb
             ProvenClosureClasses = Map.empty
@@ -599,6 +600,7 @@ let ``A proof from the caller applies a closure edit whose creating method chang
                 {
                     Baseline = baseline
                     UpdatedMethods = [ methodKey image "register" ]
+                    Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
                     Image = image.Assembly
                     Pdb = Some image.Pdb
                     ProvenClosureClasses = proven
@@ -792,6 +794,7 @@ let ``An empty edit produces no generation`` () =
             {
                 Baseline = baselineOf image
                 UpdatedMethods = []
+                Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
                 Image = image.Assembly
                 Pdb = Some image.Pdb
                 ProvenClosureClasses = Map.empty
