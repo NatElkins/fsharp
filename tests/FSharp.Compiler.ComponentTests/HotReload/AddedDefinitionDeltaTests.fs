@@ -622,6 +622,37 @@ let private memberSource generation =
     |> String.concat "\n"
     |> counterSource
 
+/// The Semantics, MethodDef row and association (table, row) of each MethodSemantics row of a
+/// delta, read from its table bytes: MetadataReader has no reader for this table.
+let private methodSemantics (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        let table = TableIndex.MethodSemantics
+        let offset = reader.GetTableMetadataOffset table
+        let rowSize = reader.GetTableRowSize table
+        // Semantics is 2 bytes. The Method and Association indexes have one size in a delta.
+        Assert.True(rowSize = 6 || rowSize = 10, $"MethodSemantics row size {rowSize}")
+        let indexSize = (rowSize - 2) / 2
+
+        let read position size =
+            if size = 2 then
+                int (BitConverter.ToUInt16(delta.Metadata, position))
+            else
+                BitConverter.ToInt32(delta.Metadata, position)
+
+        [
+            for row in 0 .. reader.GetTableRowCount table - 1 do
+                let start = offset + row * rowSize
+                let association = read (start + 2 + indexSize) indexSize
+
+                enum<MethodSemanticsAttributes> (read start 2),
+                read (start + 2) indexSize,
+                ((if association &&& 1 = 0 then
+                      TableNames.Event.Index
+                  else
+                      TableNames.Property.Index),
+                 association >>> 1)
+        ])
+
 type private MemberGenerations =
     {
         Original: Image
@@ -667,48 +698,96 @@ let ``Added properties and events get map, member and semantics rows in two gene
     Assert.Equal(1, rowCount TableNames.PropertyMap)
     Assert.Equal(0, rowCount TableNames.EventMap)
 
-    let memberTables =
-        set [ TableNames.EventMap; TableNames.Event; TableNames.PropertyMap; TableNames.Property; TableNames.MethodSemantics ]
-        |> Set.map _.Index
-
-    let memberLog delta =
-        fst (encTables delta) |> Array.filter (fun (table, _, _) -> memberTables.Contains table)
-
     let property = rowCount TableNames.Property
     let semantics = rowCount TableNames.MethodSemantics
 
-    // Generation 1 adds two properties under the original PropertyMap row, then the EventMap row
-    // that its event needs. The writer logs properties before events, where Roslyn logs events
-    // first; the runtime needs only each map row before its AddProperty or AddEvent pair. The
-    // writer checks that the six MethodSemantics rows follow their HasSemantics order, in which
-    // event 1 sorts before property 2.
-    Assert.Equal<(int * int * int)[]>(
-        [|
-            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
-            update TableNames.Property (property + 1)
-            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
-            update TableNames.Property (property + 2)
-            update TableNames.EventMap 1
-            add TableNames.EventMap 1 EditAndContinueOperation.AddEvent
-            update TableNames.Event 1
-            for row in semantics + 1 .. semantics + 6 do
-                update TableNames.MethodSemantics row
-        |],
-        memberLog generations.First
+    let methods = rowCount TableNames.Method
+
+    // The writer chooses the order of independent log groups. Each AddProperty or AddEvent entry
+    // must name the map row and precede its member row, and a new map row must precede the
+    // entry that names it.
+    let memberPairs delta =
+        let log = fst (encTables delta)
+
+        [
+            for index in 0 .. log.Length - 2 do
+                match log[index] with
+                | table, mapRow, operation when
+                    operation = int EditAndContinueOperation.AddProperty
+                    || operation = int EditAndContinueOperation.AddEvent
+                    ->
+                    let memberTable, memberRow, _ = log[index + 1]
+                    (table, mapRow), (memberTable, memberRow)
+                | _ -> ()
+        ]
+        |> List.sort
+
+    let logged delta entry =
+        fst (encTables delta) |> Array.tryFindIndex ((=) entry)
+
+    let propertyMap, eventMap = TableNames.PropertyMap.Index, TableNames.EventMap.Index
+    let propertyTable, eventTable = TableNames.Property.Index, TableNames.Event.Index
+
+    Assert.Equal<((int * int) * (int * int)) list>(
+        [
+            (eventMap, 1), (eventTable, 1)
+            (propertyMap, 1), (propertyTable, property + 1)
+            (propertyMap, 1), (propertyTable, property + 2)
+        ],
+        memberPairs generations.First
+    )
+
+    Assert.True(
+        logged generations.First (update TableNames.EventMap 1) < logged generations.First (add TableNames.EventMap 1 EditAndContinueOperation.AddEvent)
     )
 
     // Generation 2 reuses the original PropertyMap row and the EventMap row of generation 1.
-    Assert.Equal<(int * int * int)[]>(
-        [|
-            add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty
-            update TableNames.Property (property + 3)
-            add TableNames.EventMap 1 EditAndContinueOperation.AddEvent
-            update TableNames.Event 2
-            for row in semantics + 7 .. semantics + 9 do
-                update TableNames.MethodSemantics row
-        |],
-        memberLog generations.Second
+    Assert.Equal<((int * int) * (int * int)) list>(
+        [
+            (eventMap, 1), (eventTable, 2)
+            (propertyMap, 1), (propertyTable, property + 3)
+        ],
+        memberPairs generations.Second
     )
+
+    Assert.DoesNotContain(fst (encTables generations.Second), (fun (table, _, operation) -> (table = propertyMap || table = eventMap) && operation = 0))
+
+    // The MethodSemantics rows follow the HasSemantics order of their associations: the rows of
+    // event 1 sort before those of property 2. Generation 1 adds get_seed, set_seed, add_Changed,
+    // remove_Changed, get_Label and set_Label, in that row order, and generation 2 adds add_Reset,
+    // remove_Reset and get_Doubled.
+    let eventRow row = TableNames.Event.Index, row
+    let propertyRow row = TableNames.Property.Index, row
+
+    Assert.Equal<(MethodSemanticsAttributes * int * (int * int)) list>(
+        [
+            MethodSemanticsAttributes.Adder, methods + 3, eventRow 1
+            MethodSemanticsAttributes.Remover, methods + 4, eventRow 1
+            MethodSemanticsAttributes.Getter, methods + 1, propertyRow (property + 1)
+            MethodSemanticsAttributes.Setter, methods + 2, propertyRow (property + 1)
+            MethodSemanticsAttributes.Getter, methods + 5, propertyRow (property + 2)
+            MethodSemanticsAttributes.Setter, methods + 6, propertyRow (property + 2)
+        ],
+        methodSemantics generations.First
+    )
+
+    Assert.Equal<(MethodSemanticsAttributes * int * (int * int)) list>(
+        [
+            MethodSemanticsAttributes.Adder, methods + 7, eventRow 2
+            MethodSemanticsAttributes.Remover, methods + 8, eventRow 2
+            MethodSemanticsAttributes.Getter, methods + 9, propertyRow (property + 3)
+        ],
+        methodSemantics generations.Second
+    )
+
+    for delta, rows in [ generations.First, [ semantics + 1 .. semantics + 6 ]; generations.Second, [ semantics + 7 .. semantics + 9 ] ] do
+        Assert.Equal<int list>(
+            rows,
+            snd (encTables delta)
+            |> Array.filter (fun (table, _) -> table = TableNames.MethodSemantics.Index)
+            |> Array.map snd
+            |> Array.toList
+        )
 
     Assert.Equal<EditAndContinueCapability list>(
         [
@@ -792,4 +871,111 @@ let ``Added properties and events apply through the runtime for two generations`
     Assert.Equal(12, next counter)
     Assert.Equal(1, resets)
     Assert.Equal(24, counterType.GetProperty("Doubled").GetValue counter :?> int)
+#endif
+
+/// Lookup has the indexer Item(int). Generation 1 adds the overload Item(string), and generation 2
+/// adds Item(int64). Each is a new property with the name Item.
+let private indexerSource (overloads: string list) =
+    String.concat
+        "\n"
+        [
+            "module Sample"
+            "type Lookup() ="
+            "    member _.Item with get (index: int) = index + 1"
+            yield! overloads
+        ]
+
+let private stringIndexer =
+    "    member _.Item with get (index: string) = index.Length + 20"
+
+let private int64Indexer = "    member _.Item with get (index: int64) = int index * 2"
+
+/// The key of the one method with the name that the image holds and the baseline does not.
+let private newMethodKey (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (name: string) =
+    withImageReader image.Assembly (fun reader ->
+        reader.MethodDefinitions
+        |> Seq.map (HotReloadMetadataIdentity.methodDefinitionKey reader)
+        |> Seq.filter (fun key -> key.Name = name && not (baseline.Definitions.Methods.ContainsKey key))
+        |> Seq.exactlyOne)
+
+let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (names: string list) =
+    emitMethodBodyDelta
+        {
+            Baseline = baseline
+            UpdatedMethods = []
+            Additions =
+                {
+                    Methods = names |> List.map (newMethodKey baseline image)
+                    Fields = []
+                }
+            Image = image.Assembly
+            Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
+        }
+
+let private emittedDelta result =
+    match result with
+    | Ok(ValueSome delta) -> delta
+    | Ok ValueNone -> failwith "The request produced no delta."
+    | Result.Error(refusal: BodyEditRefusal) -> failwith refusal.Message
+
+let private emitIndexerGenerations assemblyName =
+    let original = compileImage assemblyName (indexerSource [])
+
+    let first =
+        addMethods (baselineOf original) (compileImage assemblyName (indexerSource [ stringIndexer ])) [ "get_Item" ]
+        |> emittedDelta
+
+    let second =
+        addMethods first.NextBaseline (compileImage assemblyName (indexerSource [ stringIndexer; int64Indexer ])) [ "get_Item" ]
+        |> emittedDelta
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``An added indexer overload is a new property in each generation`` () =
+    let generations = emitIndexerGenerations "AddedIndexer"
+    let baseline = baselineOf generations.Original
+    let property = baseline.Metadata.TableRowCounts[TableNames.Property.Index]
+
+    for delta, row in [ generations.First, property + 1; generations.Second, property + 2 ] do
+        let log = fst (encTables delta)
+        let addProperty = Array.findIndex ((=) (add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty)) log
+        Assert.Equal(update TableNames.Property row, log[addProperty + 1])
+
+    // Item(string) is a property that generation 1 added, so a setter is an accessor of it.
+    let withSetter =
+        compileImage
+            "AddedIndexer"
+            (indexerSource [ stringIndexer + " and set (index: string) (value: int) = ()" ])
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.UnsupportedAddition("Sample.Lookup::Item", "an accessor of the existing property")),
+        addMethods generations.First.NextBaseline withSetter [ "set_Item" ]
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``Added indexer overloads read through an instance created before the updates`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitIndexerGenerations "AddedIndexerRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let lookupType = assembly.GetType("Sample+Lookup", true)
+    let lookup = Activator.CreateInstance lookupType
+
+    let get (index: obj) =
+        lookupType.GetProperty("Item", [| index.GetType() |]).GetValue(lookup, [| index |]) :?> int
+
+    Assert.Equal(6, get 5)
+    applyWithHandlers assembly generations.First
+    Assert.Equal(6, get 5)
+    Assert.Equal(23, get "abc")
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(6, get 5)
+    Assert.Equal(23, get "abc")
+    Assert.Equal(8, get 4L)
 #endif
