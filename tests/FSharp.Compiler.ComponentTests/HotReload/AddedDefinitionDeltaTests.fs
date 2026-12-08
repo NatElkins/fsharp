@@ -38,6 +38,7 @@ let private emit (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image)
             Additions =
                 {
                     Types = []
+                    GeneratedTypes = []
                     Methods = edit.AddedMethods |> List.map (methodKey image)
                     Fields = edit.AddedFields |> List.map (fieldKey image)
                 }
@@ -1084,6 +1085,7 @@ let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: 
             Additions =
                 {
                     Types = []
+                    GeneratedTypes = []
                     Methods = names |> List.map (newMethodKey baseline image)
                     Fields = []
                 }
@@ -1210,6 +1212,7 @@ let private addTypes
             Additions =
                 {
                     Types = types
+                    GeneratedTypes = []
                     Methods = methods |> List.map (newMethodKey baseline image)
                     Fields = []
                 }
@@ -1424,4 +1427,201 @@ let ``Added types apply through the runtime for two generations`` () =
     Assert.Equal(226, run ())
     Assert.Equal(43, otherType.GetMethod("Run").Invoke(other, [||]) :?> int)
     Assert.Equal(82, otherType.GetMethod("Scale").Invoke(other, [| box 2 |]) :?> int)
+#endif
+
+/// A module that keeps a delegate from capture, and whose function run the edits change.
+let private closureSource (run: string) =
+    $"""
+module Sample
+
+let mutable retained: System.Func<int, int> = null
+
+let capture () =
+    retained <- System.Func<int, int>(fun value -> value * 2)
+
+let run () =
+{run}
+"""
+
+/// Generation 1 adds a lambda that captures offset, and generation 2 changes its body.
+let private closureRunFrom (offset: int) (body: string) =
+    $"""    let offset = {offset}
+    List.map (fun value -> {body}) [ 1 ] |> List.head"""
+
+let private closureRun = closureRunFrom 41
+
+/// The names of the types that the image holds and the baseline does not, as a caller that
+/// matched the compiler-generated classes would list them.
+let private newTypeNames (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        reader.TypeDefinitions
+        |> Seq.map (HotReloadMetadataIdentity.typeDefinitionName reader)
+        |> Seq.filter (baseline.Definitions.Types.ContainsKey >> not)
+        |> Seq.toList)
+
+/// Pairs each named class of the image with the running class of the same name, as a caller that
+/// proved the classes lists them.
+let private sameClasses (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (names: string list) =
+    withImageReader image.Assembly (fun reader ->
+        reader.TypeDefinitions
+        |> Seq.filter (fun handle -> List.contains (HotReloadMetadataIdentity.typeDefinitionName reader handle) names)
+        |> Seq.map (fun handle ->
+            MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit handle: EntityHandle),
+            baseline.Definitions.Types[HotReloadMetadataIdentity.typeDefinitionName reader handle])
+        |> Map.ofSeq)
+
+let private generateWith
+    (proven: Map<int, int>)
+    (baseline: HotReloadBaseline.FSharpEmitBaseline)
+    (image: Image)
+    (types: string list)
+    (generated: string list)
+    =
+    emitMethodBodyDelta
+        {
+            Baseline = baseline
+            UpdatedMethods = [ methodKey image "run" ]
+            Additions =
+                {
+                    Types = types
+                    GeneratedTypes = generated
+                    Methods = []
+                    Fields = []
+                }
+            Image = image.Assembly
+            Pdb = Some image.Pdb
+            ProvenClosureClasses = proven
+        }
+
+let private addGenerated = generateWith Map.empty
+
+let private emitClosureGenerations assemblyName =
+    let original = compileImage assemblyName (closureSource "    1")
+    let baseline = baselineOf original
+    let firstImage = compileImage assemblyName (closureSource (closureRun "value + offset"))
+    let first = addGenerated baseline firstImage [] (newTypeNames baseline firstImage) |> emittedDelta
+
+    // run keeps its code, so each instance of the class still comes from its lambda.
+    let second =
+        addGenerated first.NextBaseline (compileImage assemblyName (closureSource (closureRun "value + offset + 1"))) [] []
+        |> emittedDelta
+
+    {
+        Original = original
+        FirstImage = firstImage
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``A new closure class is refused until the edit lists it among the generated types`` () =
+    let original = compileImage "AddedClosure" (closureSource "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedClosure" (closureSource (closureRun "value + offset"))
+    let closure = newTypeNames baseline fresh |> List.exactlyOne
+    Assert.Contains("@", closure)
+    let refused = Result.Error(BodyEditRefusal.UnsupportedAddition(closure, "the compiler-generated class"))
+
+    Assert.Equal(refused, addGenerated baseline fresh [] [])
+    Assert.Equal(refused, addGenerated baseline fresh [ closure ] [])
+
+    let delta = addGenerated baseline fresh [] [ closure ] |> emittedDelta
+    let closureRow = baseline.Metadata.TableRowCounts[TableNames.TypeDef.Index] + 1
+    Assert.Equal(typeDefToken closureRow, delta.NextBaseline.Definitions.Types[closure])
+    Assert.Contains(update TableNames.TypeDef closureRow, fst (encTables delta))
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.NewTypeDefinition ],
+        delta.RequiredCapabilities
+    )
+
+[<Fact>]
+let ``A closure class that an earlier delta added updates in place`` () =
+    let generations = emitClosureGenerations "AddedClosureUpdate"
+    let next = generations.First.NextBaseline
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+    let closureRow = next.Definitions.Types[closure] &&& 0x00FFFFFF
+    let log2, map2 = encTables generations.Second
+
+    // The class and its methods keep their rows: generation 2 adds no type and no method.
+    Assert.DoesNotContain(log2, fun (table, _, _) -> table = TableNames.TypeDef.Index)
+    Assert.DoesNotContain(map2, fun (table, _) -> table = TableNames.TypeDef.Index)
+
+    let invoke =
+        next.Definitions.Methods
+        |> Map.toList
+        |> List.pick (fun (key, token) ->
+            if key.DeclaringType = closure && key.Name = "Invoke" then
+                Some(token &&& 0x00FFFFFF)
+            else
+                None)
+
+    Assert.True(Map.containsKey invoke next.Chain.AddedMethods)
+    Assert.Contains(update TableNames.Method invoke, log2)
+    Assert.Contains(typeDefToken closureRow, generations.Second.UpdatedTypeTokens)
+    Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
+
+[<Fact>]
+let ``A closure class that an earlier delta added changes with its creator only with the caller's proof`` () =
+    let generations = emitClosureGenerations "AddedClosureProof"
+    let next = generations.First.NextBaseline
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+
+    // run and the lambda both change. The lambda keeps its line, so the class keeps its name.
+    let changed =
+        compileImage "AddedClosureProof" (closureSource (closureRunFrom 40 "value + offset + 2"))
+
+    Assert.Equal(Result.Error(BodyEditRefusal.AmbiguousClosureIdentity [ closure ]), addGenerated next changed [] [])
+
+    let proven =
+        generateWith (sameClasses next changed [ closure ]) next changed [] []
+        |> emittedDelta
+
+    Assert.False(proven.NextBaseline.Chain.UnprovenClasses.Contains next.Definitions.Types[closure])
+
+    // The chain holds the code that generation 1 added, so the same code is no change and needs
+    // no proof.
+    let unchanged = addGenerated next generations.FirstImage [] [] |> emittedDelta
+
+    for KeyValue(key, token) in next.Definitions.Methods do
+        if key.DeclaringType = closure then
+            Assert.False(unchanged.NextBaseline.Chain.ChangedCode.ContainsKey token, $"{key.Name} changed")
+
+[<Fact>]
+let ``A closure class that an earlier delta added cannot change its shape`` () =
+    let generations = emitClosureGenerations "AddedClosureShape"
+    let closure = newTypeNames (baselineOf generations.Original) generations.FirstImage |> List.exactlyOne
+
+    // Capturing a second value adds a field to the class. The lambda stays on its line, so the
+    // class keeps its name.
+    let captures =
+        compileImage
+            "AddedClosureShape"
+            (closureSource "    let offset, scale = 41, 2\n    List.map (fun value -> value * scale + offset) [ 1 ] |> List.head")
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.MetadataChanged(closure, "the shape of its compiler-generated class")),
+        addGenerated generations.First.NextBaseline captures [] []
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added closure runs and updates while a delegate from before the edits stays`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitClosureGenerations "AddedClosureRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let sample = assembly.GetType("Sample", true)
+    let run () = sample.GetMethod("run").Invoke(null, [||]) :?> int
+    sample.GetMethod("capture").Invoke(null, [||]) |> ignore
+    let retained = sample.GetProperty("retained").GetValue(null) :?> Func<int, int>
+    Assert.Equal(1, run ())
+    Assert.Equal(10, retained.Invoke 5)
+
+    applyWithHandlers assembly generations.First
+    Assert.Equal(42, run ())
+    Assert.Equal(10, retained.Invoke 5)
+
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(43, run ())
+    Assert.Equal(10, retained.Invoke 5)
 #endif

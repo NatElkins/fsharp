@@ -24,6 +24,10 @@ type DefinitionAdditions =
         /// The types that the user declared, by typeDefinitionName. The nested types of an added
         /// type must be added too.
         Types: string list
+        /// The closure, object expression and state machine classes that the caller matched to no
+        /// class the running module holds, by typeDefinitionName. The emitter adds them as it adds
+        /// declared types. Without this proof, it refuses a new compiler-generated class.
+        GeneratedTypes: string list
         Methods: MethodDefinitionKey list
         Fields: FieldDefinitionKey list
     }
@@ -31,12 +35,14 @@ type DefinitionAdditions =
     static member None =
         {
             Types = []
+            GeneratedTypes = []
             Methods = []
             Fields = []
         }
 
     member additions.IsEmpty =
         List.isEmpty additions.Types
+        && List.isEmpty additions.GeneratedTypes
         && List.isEmpty additions.Methods
         && List.isEmpty additions.Fields
 
@@ -76,8 +82,8 @@ let private methodDefOrRef token =
     else
         MDOR_MemberRef(MemberRefHandle(rowOf token))
 
-/// A closure, object expression or state machine class. Whether such a class is new is a question
-/// of its generated name, so an edit cannot declare one yet.
+/// A closure, object expression or state machine class. Whether such a class is new depends on its
+/// generated name, so the edit must list it among the generated types.
 let private isCompilerGeneratedName (name: string) =
     name.IndexOf('@') >= 0 && not (name.StartsWith("<", StringComparison.Ordinal))
 
@@ -323,14 +329,18 @@ type AddedDefinitions
 
     let types =
         let firstRow = currentRowCount baseline TableNames.TypeDef + 1
-        let declared = set additions.Types
+        let generated = set additions.GeneratedTypes
+        let added = generated + set additions.Types
 
-        freshTokens additions.Types freshDefinitions.Types baseline.Definitions.Types id
+        freshTokens (List.ofSeq added) freshDefinitions.Types baseline.Definitions.Types id
         |> List.mapi (fun index (name, token) ->
             let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
             let typeDef = fresh.GetTypeDefinition handle
 
-            if isCompilerGeneratedName (fresh.GetString typeDef.Name) then
+            if
+                isCompilerGeneratedName (fresh.GetString typeDef.Name)
+                && not (generated.Contains name)
+            then
                 refuse (AdditionRefusal.Unsupported(name, "the compiler-generated class"))
 
             if typeDef.GetGenericParameters().Count > 0 then
@@ -343,7 +353,7 @@ type AddedDefinitions
                 refuse (AdditionRefusal.Unsupported(name, "the type with an explicit layout"))
 
             for nested in typeDef.GetNestedTypes() do
-                if not (declared.Contains(typeDefinitionName fresh nested)) then
+                if not (added.Contains(typeDefinitionName fresh nested)) then
                     refuse (AdditionRefusal.Unsupported(name, "the type without its nested types"))
 
             for implementation in typeDef.GetInterfaceImplementations() do
@@ -1106,6 +1116,9 @@ type AddedDefinitions
                     | AccessorOwner.Property handle ->
                         Set.add (propertyIdentity (propertyDefinitionKey fresh added.DeclaringType handle)) keys
                     | AccessorOwner.Event _ -> keys)
+            AddedTypes =
+                (chain.AddedTypes, types)
+                ||> List.fold (fun shapes added -> Map.add added.Row (typeShape fresh added.FreshHandle) shapes)
             AddedEvents =
                 (chain.AddedEvents, members.Events)
                 ||> List.fold (fun keys added ->
