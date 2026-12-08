@@ -901,6 +901,8 @@ type private BindingSnapshot =
         SignatureText: string
         ConstraintsText: string
         MetadataText: string
+        /// The attributes that an update of the method's CustomAttribute rows can change.
+        AttributesText: string
         BodyIdentity: string
         IsSynthesized: bool
         IsOneTimeInitializer: bool
@@ -1017,7 +1019,21 @@ let private parameterMetadataIdentity denv (var: Val) =
                 argumentIdentity result
             ]
 
-let private bindingMetadataIdentity denv (var: Val) =
+/// True for an attribute that the compiler reads, so that an edit of it changes more than a
+/// CustomAttribute row: FSharp.Core attributes such as CompiledName, ReflectedDefinition or
+/// EntryPoint, the attributes that change callers, and the pseudo-attributes that become flags.
+let private isCompilerReadAttribute (Attrib(typeRef, _, _, _, _, _, _)) =
+    let name = compiledTyconName typeRef
+
+    name.StartsWith("Microsoft.FSharp.", StringComparison.Ordinal)
+    || name.StartsWith("System.Runtime.InteropServices.", StringComparison.Ordinal)
+    || name.StartsWith("System.Security.", StringComparison.Ordinal)
+    || name = "System.Diagnostics.ConditionalAttribute"
+    || name = "System.Runtime.CompilerServices.ExtensionAttribute"
+    || name = "System.Runtime.CompilerServices.MethodImplAttribute"
+    || name = "System.Runtime.CompilerServices.SpecialNameAttribute"
+
+let private bindingMetadataIdentity denv (var: Val) (attributes: Attribs) =
     let memberFlags =
         match var.MemberInfo with
         | None -> "none"
@@ -1050,7 +1066,7 @@ let private bindingMetadataIdentity denv (var: Val) =
             string var.IsExtensionMember
             string var.IsCompiledAsTopLevel
             var.LiteralValue |> Option.map constDigest |> Option.defaultValue "none"
-            var.Attribs |> Seq.map (attribIdentity denv) |> identityNode "attributes"
+            attributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
             parameterMetadataIdentity denv var
             typarMetadataIdentity denv methodTypars
         ]
@@ -1151,6 +1167,21 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
     let genericArity = tryGetMethodGenericArity var
     let bodyIdentity = exprIdentity denv expr
 
+    let isOneTimeInitializer =
+        IsCompiledAsStaticProperty g var || var.IsClassConstructor
+
+    // The attributes of a method are its own CustomAttribute rows. A property or event puts them on
+    // its own row, and a module value is a property.
+    let isMethod =
+        not isOneTimeInitializer
+        && (memberKind.IsNone || memberKind = ValueSome SymbolMemberKind.Method)
+
+    let rowAttributes, readAttributes =
+        if isMethod then
+            var.Attribs |> List.partition (isCompilerReadAttribute >> not)
+        else
+            [], var.Attribs
+
     {
         Symbol =
             symbolId
@@ -1170,12 +1201,13 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
             identityNode
                 "binding-metadata"
                 [
-                    bindingMetadataIdentity denv var
+                    bindingMetadataIdentity denv var readAttributes
                     tryExtensionReceiverName var expr |> ValueOption.defaultValue "none"
                 ]
         BodyIdentity = bodyIdentity
         IsSynthesized = var.IsCompilerGenerated
-        IsOneTimeInitializer = IsCompiledAsStaticProperty g var || var.IsClassConstructor
+        AttributesText = rowAttributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
+        IsOneTimeInitializer = isOneTimeInitializer
         IsModuleValue = IsCompiledAsStaticProperty g var
         ContainingEntity = containingEntity
     }
@@ -1245,7 +1277,7 @@ and private snapshotTycon denv path (tycon: Tycon) =
                     memberRef.CompiledName None
                     tyToString denv memberRef.Type
                     typarConstraintsDigest denv memberRef.Typars
-                    bindingMetadataIdentity denv memberRef.Deref
+                    bindingMetadataIdentity denv memberRef.Deref memberRef.Attribs
                 ])
         |> Seq.sort
         |> identityNode "slots"
@@ -1459,7 +1491,10 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Kind = RudeEditKind.InlineChange
                 Message = "Inline annotation changed."
             }
-    elif baseline.BodyIdentity = updated.BodyIdentity then
+    elif
+        baseline.BodyIdentity = updated.BodyIdentity
+        && baseline.AttributesText = updated.AttributesText
+    then
         Choice1Of2 ValueNone
     elif baseline.IsOneTimeInitializer then
         Choice2Of2
@@ -1469,7 +1504,8 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Message = "An initializer that already ran cannot be reapplied."
             }
     else
-        // Exact identities detect body changes. Only accepted body edits need hashes.
+        // An edit of the body or of the plain attributes of a method updates the method, and the
+        // emitter writes its attribute rows. Only accepted edits need hashes.
         let baselineHash = stableHash baseline.BodyIdentity
         let updatedHash = stableHash updated.BodyIdentity
         Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))

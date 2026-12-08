@@ -599,6 +599,44 @@ let ``An added DefaultValue field applies without a method update and a later ed
     Assert.Equal(9, read ())
 #endif
 
+// The attribute line stays empty in the baseline, so the method does not move.
+let private describedSource (attribute: string) =
+    $"\nmodule Sample.Described\n\n{attribute}\nlet existing () = 1\n"
+
+let private described (text: string) =
+    describedSource $"[<System.ComponentModel.Description(\"{text}\")>]"
+
+[<FactForNETCOREAPP>]
+let ``An attribute edit of an existing method waits for its capability and then applies in each generation`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AttributeEdit", describedSource "")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let existing = assembly.GetType("Sample.Described").GetMethod("existing")
+
+    let descriptions () =
+        existing.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.map (fun attribute -> (attribute :?> System.ComponentModel.DescriptionAttribute).Description)
+        |> Array.toList
+
+    project.Edit(session, described "a") |> expectCapabilityRefusal "ChangeCustomAttributes"
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "ChangeCustomAttributes" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+    Assert.Equal<string list>([ "a" ], descriptions ())
+
+    // The next generations change the argument and then remove the attribute.
+    for source, expected in [ described "b", [ "b" ]; describedSource "", [] ] do
+        apply assembly (project.Edit(session, source) |> expectDelta)
+        session.Commit()
+        Assert.Equal<string list>(expected, descriptions ())
+        Assert.Equal(1, existing.Invoke(null, [||]) :?> int)
+#endif
+
 let private scalerSource (defaultFactor: int) (body: string) =
     $"\nnamespace Sample\n\nopen System.Runtime.InteropServices\n\ntype Scaler =\n    static member Scale([<Optional; DefaultParameterValue({defaultFactor})>] factor: int) = {body}\n"
 
