@@ -52,22 +52,6 @@ let private emitted baseline image edit =
     | Ok ValueNone -> failwith "The request produced no delta."
     | Result.Error(refusal: BodyEditRefusal) -> failwith refusal.Message
 
-/// The EncLog of the emitted metadata bytes as (table, row, operation), and the EncMap as (table, row).
-let private encTables (delta: IlxDelta) =
-    withDeltaReader delta.Metadata (fun reader ->
-        let decode (handle: EntityHandle) =
-            let token = MetadataTokens.GetToken handle
-            token >>> 24, token &&& 0x00FFFFFF
-
-        let log =
-            reader.GetEditAndContinueLogEntries()
-            |> Seq.map (fun entry ->
-                let table, row = decode entry.Handle
-                table, row, int entry.Operation)
-            |> Seq.toArray
-
-        log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
-
 let private update (table: TableName) row = table.Index, row, 0
 
 let private add (table: TableName) row (operation: EditAndContinueOperation) = table.Index, row, int operation
@@ -836,21 +820,6 @@ let ``Added property and event generations validate with mdv`` () =
         Assert.Contains(name, dump)
 
 #if NETCOREAPP
-/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
-/// agent does with the handlers that System.Private.CoreLib names.
-let private applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
-    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
-
-    let updatedTypes =
-        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
-
-    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
-        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
-
-        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
-        | null -> ()
-        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
-
 [<FactForNETCOREAPP>]
 let ``Added properties and events apply through the runtime for two generations`` () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")

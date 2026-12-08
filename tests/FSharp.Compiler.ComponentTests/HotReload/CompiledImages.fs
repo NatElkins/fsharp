@@ -7,10 +7,13 @@ module internal HotReload.CompiledImages
 open System
 open System.Collections.Immutable
 open System.IO
+open System.Reflection
 open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
 
 open FSharp.Compiler
+open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Test
 open FSharp.Test.Compiler
 
@@ -71,3 +74,36 @@ let fieldKey (image: Image) (name: string) =
                 reader.FieldDefinitions |> Seq.map (fun handle -> reader.GetString(reader.GetFieldDefinition(handle).Name))
 
             failwith $"""The image has no single field '{name}': {String.Join(", ", names)}""")
+
+/// The EncLog of the emitted metadata bytes as (table, row, operation), and the EncMap as (table, row).
+let encTables (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        let decode (handle: EntityHandle) =
+            let token = MetadataTokens.GetToken handle
+            token >>> 24, token &&& 0x00FFFFFF
+
+        let log =
+            reader.GetEditAndContinueLogEntries()
+            |> Seq.map (fun entry ->
+                let table, row = decode entry.Handle
+                table, row, int entry.Operation)
+            |> Seq.toArray
+
+        log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
+
+#if NETCOREAPP
+/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
+/// agent does with the handlers that System.Private.CoreLib names.
+let applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+
+    let updatedTypes =
+        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
+
+    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
+        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
+
+        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
+        | null -> ()
+        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
+#endif

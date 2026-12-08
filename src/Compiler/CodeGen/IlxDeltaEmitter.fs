@@ -21,6 +21,7 @@ open FSharp.Compiler.CodeGen
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReloadMetadataIdentity
 open FSharp.Compiler.IlxDeltaAddedDefinitions
+open FSharp.Compiler.IlxDeltaMethodMetadata
 
 [<RequireQualifiedAccess>]
 type BodyEditRefusal =
@@ -901,6 +902,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     let checkedTypes = HashSet<TypeDefinitionHandle>()
     let userStrings = Dictionary<int, int * string>()
     let definitions = Dictionary<int, int>()
+    let renamedParameterRows = ResizeArray<ParameterDefinitionRowInfo>()
 
     let originalRow (table: TableName) definition token =
         let row = rowOf token
@@ -1085,9 +1087,6 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         checkSignature references.Signature name (originalReader.GetBlobBytes originalDef.Signature) freshDef.Signature
 
-        if parameterShape originalReader originalDef <> parameterShape freshReader freshDef then
-            changed "its parameters"
-
         if
             genericParameterShape originalReader originalDef
             <> genericParameterShape freshReader freshDef
@@ -1120,6 +1119,10 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                         originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
 
                     checkMetadata name originalDef freshDef
+
+                    match renamedParameters baseline.Chain.ParameterNames originalReader originalDef freshReader freshDef key with
+                    | ValueSome rows -> renamedParameterRows.AddRange rows
+                    | ValueNone -> refuse (BodyEditRefusal.MetadataChanged(name, "its parameters"))
 
                     row,
                     ({
@@ -1284,7 +1287,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 methodImplRows
                 additions.ConstantRows
                 methodRows
-                additions.ParameterRows
+                [ yield! additions.ParameterRows; yield! renamedParameterRows ]
                 fieldRows
                 references.TypeRefRows
                 references.MemberRefRows
@@ -1326,6 +1329,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let nextChain =
             { chain with
+                ParameterNames =
+                    (chain.ParameterNames, renamedParameterRows)
+                    ||> Seq.fold (fun names row -> Map.add row.RowId (Option.defaultValue "" row.Name) names)
                 Ordinal = chain.Ordinal + 1
                 EncId = encId
                 TableEntriesAdded = Array.map2 (+) chain.TableEntriesAdded added
@@ -1359,6 +1365,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     EditAndContinueCapability.Baseline
                     if methods |> List.exists (fun (method, _) -> method.IsGenericContext) then
                         EditAndContinueCapability.GenericUpdateMethod
+                    if renamedParameterRows.Count > 0 then
+                        EditAndContinueCapability.UpdateParameters
                     yield! additions.RequiredCapabilities
                 ]
             GenerationId = encId
