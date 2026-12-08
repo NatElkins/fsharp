@@ -152,6 +152,8 @@ type FSharpHotReloadDelta =
         UserStringUpdates: struct (int * int * string) list
         GenerationId: Guid
         BaseGenerationId: Guid
+        SequencePointUpdates: FSharpSequencePointUpdates list
+        ActiveStatementUpdates: FSharpActiveStatementRemapResult list
     }
 
 module internal FSharpHotReloadPublicMapping =
@@ -175,22 +177,39 @@ module internal FSharpHotReloadPublicMapping =
                     CodeLength = info.CodeLength
                 })
 
-        let delta = update.Delta
-
-        {
-            Metadata = Array.copy delta.Metadata
-            IL = Array.copy delta.IL
-            Pdb = delta.Pdb |> Option.map Array.copy
-            UpdatedTypes = delta.UpdatedTypeTokens
-            UpdatedMethods = delta.UpdatedMethodTokens
-            RequiredCapabilities = delta.RequiredCapabilities |> List.map _.Name
-            AddedOrChangedMethods = methods
-            UserStringUpdates =
-                delta.UserStringUpdates
-                |> List.map (fun (fresh, token, literal) -> struct (fresh, token, literal))
-            GenerationId = delta.GenerationId
-            BaseGenerationId = delta.BaseGenerationId
-        }
+        match update.Delta with
+        | ValueSome delta ->
+            {
+                Metadata = Array.copy delta.Metadata
+                IL = Array.copy delta.IL
+                Pdb = delta.Pdb |> Option.map Array.copy
+                UpdatedTypes = delta.UpdatedTypeTokens
+                UpdatedMethods = delta.UpdatedMethodTokens
+                RequiredCapabilities = delta.RequiredCapabilities |> List.map _.Name
+                AddedOrChangedMethods = methods
+                UserStringUpdates =
+                    delta.UserStringUpdates
+                    |> List.map (fun (fresh, token, literal) -> struct (fresh, token, literal))
+                GenerationId = delta.GenerationId
+                BaseGenerationId = delta.BaseGenerationId
+                SequencePointUpdates = update.SequencePointUpdates
+                ActiveStatementUpdates = update.ActiveStatementUpdates
+            }
+        | ValueNone ->
+            {
+                Metadata = [||]
+                IL = [||]
+                Pdb = None
+                UpdatedTypes = []
+                UpdatedMethods = []
+                RequiredCapabilities = []
+                AddedOrChangedMethods = methods
+                UserStringUpdates = []
+                GenerationId = Guid.Empty
+                BaseGenerationId = Guid.Empty
+                SequencePointUpdates = update.SequencePointUpdates
+                ActiveStatementUpdates = update.ActiveStatementUpdates
+            }
 
 /// <summary>
 /// A hot reload (Edit and Continue) session, the F# analogue of Roslyn's <c>DebuggingSession</c>.
@@ -454,6 +473,14 @@ type FSharpHotReloadSession
         ensureNotDisposed ()
         store.SetCapabilities(EditAndContinueCapabilities.Parse capabilities)
 
+    /// <summary>
+    /// Replaces the session-wide active statements that the next emit remaps. Pass an empty
+    /// sequence to clear them. The host reports the break state before it emits.
+    /// </summary>
+    member _.SetActiveStatements(activeStatements: FSharpManagedActiveStatementDebugInfo seq) =
+        ensureNotDisposed ()
+        store.SetActiveStatements(List.ofSeq activeStatements)
+
     /// <summary>Identifiers of the projects the session tracks.</summary>
     member _.ProjectIdentifiers =
         ensureNotDisposed ()
@@ -462,7 +489,7 @@ type FSharpHotReloadSession
         |> List.map (fun (HotReloadProjectKey.Project(projectFileName, outputFileName)) ->
             ProjectSnapshot.FSharpProjectIdentifier(projectFileName, outputFileName))
 
-    /// The state of a project joined with the session-wide capabilities.
+    /// The state of a project joined with the session-wide capabilities and active statements.
     member internal _.TryGetProjectView(projectSnapshot: FSharpProjectSnapshot) =
         store.TryGetSession(projectKeyOfSnapshot projectSnapshot)
 

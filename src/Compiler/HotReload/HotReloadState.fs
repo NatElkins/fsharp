@@ -1,5 +1,6 @@
 module internal FSharp.Compiler.HotReloadState
 
+open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReload.SequencePoints
 open FSharp.Compiler.HotReload.TrackedInputs
@@ -37,7 +38,8 @@ type HotReloadProjectGeneration =
 
 /// <summary>
 /// One project of a session, the F# analogue of a Roslyn project baseline. A pending generation
-/// is an update the host has not yet applied or rejected.
+/// is an update the host has not yet applied or rejected. A debugger line update keeps the
+/// committed baseline, so it consumes no generation.
 /// </summary>
 type HotReloadProjectState =
     {
@@ -45,23 +47,26 @@ type HotReloadProjectState =
         Pending: HotReloadProjectGeneration option
     }
 
-/// A project's state joined with the session-wide runtime capabilities.
+/// A project's state joined with the session-wide runtime capabilities and active statements.
 type HotReloadSession =
     {
         Project: HotReloadProjectState
         Capabilities: EditAndContinueCapabilities
+        /// The debugger's active statements in this project's module.
+        ActiveStatements: FSharpManagedActiveStatementDebugInfo list
     }
 
 /// <summary>
-/// Per-session storage: the state of each project plus the session-wide runtime capabilities.
-/// Commit and discard act on every pending project update together, like Roslyn's solution-wide
-/// <c>CommitSolutionUpdate</c>.
+/// Per-session storage: the state of each project plus the session-wide runtime capabilities and
+/// active statements. Commit and discard act on every pending project update together, like
+/// Roslyn's solution-wide <c>CommitSolutionUpdate</c>.
 /// </summary>
 type internal HotReloadSessionStore() =
 
     let gate = obj ()
     let mutable projects: Map<HotReloadProjectKey, HotReloadProjectState> = Map.empty
     let mutable capabilities = EditAndContinueCapabilities.BaselineOnly
+    let mutable activeStatements: FSharpManagedActiveStatementDebugInfo list = []
 
     /// Adds a project, or recaptures one the session already holds. Other projects keep their state.
     member _.AddProject(key, generation: HotReloadProjectGeneration) =
@@ -84,15 +89,23 @@ type internal HotReloadSessionStore() =
         lock gate (fun () ->
             match Map.tryFind key projects with
             | Some project ->
+                let moduleId = project.Committed.Baseline.ModuleId
+
                 ValueSome
                     {
                         Project = project
                         Capabilities = capabilities
+                        ActiveStatements =
+                            activeStatements
+                            |> List.filter (fun statement -> statement.ActiveInstruction.Method.ModuleId = moduleId)
                     }
             | None -> ValueNone)
 
     member _.SetCapabilities value =
         lock gate (fun () -> capabilities <- value)
+
+    member _.SetActiveStatements value =
+        lock gate (fun () -> activeStatements <- value)
 
     /// Stages an update computed from the committed generation basedOn. Fails when the project
     /// already holds a pending update, or its committed generation changed since.

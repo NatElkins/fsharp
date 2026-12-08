@@ -60,7 +60,7 @@ type public FSharpChecker =
 
     /// <summary>
     /// Creates an independent hot reload session, the F# analogue of Roslyn's <c>DebuggingSession</c>.
-    /// The session stores per-project committed baselines and generation chains, with session-wide capabilities.
+    /// The session stores per-project committed baselines and generation chains, with session-wide capabilities and active statements.
     /// The session is independent of all other sessions.
     /// The checker requires <c>keepAssemblyContents = true</c>.
     /// Disposal ends the session.
