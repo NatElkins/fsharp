@@ -1264,45 +1264,57 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     : MethodDefinitionRowInfo),
                     ValueSome originalCode
 
-        if freshDef.RelativeVirtualAddress = 0 then
-            refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
-
-        let body = fresh.GetMethodBody freshDef.RelativeVirtualAddress
         let uses = HashSet<TypeDefinitionHandle>()
 
-        let remapEntity freshToken =
-            definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
-            references.Entity freshToken
+        // AddedDefinitions admits an added method without a body only when it is abstract or the
+        // runtime implements it. Its row has no code.
+        let update, localSignature, code =
+            if freshDef.RelativeVirtualAddress = 0 then
+                if not definition.IsAdded then
+                    refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
 
-        let il =
-            rewriteInstructions name remapUserString remapEntity (nonNull (body.GetILBytes()))
-
-        let localSignatureBlob =
-            if body.LocalSignature.IsNil then
+                {
+                    MethodToken = tokenOf TableNames.Method row
+                    LocalSignatureToken = 0
+                    CodeOffset = 0
+                    CodeLength = 0
+                },
+                0,
                 [||]
             else
-                freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
-                |> references.Signature
+                let body = fresh.GetMethodBody freshDef.RelativeVirtualAddress
 
-        let localSignature =
-            if body.LocalSignature.IsNil then
-                0
-            else
-                builder.AddStandaloneSignature localSignatureBlob
+                let remapEntity freshToken =
+                    definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
+                    references.Entity freshToken
 
-        let update =
-            builder.AddMethodBody(
-                tokenOf TableNames.Method row,
+                let il =
+                    rewriteInstructions name remapUserString remapEntity (nonNull (body.GetILBytes()))
+
+                let localSignatureBlob =
+                    if body.LocalSignature.IsNil then
+                        [||]
+                    else
+                        freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
+                        |> references.Signature
+
+                let localSignature =
+                    if body.LocalSignature.IsNil then
+                        0
+                    else
+                        builder.AddStandaloneSignature localSignatureBlob
+
+                builder.AddMethodBody(
+                    tokenOf TableNames.Method row,
+                    localSignature,
+                    il,
+                    body.MaxStack,
+                    body.LocalVariablesInitialized,
+                    convertExceptionRegions body.ExceptionRegions,
+                    references.Entity
+                ),
                 localSignature,
-                il,
-                body.MaxStack,
-                body.LocalVariablesInitialized,
-                convertExceptionRegions body.ExceptionRegions,
-                references.Entity
-            )
-
-        let code =
-            methodCode name freshReader references.Entity references.Signature body localSignatureBlob
+                methodCode name freshReader references.Entity references.Signature body localSignatureBlob
 
         let changed =
             match baseline.Chain.ChangedCode.TryFind(tokenOf TableNames.Method row), heldCode with
@@ -1428,7 +1440,10 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     MethodKey = method.Key
                     MethodToken = tokenOf TableNames.Method method.Row
                     MethodHandle = MethodDefHandle method.Row
-                    Body = bodiesByToken[tokenOf TableNames.Method method.Row]
+                    Body =
+                        match bodiesByToken.TryGetValue(tokenOf TableNames.Method method.Row) with
+                        | true, body -> body
+                        | _ -> method.Body
                 }
                 : MethodMetadataUpdate))
 

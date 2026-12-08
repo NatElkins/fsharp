@@ -291,9 +291,9 @@ let updatedAddedMethodRow
 /// members, and a property or event with its accessors: the edit declares the accessor methods, and
 /// the property or event must be new to its type. The constructor refuses an addition that needs
 /// rows this module does not write: a generic or compiler-generated type, a type with an explicit
-/// layout, an abstract method, static data, a parameter or generic parameter with metadata, or an
-/// instance field of a value type that the running module holds. A literal field gets its Constant
-/// row.
+/// layout, a method without a body outside an added type, static data, a parameter or generic
+/// parameter with metadata, or an instance field of a value type that the running module holds. A
+/// literal field gets its Constant row.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
@@ -438,7 +438,17 @@ type AddedDefinitions
                         )
                     )
 
-            if methodDef.RelativeVirtualAddress = 0 then
+            // An interface or abstract class declares abstract methods, and a delegate type has
+            // methods that the runtime implements. A type that the running module holds cannot
+            // take either kind.
+            let hasNoBody =
+                methodDef.Attributes.HasFlag MethodAttributes.Abstract
+                || methodDef.ImplAttributes &&& MethodImplAttributes.CodeTypeMask = MethodImplAttributes.Runtime
+
+            if
+                methodDef.RelativeVirtualAddress = 0
+                && not (hasNoBody && typeRows.ContainsKey(methodDef.GetDeclaringType()))
+            then
                 refuse (AdditionRefusal.Unsupported(name, "the method without an IL body"))
 
             checkParameters name methodDef
