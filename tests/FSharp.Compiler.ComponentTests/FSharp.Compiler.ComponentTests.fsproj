@@ -510,6 +510,7 @@
     <Compile Include="HotReload\AddedDefinitionDeltaTests.fs" />
     <Compile Include="HotReload\MethodMetadataDeltaTests.fs" />
     <Compile Include="HotReload\SessionRuntimeTests.fs" />
+    <Compile Include="HotReload\HotReloadCompileTests.fs" />
     <Compile Include="CompilerService\LruCache.fs" />
     <Compile Include="CompilerService\AsyncMemoize.fs" />
     <Compile Include="CompilerService\FSharpWorkspace.fs" />
