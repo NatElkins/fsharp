@@ -402,6 +402,30 @@ let private expectCapabilityRefusal (capability: string) (result: Result<FSharpH
 let private moduleValueSource (declaration: string) (readBody: string) =
     $"\nmodule Sample.Counter\n\n{declaration}\nlet read () = {readBody}\n"
 
+#if NETCOREAPP
+/// The HasCustomAttribute coded index of each attribute row of a delta, in row order.
+let private attributeParents (delta: FSharpHotReloadDelta) =
+    use provider =
+        MetadataReaderProvider.FromMetadataImage(System.Collections.Immutable.ImmutableArray.CreateRange delta.Metadata)
+
+    let reader = provider.GetMetadataReader()
+
+    let tag (kind: HandleKind) =
+        match kind with
+        | HandleKind.MethodDefinition -> 0
+        | HandleKind.FieldDefinition -> 1
+        | HandleKind.TypeDefinition -> 3
+        | HandleKind.Parameter -> 4
+        | HandleKind.PropertyDefinition -> 9
+        | other -> failwith $"Unexpected attribute parent {other}"
+
+    [
+        for handle in reader.CustomAttributes do
+            let parent = reader.GetCustomAttribute(handle).Parent
+            (Ecma335.MetadataTokens.GetRowNumber parent <<< 5) ||| tag parent.Kind
+    ]
+#endif
+
 [<FactForNETCOREAPP>]
 let ``An added module value waits for the static field capability and then reads and writes its field`` () =
 #if NETCOREAPP
@@ -415,14 +439,20 @@ let ``An added module value waits for the static field capability and then reads
     let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
     Assert.Equal(0, read ())
 
-    let added = moduleValueSource "let mutable total = 41" "0"
-    project.Edit(session, added) |> expectCapabilityRefusal "AddStaticFieldToExistingType"
+    let total = "[<System.ComponentModel.Description(\"running total\")>]\nlet mutable total = 41"
+    project.Edit(session, moduleValueSource total "0") |> expectCapabilityRefusal "AddStaticFieldToExistingType"
 
     // Had the refused emit staged the value, this commit would hide it from the retry.
     session.Commit()
     session.UpdateCapabilities([ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ])
     let delta = session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta
     Assert.Contains("AddStaticFieldToExistingType", delta.RequiredCapabilities)
+
+    // The property, its accessors and the field get attribute rows, which the delta adds in the
+    // order of their parents, as a sorted table needs.
+    let parents = attributeParents delta
+    Assert.True(parents.Length > 1, $"Expected several attribute rows, got %A{parents}")
+    Assert.Equal<int list>(List.sort parents, parents)
     apply assembly delta
     session.Commit()
 
@@ -432,15 +462,43 @@ let ``An added module value waits for the static field capability and then reads
     property.SetValue(null, 7)
     Assert.Equal(7, property.GetValue(null) :?> int)
 
+    let description =
+        property.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.exactlyOne
+        :?> System.ComponentModel.DescriptionAttribute
+
+    Assert.Equal("running total", description.Description)
+
     // A later body edit reads the field that the delta added, and the field keeps its state.
-    apply assembly (project.Edit(session, moduleValueSource "let mutable total = 41" "total + 1") |> expectDelta)
+    apply assembly (project.Edit(session, moduleValueSource total "total + 1") |> expectDelta)
     session.Commit()
     Assert.Equal(8, read ())
 
     // The file's initializer has run now, so it would not run the initializer of a second value.
-    let second = moduleValueSource "let mutable total = 41\nlet mutable extra = 7" "total + extra"
+    let second = moduleValueSource $"{total}\nlet mutable extra = 7" "total + extra"
     Assert.Contains("cannot be reapplied", project.Edit(session, second) |> expectRestart)
     Assert.Equal(8, read ())
+#endif
+
+[<FactForNETCOREAPP>]
+let ``An added module puts its value on the startup class and the value updates through the runtime`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource "" "0")
+    project.Build()
+
+    use session =
+        startSessionWith checker project [ "Baseline"; "NewTypeDefinition"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+
+    let assembly = project.LoadRunningCopy()
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    let tools = "module Tools =\n    let mutable counter = 5"
+
+    for body, expected in [ "Tools.counter", 5; "Tools.counter * 2", 10 ] do
+        apply assembly (project.Edit(session, moduleValueSource tools body) |> expectDelta)
+        session.Commit()
+        Assert.Equal(expected, read ())
 #endif
 
 let private counterClassSource (field: string) (snapshotBody: string) =
@@ -480,6 +538,37 @@ let ``An added instance field waits for its capability and runs its initializer 
     session.Commit()
     Assert.Equal(6, snapshot created)
     Assert.Equal(1, snapshot existing)
+#endif
+
+[<FactForNETCOREAPP>]
+let ``An added auto property applies with its backing field and the attribute of its property`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedAutoProperty", counterClassSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddInstanceFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let counterType = assembly.GetType("Sample.Fields+Counter")
+
+    let property =
+        "    [<System.ComponentModel.Description(\"count\")>]\n    member val Count = 3 with get, set"
+
+    apply assembly (project.Edit(session, counterClassSource property "-1") |> expectDelta)
+    session.Commit()
+
+    let count = counterType.GetProperty("Count")
+    let created = Activator.CreateInstance counterType
+    Assert.Equal(3, count.GetValue(created) :?> int)
+    count.SetValue(created, 8)
+    Assert.Equal(8, count.GetValue(created) :?> int)
+
+    let description =
+        count.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.exactlyOne
+        :?> System.ComponentModel.DescriptionAttribute
+
+    Assert.Equal("count", description.Description)
 #endif
 
 let private holderSource (field: string) (readBody: string) =

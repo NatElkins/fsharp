@@ -429,7 +429,8 @@ let emit
     let addedEntities, addedMembers = added |> List.partition isAddedEntity
     let addedFields, addedValues = addedMembers |> List.partition isAddedField
 
-    // An added type comes with its members.
+    // An added type comes with its members. A module value of an added module still resolves,
+    // because its field and the initializer that sets it are on the startup class of its file.
     let addedEntityStamps =
         addedEntities
         |> List.choose (fun edit -> edit.Symbol |> Option.map _.Stamp)
@@ -439,9 +440,11 @@ let emit
         addedValues
         |> List.filter (fun edit ->
             edit.Symbol
-            |> Option.bind (fun symbol -> valsByStamp.TryFind symbol.Stamp)
-            |> Option.bind declaringEntityStamp
-            |> Option.forall (addedEntityStamps.Contains >> not))
+            |> Option.forall (fun symbol ->
+                (shapeOf symbol.Stamp).IsModuleValue
+                || valsByStamp.TryFind symbol.Stamp
+                   |> Option.bind declaringEntityStamp
+                   |> Option.forall (addedEntityStamps.Contains >> not)))
 
     match session.Project.Pending, rudeEdits with
     | Some _, _ -> refuse [ RudeEditDiagnostics.unsupported PendingUpdateMessage ]
@@ -507,12 +510,26 @@ let emit
                         ]
                         |> List.distinct
 
+                    let outsideAddedTypes (declaringType: string) =
+                        addedTypes
+                        |> List.forall (fun name ->
+                            declaringType <> name
+                            && not (declaringType.StartsWith(name + ".", StringComparison.Ordinal)))
+
                     let additions =
                         {
                             Types = addedTypes
                             GeneratedTypes = evidence.GeneratedTypes
-                            Methods = addedValues.Methods
-                            Fields = [ yield! addedValues.Fields; yield! addedFields ]
+                            Methods =
+                                addedValues.Methods
+                                |> List.filter (fun key -> outsideAddedTypes key.DeclaringType)
+                            Fields =
+                                [
+                                    yield!
+                                        addedValues.Fields
+                                        |> List.filter (fun key -> outsideAddedTypes key.DeclaringType)
+                                    yield! addedFields
+                                ]
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb
