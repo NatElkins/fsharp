@@ -6,11 +6,13 @@ module internal HotReload.CompiledImages
 
 open System
 open System.Collections.Immutable
+open System.Diagnostics
 open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
+open Xunit
 
 open FSharp.Compiler
 open FSharp.Compiler.IlxDeltaEmitter
@@ -90,6 +92,49 @@ let encTables (delta: IlxDelta) =
             |> Seq.toArray
 
         log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
+
+/// The mdv dump of the original image and its deltas. Skips the test when mdv is not on PATH.
+let mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
+    let directory = TestFramework.createTemporaryDirectory ()
+    let assemblyPath = Path.Combine(directory.FullName, $"{assemblyName}.dll")
+    File.WriteAllBytes(assemblyPath, original.Assembly)
+
+    let generationArguments =
+        deltas
+        |> List.mapi (fun index delta ->
+            let metadataPath = Path.Combine(directory.FullName, $"{index + 1}.meta")
+            let ilPath = Path.Combine(directory.FullName, $"{index + 1}.il")
+            File.WriteAllBytes(metadataPath, delta.Metadata)
+            File.WriteAllBytes(ilPath, delta.IL)
+            $"\"/g:{metadataPath};{ilPath}\"")
+        |> String.concat " "
+
+    let startInfo =
+        ProcessStartInfo("mdv", $"\"{assemblyPath}\" {generationArguments} /stats+ /md+ /il+", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+
+    // The test host uses the repository SDK, which can be newer than the global tool's target.
+    startInfo.EnvironmentVariables["DOTNET_ROLL_FORWARD"] <- "LatestMajor"
+
+    let mdv =
+        try
+            ValueSome(Process.Start startInfo)
+        with :? ComponentModel.Win32Exception ->
+            ValueNone
+
+    match mdv with
+    | ValueNone ->
+        // Assert.Skip throws, so no test reads this dump.
+        Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+        ""
+    | ValueSome mdv ->
+        use mdv = mdv
+        let stdout = mdv.StandardOutput.ReadToEndAsync()
+        let stderr = mdv.StandardError.ReadToEndAsync()
+        mdv.WaitForExit()
+        let dump = stdout.Result
+        Assert.True(mdv.ExitCode = 0 && String.IsNullOrWhiteSpace stderr.Result, $"mdv failed: {stderr.Result}\n{dump}")
+        Assert.DoesNotContain("<bad metadata>", dump)
+        dump
 
 #if NETCOREAPP
 /// Applies the delta, then clears the reflection caches of the updated types, as the hot reload

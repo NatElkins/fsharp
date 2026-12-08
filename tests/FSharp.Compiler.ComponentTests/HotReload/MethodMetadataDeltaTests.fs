@@ -106,6 +106,37 @@ let ``A renamed parameter updates its Param row in place in each generation`` ()
     Assert.DoesNotContain(fst (encTables unchanged), fun (table, _, _) -> table = TableNames.Param.Index)
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], unchanged.RequiredCapabilities)
 
+/// An extension member compiles to a static method whose first parameter is the receiver.
+let private extensionSource (receiver: string) (increment: int) =
+    $"""
+namespace Sample
+
+type C() = class end
+
+module Extensions =
+    type C with
+        member {receiver}.M(x: int) = x + {increment}
+"""
+
+let private emitReceiverRename assemblyName =
+    let original = compileImage assemblyName (extensionSource "this" 1)
+    let fresh = compileImage assemblyName (extensionSource "that" 2)
+    original, emitBodies (baselineOf original) fresh [ "C.M" ] |> emitted
+
+[<Fact>]
+let ``A renamed extension receiver updates its Param row`` () =
+    let original, delta = emitReceiverRename "ReceiverRename"
+
+    let receiverRow =
+        withImageReader original.Assembly (fun reader ->
+            let methodDef = reader.GetMethodDefinition(findMethod reader "C.M")
+            MetadataTokens.GetRowNumber(ParameterHandle.op_Implicit (Seq.head (methodDef.GetParameters())): EntityHandle))
+
+    let log, _ = encTables delta
+    Assert.Contains(paramUpdate receiverRow, log)
+    Assert.Equal(1, log |> Array.filter (fun (table, _, _) -> table = TableNames.Param.Index) |> Array.length)
+    Assert.Contains(EditAndContinueCapability.UpdateParameters, delta.RequiredCapabilities)
+
 [<Fact>]
 let ``A parameter whose flags change is refused`` () =
     let source (attribute: string) =
@@ -274,6 +305,16 @@ let ``A changed parameter default is refused and a retry that keeps it applies``
         retry.RequiredCapabilities
     )
 
+[<Fact>]
+let ``Attribute and parameter rename generations validate with mdv`` () =
+    let edits = emitAttributeEdits "AttributeEditMdv"
+    let attributes = mdvDump "AttributeEditMdv" edits.Original [ edits.First; edits.Second; edits.Third ]
+    Assert.Contains("Description", attributes)
+
+    let renames = emitRenames "ParameterRenameMdv"
+    let names = mdvDump "ParameterRenameMdv" renames.Original [ renames.First; renames.Second ]
+    Assert.Contains("value", names)
+
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A retry that keeps the parameter default applies through the runtime`` () =
@@ -307,6 +348,20 @@ let ``An attribute added, changed and removed applies through the runtime`` () =
         applyWithHandlers assembly delta
         Assert.Equal<string list>(expected, descriptions ())
         Assert.Equal(42, sample.GetMethod("getValue").Invoke(null, [||]) :?> int)
+
+[<FactForNETCOREAPP>]
+let ``A renamed extension receiver applies through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, delta = emitReceiverRename "ReceiverRenameRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let receiver = Activator.CreateInstance(assembly.GetType("Sample.C", true))
+    let extensions = assembly.GetType("Sample.Extensions", true)
+    let invoke () = extensions.GetMethod("C.M").Invoke(null, [| receiver; box 41 |]) :?> int
+    Assert.Equal(42, invoke ())
+
+    applyWithHandlers assembly delta
+    Assert.Equal(43, invoke ())
+    Assert.Equal("that", extensions.GetMethod("C.M").GetParameters().[0].Name)
 
 [<FactForNETCOREAPP>]
 let ``A parameter renamed in two generations applies through the runtime`` () =
