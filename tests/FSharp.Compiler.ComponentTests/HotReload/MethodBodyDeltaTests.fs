@@ -360,6 +360,29 @@ let getValue () =
     Assert.Equal(box 42, invoke assembly "getValue")
 #endif
 
+[<Fact>]
+let ``A body edit that uses a new assembly appends its AssemblyRef once and reuses it in the next generation`` () =
+    let shared =
+        CSharp "namespace Shared { public class T { } public class U { } }" |> withName "SharedNew"
+
+    let compile (body: string) =
+        compileImageWith [ shared ] "BodyEditNewAssembly" $"\nmodule Sample\n\nlet getValue () = {body}\n"
+
+    // The baseline references SharedNew but does not use it, so its image has no AssemblyRef for it.
+    let baseline = baselineOf (compile "0")
+    let first = emitted baseline (compile "if isNull (Shared.T()) then 1 else 2") [ "getValue" ]
+
+    let second =
+        emitted first.NextBaseline (compile "if isNull (Shared.U()) then 1 else 2") [ "getValue" ]
+
+    let assemblyRefRows = baseline.Metadata.TableRowCounts[TableNames.AssemblyRef.Index]
+    Assert.Equal<int list>([ assemblyRefRows + 1 ], loggedRows TableNames.AssemblyRef first)
+    Assert.Single(loggedRows TableNames.TypeRef first) |> ignore
+
+    // Shared.U is a new TypeRef whose resolution scope is the AssemblyRef that the first delta added.
+    Assert.Empty(loggedRows TableNames.AssemblyRef second)
+    Assert.Single(loggedRows TableNames.TypeRef second) |> ignore
+
 [<FactForNETCOREAPP>]
 let ``A body edit re-emits the closure classes that the method uses`` () =
 #if NETCOREAPP
