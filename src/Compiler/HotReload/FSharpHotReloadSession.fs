@@ -99,6 +99,11 @@ module internal FSharpHotReloadFileSystem =
         | :? System.Security.SecurityException
         | :? NotSupportedException -> None
 
+    /// A rebuild can replace the DLL before the sibling PDB. Use debug data only from the matching build.
+    let tryReadMatchingPdb assemblyBytes (outputPath: string) =
+        tryReadAllBytes File.ReadAllBytes (Path.ChangeExtension(outputPath, ".pdb"))
+        |> Option.filter (pdbMatchesImage assemblyBytes)
+
 [<System.Flags>]
 [<Experimental("This FCS API is experimental and subject to change.")>]
 type FSharpHotReloadCapability =
@@ -283,9 +288,7 @@ type FSharpHotReloadSession
                     match FSharpHotReloadFileSystem.tryReadAllBytes File.ReadAllBytes outputPath with
                     | None -> return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to read the output assembly '{outputPath}'.")
                     | Some image ->
-                        let pdb =
-                            FSharpHotReloadFileSystem.tryReadAllBytes File.ReadAllBytes (Path.ChangeExtension(outputPath, ".pdb"))
-
+                        let pdb = FSharpHotReloadFileSystem.tryReadMatchingPdb image outputPath
                         let g, files = implementationFiles projectResults
                         return Ok(outputPath, g, files, image, pdb)
         }
@@ -335,6 +338,7 @@ type FSharpHotReloadSession
                     let generation =
                         {
                             Baseline = baseline
+                            SequencePoints = baseline.PortablePdb |> Option.bind (fun _ -> pdb) |> readSequencePoints
                             ImplementationFiles = files
                             Output = observe image trackedInputs
                         }

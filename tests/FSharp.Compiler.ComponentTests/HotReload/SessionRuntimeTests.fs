@@ -162,6 +162,121 @@ let ``Multi-generation user string literals resolve correctly`` () =
     Assert.Equal("Hello from generation 3", getMessage ())
 #endif
 
+[<Fact>]
+let ``Disk-started flag-off session rejects pipeline stage added before existing closures`` () =
+    // A plain build names closures by line and by their order in the file. A stage inserted before
+    // the others renames every later closure, so the running image cannot identify them.
+    let source (firstStage: string) (extraStage: string) =
+        $"""
+module Sample.PipeChain
+
+let transform (input: int list) =
+    input{extraStage}
+    |> List.map (fun r -> {firstStage})
+    |> List.filter (fun r -> r > 0)
+    |> List.map (fun r -> r * 2)
+
+let probe () = List.sum (transform [ 1; 2; 3 ])
+"""
+
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "PipeReject", source "r + 1" "")
+    project.Build()
+    use session = startSession checker project
+
+    let message =
+        project.Edit(session, source "r + 1" "\n    |> List.map (fun r -> r - 1)")
+        |> expectRestart
+
+    Assert.Contains("compiled without hot reload names", message)
+    Assert.Contains("'transform' in 'Sample.PipeChain'", message)
+
+    // The refusal staged nothing: an edit inside an existing stage applies.
+    let delta = project.Edit(session, source "r + 3" "") |> expectDelta
+    Assert.NotEmpty(delta.UpdatedMethods)
+
+/// Handlers whose results show which closure body runs. A `handler2Body` with a new line moves
+/// the closures below it. `probeBody` is the body of the closure in `probe`.
+let private orderedHandlersSource (handler2Body: string) (probeBody: string) =
+    $"""module Sample.Probe
+
+type Handler = int -> string
+
+let handler2 value =
+    {handler2Body}
+
+let endpoints : Handler list =
+    let local prefix value =
+        prefix + string value
+
+    [
+        fun value -> string value
+        local "foo="
+        fun value -> string (value + 1)
+        local "bar="
+    ]
+
+let probe input =
+    endpoints |> List.sumBy (fun endpoint -> {probeBody})
+
+let run () =
+    let e = endpoints
+    String.concat "," [ e.[0] 5; e.[1] 5; e.[2] 5; e.[3] 5 ] + "|" + handler2 1 + "|" + string (probe 7)
+"""
+
+[<FactForNETCOREAPP>]
+let ``A baseline without hot reload names requires a restart when closures move and then applies body edits`` () =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let probeBody = "endpoint input |> String.length"
+    let baselineSource = orderedHandlersSource "string (value + 1)" probeBody
+    let movedSource = orderedHandlersSource "// this line moves the closures below\n    string (value + 2)" probeBody
+    let handlerEditSource = orderedHandlersSource "string (value + 2)" probeBody
+    let closureEditSource = orderedHandlersSource "string (value + 2)" "String.length (endpoint input) + 1"
+
+    let run (assembly: Assembly) =
+        assembly.GetType("Sample.Probe").GetMethod("run").Invoke(null, [||]) :?> string
+
+    // A full build of each source gives the expected result of `run`.
+    let fullBuild (source: string) =
+        let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "NoFlagClosureOrder", source)
+        project.Build()
+        run (project.LoadRunningCopy())
+
+    let expectedBaseline = fullBuild baselineSource
+    let expectedHandlerEdit = fullBuild handlerEditSource
+    let expectedClosureEdit = fullBuild closureEditSource
+    Assert.Equal("5,foo=5,6,bar=5|2|12", expectedBaseline)
+    Assert.Equal("5,foo=5,6,bar=5|3|12", expectedHandlerEdit)
+    Assert.Equal("5,foo=5,6,bar=5|3|16", expectedClosureEdit)
+
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "NoFlagClosureOrder", baselineSource)
+    project.Build()
+    use session = startSession checker project
+    let assembly = project.LoadRunningCopy()
+    Assert.Equal(expectedBaseline, run assembly)
+
+    let applyAndRun (source: string) =
+        let delta = project.Edit(session, source) |> expectDelta
+        apply assembly delta
+        session.Commit()
+        run assembly
+
+    // The new line moves the closures. Their names come from source lines, so the running image
+    // cannot show which closure is which, and the debugger cannot get their new lines: the session
+    // requires a restart.
+    let message = project.Edit(session, movedSource) |> expectRestart
+    Assert.Contains("compiled without hot reload names", message)
+    Assert.Equal(expectedBaseline, run assembly)
+
+    // The session stays usable: an edit that keeps the closure lines applies.
+    Assert.Equal(expectedHandlerEdit, applyAndRun handlerEditSource)
+
+    // An edit inside the closure of `probe` keeps the closure names, so its body updates.
+    Assert.Equal(expectedClosureEdit, applyAndRun closureEditSource)
+#endif
+
 [<Theory>]
 [<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null + {0}")>]
 [<InlineData("let mutable shared: Shared.T = null\nlet getValue () = if isNull shared then {0} else 2")>]

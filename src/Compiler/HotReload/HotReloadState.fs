@@ -1,6 +1,7 @@
 module internal FSharp.Compiler.HotReloadState
 
 open FSharp.Compiler.EditAndContinue
+open FSharp.Compiler.HotReload.SequencePoints
 open FSharp.Compiler.HotReload.TrackedInputs
 open FSharp.Compiler.HotReloadBaseline
 open FSharp.Compiler.TypedTree
@@ -21,12 +22,15 @@ type ObservedOutput =
     }
 
 /// <summary>
-/// What a project's next edit is compared with: the running module's baseline, the typed
-/// implementation files of its source, and the build output that produced them.
+/// What a project's next edit is compared with: the running module's baseline, the sequence points
+/// the debugger holds for it, the typed implementation files of its source, and the build output
+/// that produced them.
 /// </summary>
 type HotReloadProjectGeneration =
     {
         Baseline: FSharpEmitBaseline
+        /// Sequence points of the running module, by MethodDef token.
+        SequencePoints: Map<int, MethodSequencePoints>
         ImplementationFiles: CheckedAssemblyAfterOptimization
         Output: ObservedOutput
     }

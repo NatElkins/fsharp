@@ -5,12 +5,16 @@ open System
 open System.Buffers.Binary
 open System.Collections.Immutable
 open System.Reflection.Metadata
+open System.Reflection.PortableExecutable
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.AbstractIL.ILBinaryReader
+open FSharp.Compiler.CodeGen
 open FSharp.Compiler.HotReload.DeltaBuilder
 open FSharp.Compiler.HotReload.MemberSignatures
+open FSharp.Compiler.HotReload.SequencePoints
+open FSharp.Compiler.HotReloadMetadataIdentity
 open FSharp.Compiler.HotReloadState
 open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Compiler.TcGlobals
@@ -45,6 +49,16 @@ type SessionUpdate =
 let PendingUpdateMessage =
     "A hot reload update is already pending. Commit or discard it before emitting another update."
 
+/// True when the portable PDB was written with the image, so its debug data describes it.
+let pdbMatchesImage (image: byte[]) (pdb: byte[]) =
+    match ILBaselineReader.readCodeViewContentIdFromBytes image, ILBaselineReader.readPortablePdbMetadata pdb with
+    | Some contentId, Some metadata -> metadata.ContentId.AsSpan().SequenceEqual(ReadOnlySpan contentId)
+    | _ -> false
+
+/// The sequence points of a module's methods, by MethodDef token.
+let readSequencePoints (pdb: byte[] option) =
+    pdb |> Option.map decodeMethodSequencePoints |> Option.defaultValue Map.empty
+
 // The typed tree diff does not see assembly and module attributes, and a delta cannot carry them.
 let private moduleLevelAttributes (image: byte[]) =
     let options: ILReaderOptions =
@@ -64,6 +78,98 @@ let private moduleLevelAttributes (image: byte[]) =
         | None -> []
 
     struct (ilModule.CustomAttrs.AsList(), assemblyAttributes)
+
+let private readImageDefinitions (image: byte[]) =
+    use pe = new PEReader(ImmutableArray.Create<byte>(image))
+    readDefinitionTokens (pe.GetMetadataReader())
+
+/// A build without hot reload names puts the source line of a closure or state machine class after
+/// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
+/// Splits such a name into the family of definitions it belongs to and its line part.
+let private tryLineNamedType (fullName: string) =
+    let marker = fullName.LastIndexOf '@'
+
+    let isLinePart (part: string) =
+        part.Length > 0
+        && Char.IsDigit part[0]
+        && part |> Seq.forall (fun c -> Char.IsDigit c || c = '-')
+
+    if marker > 0 && isLinePart (fullName.Substring(marker + 1)) then
+        let basicName = fullName.Substring(0, marker)
+
+        let family =
+            match basicName.LastIndexOf(" at line ", StringComparison.Ordinal) with
+            | -1 -> basicName
+            | pipeLine -> basicName.Substring(0, pipeLine)
+
+        Some(family, fullName.Substring family.Length)
+    else
+        None
+
+let private lineNamedFamilies (typeNames: seq<string>) =
+    typeNames
+    |> Seq.choose tryLineNamedType
+    |> Seq.groupBy fst
+    |> Seq.map (fun (family, names) -> family, names |> Seq.map snd |> Set.ofSeq)
+    |> Map.ofSeq
+
+/// The first family of line-named types that the edit moves or removes in part. Their names show
+/// only source lines, so the fresh image cannot show which running type each definition is.
+let private tryMovedFamily (running: DefinitionTokens) (fresh: DefinitionTokens) =
+    let freshFamilies = lineNamedFamilies fresh.Types.Keys
+
+    lineNamedFamilies running.Types.Keys
+    |> Map.tryPick (fun family lines ->
+        match freshFamilies.TryFind family with
+        | Some freshLines when not (Set.isSubset lines freshLines) -> Some family
+        | _ -> None)
+
+let private movedFamilyMessage (family: string) =
+    let separator = family.LastIndexOf '.'
+
+    $"The baseline was compiled without hot reload names, and the edit moves or removes the compiler-generated types '{family.Substring(separator + 1)}' in '{family.Substring(0, max separator 0)}'. Their identity cannot be proved. Please rebuild."
+
+/// Pairs the MethodDef token of each method of the fresh image with the running module's token.
+let private methodTokenPairs (committed: HotReloadProjectGeneration) (fresh: DefinitionTokens) =
+    [
+        for KeyValue(key, freshToken) in fresh.Methods do
+            match committed.Baseline.Definitions.Methods.TryFind key with
+            | Some token -> freshToken, token
+            | None -> ()
+    ]
+
+type private LineAnalysis =
+    {
+        /// Running-module tokens of the methods the edit does not update but whose sequence points
+        /// changed. The delta recompiles them, so the debugger takes their new lines from its PDB.
+        Recompile: int list
+        /// The fresh sequence points by running-module token, or None without a usable fresh PDB.
+        Fresh: Map<int, MethodSequencePoints> option
+    }
+
+/// Compares the sequence points of every method the edit does not update with the ones the
+/// debugger holds.
+let private analyzeLines (committed: Map<int, MethodSequencePoints>) (freshPdb: byte[] option) pairs (updatedTokens: Set<int>) =
+    match freshPdb with
+    | Some pdb when not committed.IsEmpty ->
+        let freshPoints = decodeMethodSequencePoints pdb
+
+        let recompile =
+            pairs
+            |> List.filter (fun (freshToken, token) ->
+                not (updatedTokens.Contains token)
+                && Map.tryFind token committed <> Map.tryFind freshToken freshPoints)
+            |> List.map snd
+
+        {
+            Recompile = recompile |> List.distinct |> List.sort
+            Fresh =
+                pairs
+                |> List.choose (fun (freshToken, token) -> Map.tryFind freshToken freshPoints |> Option.map (fun points -> token, points))
+                |> Map.ofList
+                |> Some
+        }
+    | _ -> { Recompile = []; Fresh = None }
 
 /// The method bodies a delta carries, read back from its MethodDef rows and body headers.
 let private methodBodies (delta: IlxDelta) =
@@ -126,7 +232,9 @@ let private emitBodies (session: HotReloadSession) methods image pdb =
             | [] -> Ok(ValueSome delta)
             | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
 
-let private finish fresh (delta: IlxDelta voption) observed =
+let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+    let committed = session.Project.Committed
+
     match delta with
     | ValueNone -> Error HotReloadError.NoChanges
     | ValueSome delta ->
@@ -137,6 +245,7 @@ let private finish fresh (delta: IlxDelta voption) observed =
                 Pending =
                     {
                         Baseline = delta.NextBaseline
+                        SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                         ImplementationFiles = fresh
                         Output = observed
                     }
@@ -185,5 +294,31 @@ let emit
                     RudeEditDiagnostics.unsupported "Adding, removing or changing an assembly or module attribute requires a rebuild."
                 ]
         | Ok updatedMethods ->
-            emitBodies session updatedMethods image pdb
-            |> Result.bind (fun delta -> finish fresh delta observed)
+            let freshDefinitions = readImageDefinitions image
+
+            match tryMovedFamily committed.Baseline.Definitions freshDefinitions with
+            | Some family -> refuse [ RudeEditDiagnostics.unsupported (movedFamilyMessage family) ]
+            | None ->
+                let pairs = methodTokenPairs committed freshDefinitions
+
+                let updatedTokens =
+                    updatedMethods
+                    |> List.choose committed.Baseline.Definitions.Methods.TryFind
+                    |> Set.ofList
+
+                let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
+
+                let keyOfToken =
+                    committed.Baseline.Definitions.Methods
+                    |> Seq.map (fun (KeyValue(key, token)) -> token, key)
+                    |> Map.ofSeq
+
+                let methods =
+                    [
+                        yield! updatedMethods
+                        yield! lines.Recompile |> List.choose keyOfToken.TryFind
+                    ]
+                    |> List.distinct
+
+                emitBodies session methods image pdb
+                |> Result.bind (fun delta -> finish session fresh lines delta observed)
