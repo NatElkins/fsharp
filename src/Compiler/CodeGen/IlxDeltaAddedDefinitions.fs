@@ -238,6 +238,13 @@ type private AddedMembers =
         NewEventMaps: Map<int, int>
     }
 
+/// The CustomAttributeType coded index of an attribute constructor token.
+let customAttributeType constructor =
+    if constructor >>> 24 = TableNames.Method.Index then
+        CAT_MethodDef(MethodDefHandle(rowOf constructor))
+    else
+        CAT_MemberRef(MemberRefHandle(rowOf constructor))
+
 /// The row of a method that an earlier delta added, for a delta that updates its body. Refuses a
 /// method that changed more than its body.
 let updatedAddedMethodRow
@@ -972,8 +979,16 @@ type AddedDefinitions
 
     /// The CustomAttribute rows of the added definitions. They follow the table's sort key, the
     /// HasCustomAttribute parent, and keep the fresh order of each parent's attributes.
-    member _.CustomAttributeRows(remapEntity: int -> int) : CustomAttributeRowInfo list =
+    /// The new CustomAttribute rows: the attributes of the added definitions, then the attributes
+    /// that an edit adds to the held methods, by parent, constructor token and value.
+    member _.CustomAttributeRows
+        (remapEntity: int -> int, heldAdditions: (HasCustomAttribute * int * byte[]) list)
+        : CustomAttributeRowInfo list =
         let firstRow = currentRowCount baseline TableNames.CustomAttribute + 1
+
+        let attribute (parent: HasCustomAttribute, handle) =
+            let attribute = fresh.GetCustomAttribute handle
+            parent, remapEntity (entityToken attribute.Constructor), fresh.GetBlobBytes attribute.Value
 
         [
             for added in types do
@@ -994,20 +1009,15 @@ type AddedDefinitions
                     for attribute in fresh.GetEventDefinition(handle).GetCustomAttributes() do
                         HCA_Event(EventHandle added.Row), attribute
         ]
-        |> List.sortBy (fun (parent: HasCustomAttribute, _) -> (parent.RowId <<< 5) ||| parent.CodedTag)
-        |> List.mapi (fun index (parent, handle) ->
-            let attribute = fresh.GetCustomAttribute handle
-            let constructor = remapEntity (entityToken attribute.Constructor)
-
+        |> List.map attribute
+        |> fun added -> [ yield! added; yield! heldAdditions ]
+        |> List.sortBy (fun (parent: HasCustomAttribute, _, _) -> (parent.RowId <<< 5) ||| parent.CodedTag)
+        |> List.mapi (fun index (parent, constructor, value) ->
             {
                 RowId = firstRow + index
                 Parent = parent
-                Constructor =
-                    if constructor >>> 24 = TableNames.Method.Index then
-                        CAT_MethodDef(MethodDefHandle(rowOf constructor))
-                    else
-                        CAT_MemberRef(MemberRefHandle(rowOf constructor))
-                Value = fresh.GetBlobBytes attribute.Value
+                Constructor = customAttributeType constructor
+                Value = value
                 ValueOffset = None
             })
 

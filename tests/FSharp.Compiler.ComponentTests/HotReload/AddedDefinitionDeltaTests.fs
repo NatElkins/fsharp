@@ -53,22 +53,6 @@ let private emitted baseline image edit =
     | Ok ValueNone -> failwith "The request produced no delta."
     | Result.Error(refusal: BodyEditRefusal) -> failwith refusal.Message
 
-/// The EncLog of the emitted metadata bytes as (table, row, operation), and the EncMap as (table, row).
-let private encTables (delta: IlxDelta) =
-    withDeltaReader delta.Metadata (fun reader ->
-        let decode (handle: EntityHandle) =
-            let token = MetadataTokens.GetToken handle
-            token >>> 24, token &&& 0x00FFFFFF
-
-        let log =
-            reader.GetEditAndContinueLogEntries()
-            |> Seq.map (fun entry ->
-                let table, row = decode entry.Handle
-                table, row, int entry.Operation)
-            |> Seq.toArray
-
-        log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
-
 let private update (table: TableName) row = table.Index, row, 0
 
 let private add (table: TableName) row (operation: EditAndContinueOperation) = table.Index, row, int operation
@@ -231,49 +215,6 @@ let ``Added methods and fields get rows in generation 1 and update in place in g
     Assert.DoesNotContain(log2, fun (table, _, _) -> table = TableNames.Field.Index || table = TableNames.Param.Index)
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
     Assert.Equal(generations.First.GenerationId, generations.Second.BaseGenerationId)
-
-/// The mdv dump of the original image and its deltas. Skips the test when mdv is not on PATH.
-let private mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
-    let directory = TestFramework.createTemporaryDirectory ()
-    let assemblyPath = Path.Combine(directory.FullName, $"{assemblyName}.dll")
-    File.WriteAllBytes(assemblyPath, original.Assembly)
-
-    let generationArguments =
-        deltas
-        |> List.mapi (fun index delta ->
-            let metadataPath = Path.Combine(directory.FullName, $"{index + 1}.meta")
-            let ilPath = Path.Combine(directory.FullName, $"{index + 1}.il")
-            File.WriteAllBytes(metadataPath, delta.Metadata)
-            File.WriteAllBytes(ilPath, delta.IL)
-            $"\"/g:{metadataPath};{ilPath}\"")
-        |> String.concat " "
-
-    let startInfo =
-        ProcessStartInfo("mdv", $"\"{assemblyPath}\" {generationArguments} /stats+ /md+ /il+", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
-
-    // The test host uses the repository SDK, which can be newer than the global tool's target.
-    startInfo.EnvironmentVariables["DOTNET_ROLL_FORWARD"] <- "LatestMajor"
-
-    let mdv =
-        try
-            ValueSome(Process.Start startInfo)
-        with :? ComponentModel.Win32Exception ->
-            ValueNone
-
-    match mdv with
-    | ValueNone ->
-        // Assert.Skip throws, so no test reads this dump.
-        Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
-        ""
-    | ValueSome mdv ->
-        use mdv = mdv
-        let stdout = mdv.StandardOutput.ReadToEndAsync()
-        let stderr = mdv.StandardError.ReadToEndAsync()
-        mdv.WaitForExit()
-        let dump = stdout.Result
-        Assert.True(mdv.ExitCode = 0 && String.IsNullOrWhiteSpace stderr.Result, $"mdv failed: {stderr.Result}\n{dump}")
-        Assert.DoesNotContain("<bad metadata>", dump)
-        dump
 
 [<Fact>]
 let ``Added method and fields generations validate with mdv`` () =
@@ -837,21 +778,6 @@ let ``Added property and event generations validate with mdv`` () =
         Assert.Contains(name, dump)
 
 #if NETCOREAPP
-/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
-/// agent does with the handlers that System.Private.CoreLib names.
-let private applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
-    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
-
-    let updatedTypes =
-        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
-
-    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
-        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
-
-        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
-        | null -> ()
-        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
-
 [<FactForNETCOREAPP>]
 let ``Added properties and events apply through the runtime for two generations`` () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
@@ -1814,6 +1740,17 @@ let ``Abstract and runtime methods of added types get rows without code`` () =
 
     for hasNoBody, rva in methods do
         Assert.Equal(hasNoBody, (rva = 0))
+
+[<Fact>]
+let ``Added enum, interface and delegate deltas validate with mdv`` () =
+    let original = compileImage "AddedEnumMdv" (typeSource "" "    1")
+    let baseline = baselineOf original
+    let fresh = compileImage "AddedEnumMdv" (typeSource enumSource "    41 + int Color.Red")
+    let enumDelta = addTypes baseline fresh [ "run" ] [ "Sample.Color" ] [] |> emittedDelta
+    Assert.Contains("Constant (0x0b)", mdvDump "AddedEnumMdv" original [ enumDelta ])
+
+    let bodylessOriginal, bodyless = emitBodyless "AddedBodylessMdv"
+    Assert.Contains("'BeginInvoke'", mdvDump "AddedBodylessMdv" bodylessOriginal [ bodyless ])
 
 #if NETCOREAPP
 [<FactForNETCOREAPP>]

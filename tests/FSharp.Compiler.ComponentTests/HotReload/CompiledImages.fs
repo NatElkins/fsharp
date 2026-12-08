@@ -6,11 +6,16 @@ module internal HotReload.CompiledImages
 
 open System
 open System.Collections.Immutable
+open System.Diagnostics
 open System.IO
+open System.Reflection
 open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
+open Xunit
 
 open FSharp.Compiler
+open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Test
 open FSharp.Test.Compiler
 
@@ -71,3 +76,79 @@ let fieldKey (image: Image) (name: string) =
                 reader.FieldDefinitions |> Seq.map (fun handle -> reader.GetString(reader.GetFieldDefinition(handle).Name))
 
             failwith $"""The image has no single field '{name}': {String.Join(", ", names)}""")
+
+/// The EncLog of the emitted metadata bytes as (table, row, operation), and the EncMap as (table, row).
+let encTables (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        let decode (handle: EntityHandle) =
+            let token = MetadataTokens.GetToken handle
+            token >>> 24, token &&& 0x00FFFFFF
+
+        let log =
+            reader.GetEditAndContinueLogEntries()
+            |> Seq.map (fun entry ->
+                let table, row = decode entry.Handle
+                table, row, int entry.Operation)
+            |> Seq.toArray
+
+        log, reader.GetEditAndContinueMapEntries() |> Seq.map decode |> Seq.toArray)
+
+/// The mdv dump of the original image and its deltas. Skips the test when mdv is not on PATH.
+let mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
+    let directory = TestFramework.createTemporaryDirectory ()
+    let assemblyPath = Path.Combine(directory.FullName, $"{assemblyName}.dll")
+    File.WriteAllBytes(assemblyPath, original.Assembly)
+
+    let generationArguments =
+        deltas
+        |> List.mapi (fun index delta ->
+            let metadataPath = Path.Combine(directory.FullName, $"{index + 1}.meta")
+            let ilPath = Path.Combine(directory.FullName, $"{index + 1}.il")
+            File.WriteAllBytes(metadataPath, delta.Metadata)
+            File.WriteAllBytes(ilPath, delta.IL)
+            $"\"/g:{metadataPath};{ilPath}\"")
+        |> String.concat " "
+
+    let startInfo =
+        ProcessStartInfo("mdv", $"\"{assemblyPath}\" {generationArguments} /stats+ /md+ /il+", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+
+    // The test host uses the repository SDK, which can be newer than the global tool's target.
+    startInfo.EnvironmentVariables["DOTNET_ROLL_FORWARD"] <- "LatestMajor"
+
+    let mdv =
+        try
+            ValueSome(Process.Start startInfo)
+        with :? ComponentModel.Win32Exception ->
+            ValueNone
+
+    match mdv with
+    | ValueNone ->
+        // Assert.Skip throws, so no test reads this dump.
+        Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+        ""
+    | ValueSome mdv ->
+        use mdv = mdv
+        let stdout = mdv.StandardOutput.ReadToEndAsync()
+        let stderr = mdv.StandardError.ReadToEndAsync()
+        mdv.WaitForExit()
+        let dump = stdout.Result
+        Assert.True(mdv.ExitCode = 0 && String.IsNullOrWhiteSpace stderr.Result, $"mdv failed: {stderr.Result}\n{dump}")
+        Assert.DoesNotContain("<bad metadata>", dump)
+        dump
+
+#if NETCOREAPP
+/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
+/// agent does with the handlers that System.Private.CoreLib names.
+let applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+
+    let updatedTypes =
+        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
+
+    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
+        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
+
+        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
+        | null -> ()
+        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
+#endif
