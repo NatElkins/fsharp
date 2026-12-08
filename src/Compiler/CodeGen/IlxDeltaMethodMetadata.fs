@@ -226,3 +226,30 @@ let sameParameterAttributes
         | ValueNone -> []
 
     attributes fresh freshDef remapEntity = held
+
+/// Whether the parameters of the fresh method have the default values that the running module holds,
+/// by type code and value. Deltas write no Constant row of a held parameter, and a method that a delta
+/// added has none.
+let sameParameterDefaults
+    (original: MetadataReader)
+    (originalDef: MethodDefinition voption)
+    (fresh: MetadataReader)
+    (freshDef: MethodDefinition)
+    =
+    let defaults (reader: MetadataReader) (methodDef: MethodDefinition) =
+        [
+            for handle in methodDef.GetParameters() do
+                let parameter = reader.GetParameter handle
+                let constant = parameter.GetDefaultValue()
+
+                if not constant.IsNil then
+                    let constant = reader.GetConstant constant
+                    parameter.SequenceNumber, constant.TypeCode, reader.GetBlobBytes constant.Value
+        ]
+
+    let held =
+        match originalDef with
+        | ValueSome originalDef -> defaults original originalDef
+        | ValueNone -> []
+
+    defaults fresh freshDef = held
