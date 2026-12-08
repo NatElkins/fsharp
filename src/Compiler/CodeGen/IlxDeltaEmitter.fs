@@ -1328,10 +1328,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             EncMap = metadataDelta.EncMap
             UpdatedMethodTokens = methods |> List.map (fun (method, _) -> tokenOf TableNames.Method method.Row)
             UpdatedTypeTokens =
-                methods
-                |> List.map (fun (method, _) -> tokenOf TableNames.TypeDef method.DeclaringTypeRow)
+                [
+                    for method, _ in methods do
+                        method.DeclaringTypeRow
+                    yield! additions.DeclaringTypeRows
+                ]
                 |> List.distinct
                 |> List.sort
+                |> List.map (tokenOf TableNames.TypeDef)
             UserStringUpdates = userStringUpdates
             RequiredCapabilities =
                 [

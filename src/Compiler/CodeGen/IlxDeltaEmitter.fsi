@@ -55,7 +55,7 @@ type IlxDelta =
         /// requested methods, these include the methods of the closure classes the bodies use and
         /// the added methods.
         UpdatedMethodTokens: int list
-        /// The types that declare the re-emitted methods, in row order.
+        /// The types that declare a re-emitted method or an added method or field, once each, in row order.
         UpdatedTypeTokens: int list
         /// The (fresh token, delta token, literal) of each string the re-emitted bodies load.
         UserStringUpdates: (int * int * string) list

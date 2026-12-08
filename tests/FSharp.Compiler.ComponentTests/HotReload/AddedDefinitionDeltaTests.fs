@@ -510,3 +510,86 @@ let ``An update of an added method is checked against the metadata that its delt
             }
 
     Assert.Equal(Result.Error(BodyEditRefusal.MetadataChanged("Sample.Counter::Scale", "its implementation flags")), result)
+
+/// Holder and Counter, where Counter.Next returns next. A DefaultValue val adds a Field row and
+/// changes no method, so an edit that adds one to a type can leave every method of the type as it was.
+let private ownerSource holderMembers counterMembers (next: int) =
+    sampleSource $"type Holder() =\n    member _.Get() = 1\n{holderMembers}" $"{counterMembers}    member _.Next() = {next}" ""
+
+let private extraField = "    [<DefaultValue>]\n    val mutable Extra: int\n"
+
+/// Adds Extra to Holder and changes the body of Counter.Next.
+let private emitOwners assemblyName =
+    let original = compileImage assemblyName (ownerSource "" "" 1)
+    let baseline = HotReloadBaseline.readFromAssemblyAndPdbBytes original.Assembly (Some original.Pdb)
+    let fresh = compileImage assemblyName (ownerSource extraField "" 2)
+
+    let delta =
+        emitted
+            baseline
+            fresh
+            {
+                Updated = [ "Next" ]
+                AddedMethods = []
+                AddedFields = [ "Extra" ]
+            }
+
+    original, baseline, delta
+
+[<Fact>]
+let ``The type of an added field is an updated type once, in row order, also when none of its methods change`` () =
+    let _, baseline, delta = emitOwners "AddedFieldOwner"
+    let holder = baseline.Definitions.Types["Sample.Holder"]
+    let counter = baseline.Definitions.Types["Sample.Counter"]
+    Assert.Equal<int list>([ holder; counter ], delta.UpdatedTypeTokens)
+
+    let updatedTypes holderMembers counterMembers next edit =
+        (emitted baseline (compileImage "AddedFieldOwner" (ownerSource holderMembers counterMembers next)) edit)
+            .UpdatedTypeTokens
+
+    let fieldOnly =
+        updatedTypes
+            extraField
+            ""
+            1
+            {
+                Updated = []
+                AddedMethods = []
+                AddedFields = [ "Extra" ]
+            }
+
+    let fieldAndBodyOfOneType =
+        updatedTypes
+            ""
+            extraField
+            2
+            {
+                Updated = [ "Next" ]
+                AddedMethods = []
+                AddedFields = [ "Extra" ]
+            }
+
+    Assert.Equal<int list>([ holder ], fieldOnly)
+    Assert.Equal<int list>([ counter ], fieldAndBodyOfOneType)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``The updated types resolve after the runtime applies an added field`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, _, delta = emitOwners "AddedFieldOwnerRuntime"
+    let assembly = Assembly.Load original.Assembly
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+
+    // A metadata update handler gets these types; it must find the added field on Holder.
+    let updatedTypes =
+        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType
+
+    Assert.Equal<string list>([ "Sample+Holder"; "Sample+Counter" ], updatedTypes |> List.map _.FullName)
+
+    let holder = updatedTypes.Head
+    let extra = holder.GetField "Extra"
+    let instance = Activator.CreateInstance holder
+    extra.SetValue(instance, box 42)
+    Assert.Equal(42, extra.GetValue instance :?> int)
+    Assert.Equal(2, assembly.GetType("Sample").GetMethod("getValue").Invoke(null, [||]) :?> int)
+#endif
