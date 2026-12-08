@@ -1138,32 +1138,44 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     }
                     : MethodDefinitionRowInfo)
 
-        if freshDef.RelativeVirtualAddress = 0 then
-            refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
+        // AddedDefinitions admits an added method without a body only when it is abstract or the
+        // runtime implements it. Its row has no code.
+        let update, localSignature =
+            if freshDef.RelativeVirtualAddress = 0 then
+                if not definition.IsAdded then
+                    refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
 
-        let body = fresh.GetMethodBody freshDef.RelativeVirtualAddress
-
-        let il =
-            rewriteInstructions name remapUserString references.Entity (nonNull (body.GetILBytes()))
-
-        let localSignature =
-            if body.LocalSignature.IsNil then
+                {
+                    MethodToken = tokenOf TableNames.Method row
+                    LocalSignatureToken = 0
+                    CodeOffset = 0
+                    CodeLength = 0
+                },
                 0
             else
-                freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
-                |> references.Signature
-                |> builder.AddStandaloneSignature
+                let body = fresh.GetMethodBody freshDef.RelativeVirtualAddress
 
-        let update =
-            builder.AddMethodBody(
-                tokenOf TableNames.Method row,
-                localSignature,
-                il,
-                body.MaxStack,
-                body.LocalVariablesInitialized,
-                convertExceptionRegions body.ExceptionRegions,
-                references.Entity
-            )
+                let il =
+                    rewriteInstructions name remapUserString references.Entity (nonNull (body.GetILBytes()))
+
+                let localSignature =
+                    if body.LocalSignature.IsNil then
+                        0
+                    else
+                        freshReader.GetBlobBytes(freshReader.GetStandaloneSignature(body.LocalSignature).Signature)
+                        |> references.Signature
+                        |> builder.AddStandaloneSignature
+
+                builder.AddMethodBody(
+                    tokenOf TableNames.Method row,
+                    localSignature,
+                    il,
+                    body.MaxStack,
+                    body.LocalVariablesInitialized,
+                    convertExceptionRegions body.ExceptionRegions,
+                    references.Entity
+                ),
+                localSignature
 
         let declaringType = freshDef.GetDeclaringType()
 
@@ -1238,7 +1250,10 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     MethodKey = method.Key
                     MethodToken = tokenOf TableNames.Method method.Row
                     MethodHandle = MethodDefHandle method.Row
-                    Body = bodiesByToken[tokenOf TableNames.Method method.Row]
+                    Body =
+                        match bodiesByToken.TryGetValue(tokenOf TableNames.Method method.Row) with
+                        | true, body -> body
+                        | _ -> method.Body
                 }
                 : MethodMetadataUpdate))
 

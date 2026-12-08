@@ -408,6 +408,13 @@ let ``An added function that nothing calls applies through the runtime with its 
              "Sample.Point::Y",
              "the instance field of a type with a fixed layout")>]
 [<InlineData("", "", "type Other() =\n    member _.Run() = 1", "Run", "", "Sample.Other", "the type")>]
+[<InlineData("type IShape =\n    abstract Area: unit -> int",
+             "",
+             "type IShape =\n    abstract Area: unit -> int\n    abstract Perimeter: unit -> int",
+             "Perimeter",
+             "",
+             "Sample.IShape::Perimeter",
+             "the method without an IL body")>]
 let ``An addition that needs rows the emitter does not write is refused``
     (baselineItems: string)
     (members: string)
@@ -1365,7 +1372,6 @@ let ``Added type generations validate with mdv`` () =
 
 [<Theory>]
 [<InlineData("type Box<'T>(value: 'T) =\n    member _.Value = value", "Sample.Box`1", "Sample.Box`1", "the generic type")>]
-[<InlineData("type IShape =\n    abstract Area: unit -> int", "Sample.IShape", "Sample.IShape::Area", "the method without an IL body")>]
 [<InlineData("[<System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 16)>]\n[<Struct>]\ntype Pair =\n    val mutable A: int",
              "Sample.Pair",
              "Sample.Pair",
@@ -1715,4 +1721,69 @@ let ``An added literal, enum and union run through the runtime`` () =
     Assert.True(shape.GetProperty("IsCircle").GetValue(circle) :?> bool)
     let tags = shape.GetNestedType("Tags", BindingFlags.Public ||| BindingFlags.NonPublic)
     Assert.Equal(1, tags.GetField("Square").GetRawConstantValue() :?> int)
+#endif
+
+let private interfaceSource =
+    "type IShape =\n    abstract Area: unit -> int\n\ntype Square(side: int) =\n    interface IShape with\n        member _.Area() = side * side"
+
+let private delegateSource =
+    "type Combiner = delegate of int * int -> int\n\ntype Ops() =\n    static member Add(a: int, b: int) = a + b\n    static member Combine(x: int) = Combiner(fun a b -> a + b).Invoke(x, 1)"
+
+let private emitBodyless assemblyName =
+    let original = compileImage assemblyName (typeSource "" "    1")
+    let baseline = baselineOf original
+
+    let fresh =
+        compileImage
+            assemblyName
+            (typeSource (interfaceSource + "\n\n" + delegateSource) "    (Square(6) :> IShape).Area() + Ops.Combine 4")
+
+    original, addTypes baseline fresh [ "run" ] [ "Sample.IShape"; "Sample.Square"; "Sample.Combiner"; "Sample.Ops" ] [] |> emittedDelta
+
+[<Fact>]
+let ``Abstract and runtime methods of added types get rows without code`` () =
+    let _, delta = emitBodyless "AddedBodyless"
+
+    let methods =
+        withDeltaReader delta.Metadata (fun reader ->
+            [
+                for handle in reader.MethodDefinitions do
+                    let methodDef = reader.GetMethodDefinition handle
+
+                    let hasNoBody =
+                        methodDef.Attributes.HasFlag MethodAttributes.Abstract
+                        || methodDef.ImplAttributes &&& MethodImplAttributes.CodeTypeMask = MethodImplAttributes.Runtime
+
+                    hasNoBody, methodDef.RelativeVirtualAddress
+            ])
+
+    // IShape.Area and the delegate's constructor, Invoke, BeginInvoke and EndInvoke.
+    Assert.Equal(5, methods |> List.filter fst |> List.length)
+
+    for hasNoBody, rva in methods do
+        Assert.Equal(hasNoBody, (rva = 0))
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``An added interface and delegate run through the runtime`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let original, delta = emitBodyless "AddedBodylessRuntime"
+    let assembly = Assembly.Load original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    // 6 * 6 from the interface call and 4 + 1 from the delegate.
+    applyWithHandlers assembly delta
+    Assert.Equal(41, run ())
+
+    let shape = assembly.GetType("Sample+IShape", true)
+    let square = assembly.GetType("Sample+Square", true)
+    Assert.True shape.IsInterface
+    Assert.True(shape.IsAssignableFrom square)
+    Assert.Equal(25, shape.GetMethod("Area").Invoke(Activator.CreateInstance(square, [| box 5 |]), [||]) :?> int)
+
+    let combiner = assembly.GetType("Sample+Combiner", true)
+    Assert.True(combiner.IsSubclassOf typeof<MulticastDelegate>)
+    let add = Delegate.CreateDelegate(combiner, assembly.GetType("Sample+Ops", true).GetMethod("Add"))
+    Assert.Equal(9, add.DynamicInvoke(box 4, box 5) :?> int)
 #endif
