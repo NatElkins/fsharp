@@ -76,6 +76,19 @@ type MemberReferenceIdentity =
         Signature: byte[]
     }
 
+/// A method that a delta added. The original image does not hold it, so a later delta that
+/// updates its body writes its row from this record.
+type AddedMethodDefinition =
+    {
+        Attributes: System.Reflection.MethodAttributes
+        ImplAttributes: System.Reflection.MethodImplAttributes
+        Name: string
+        /// The signature in the running module's token space.
+        Signature: byte[]
+        /// The sequence number, attributes and name of each parameter.
+        Parameters: (int * System.Reflection.ParameterAttributes * string) list
+    }
+
 /// The deltas applied on top of the original image. The names follow Roslyn's EmitBaseline:
 /// each count or length covers every applied delta, so the next delta's rows and heap offsets
 /// start where they end.
@@ -96,6 +109,11 @@ type DeltaChain =
         TypeReferences: Map<ILTypeRef, int>
         MemberReferences: Map<MemberReferenceIdentity, int>
         TypeSpecifications: Map<byte[], int>
+        /// The methods that deltas added, by MethodDef row.
+        AddedMethods: Map<int, AddedMethodDefinition>
+        /// The signatures of the fields that deltas added, in the running module's token space, by
+        /// Field row.
+        AddedFields: Map<int, byte[]>
     }
 
 let emptyDeltaChain =
@@ -111,6 +129,8 @@ let emptyDeltaChain =
         TypeReferences = Map.empty
         MemberReferences = Map.empty
         TypeSpecifications = Map.empty
+        AddedMethods = Map.empty
+        AddedFields = Map.empty
     }
 
 type FSharpEmitBaseline =

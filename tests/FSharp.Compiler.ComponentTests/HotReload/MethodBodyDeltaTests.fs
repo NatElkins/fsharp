@@ -65,6 +65,7 @@ let private emitWith pdb (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
         {
             Baseline = baseline
             UpdatedMethods = methods |> List.map (methodKey image)
+            Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
             Image = image.Assembly
             Pdb = pdb
         }
@@ -596,6 +597,7 @@ let ``An empty edit produces no generation`` () =
             {
                 Baseline = baselineOf image
                 UpdatedMethods = []
+                Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
                 Image = image.Assembly
                 Pdb = Some image.Pdb
             }

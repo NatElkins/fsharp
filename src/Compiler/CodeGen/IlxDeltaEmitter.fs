@@ -20,12 +20,14 @@ open FSharp.Compiler.AbstractIL.IlxDeltaStreams
 open FSharp.Compiler.CodeGen
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReloadMetadataIdentity
+open FSharp.Compiler.IlxDeltaAddedDefinitions
 
 [<RequireQualifiedAccess>]
 type BodyEditRefusal =
     | MethodNotFound of method: string
     | MetadataChanged of definition: string * detail: string
     | UnsupportedAddition of definition: string * reason: string
+    | NotAnAddition of definition: string
     | UnsupportedConstruct of detail: string
     | DebugInformationMismatch of detail: string
 
@@ -34,6 +36,8 @@ type BodyEditRefusal =
         | MethodNotFound method -> $"The method '{method}' has no unique definition in both the running module and the edited compile."
         | MetadataChanged(definition, detail) -> $"'{definition}' changed {detail}, which a method body update cannot express."
         | UnsupportedAddition(definition, reason) -> $"The edit adds {reason} '{definition}', which a method body update cannot express."
+        | NotAnAddition definition ->
+            $"The edit declares '{definition}' as added, but the edited compile does not hold it as a new definition."
         | UnsupportedConstruct detail -> $"The edit uses {detail}, which a method body update cannot express."
         | DebugInformationMismatch detail -> $"The edited compile's portable PDB cannot be used: {detail}."
 
@@ -41,6 +45,7 @@ type MethodBodyDeltaRequest =
     {
         Baseline: HotReloadBaseline.FSharpEmitBaseline
         UpdatedMethods: MethodDefinitionKey list
+        Additions: DefinitionAdditions
         Image: byte[]
         Pdb: byte[] option
     }
@@ -723,7 +728,7 @@ type private EmittedMethod =
         Key: MethodDefinitionKey
         Row: int
         FreshHandle: MethodDefinitionHandle
-        Original: MethodDefinition
+        Definition: MethodDefinitionRowInfo
         DeclaringTypeRow: int
         IsGenericContext: bool
         Body: MethodBodyUpdate
@@ -891,6 +896,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     let freshReader = fresh.GetMetadataReader()
     let freshDefinitions = readDefinitionTokens freshReader
 
+    let additions =
+        AddedDefinitions(baseline, freshReader, freshDefinitions, request.Additions)
+
     let builder =
         IlDeltaStreamBuilder((currentHeapOffsets baseline).UserStringHeapStart, currentRowCount baseline TableNames.StandAloneSig)
 
@@ -962,13 +970,33 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             entityToken (FieldDefinitionHandle.op_Implicit candidate)
         | _ -> refuse (BodyEditRefusal.UnsupportedAddition(describeField key, "static data"))
 
-    let checkSignature (remapSignature: byte[] -> byte[]) definition (original: BlobHandle) (fresh: BlobHandle) =
+    let checkSignature (remapSignature: byte[] -> byte[]) definition (held: byte[]) (fresh: BlobHandle) =
         let freshSignature = remapSignature (freshReader.GetBlobBytes fresh)
 
-        if not (freshSignature.AsSpan().SequenceEqual(ReadOnlySpan(originalReader.GetBlobBytes original))) then
+        if not (freshSignature.AsSpan().SequenceEqual(ReadOnlySpan held)) then
             refuse (BodyEditRefusal.MetadataChanged(definition, "its signature"))
 
-    let lookupDefinition remapSignature (freshToken: int) =
+    // The signature that the running module holds for a method or field: the one that an earlier
+    // delta committed, or the original row's.
+    let heldMethodSignature name token =
+        match baseline.Chain.AddedMethods.TryFind(rowOf token) with
+        | Some added -> added.Signature
+        | None ->
+            let original =
+                originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(originalRow TableNames.Method name token))
+
+            originalReader.GetBlobBytes original.Signature
+
+    let heldFieldSignature name token =
+        match baseline.Chain.AddedFields.TryFind(rowOf token) with
+        | Some signature -> signature
+        | None ->
+            let original =
+                originalReader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle(originalRow TableNames.Field name token))
+
+            originalReader.GetBlobBytes original.Signature
+
+    let lookupHeldDefinition remapSignature (freshToken: int) =
         let row = rowOf freshToken
 
         match tableOf freshToken with
@@ -1001,10 +1029,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
             match baseline.Definitions.Methods.TryFind key with
             | Some token ->
-                let original =
-                    originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(originalRow TableNames.Method name token))
-
-                checkSignature remapSignature name original.Signature method.Signature
+                checkSignature remapSignature name (heldMethodSignature name token) method.Signature
                 token
             | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the method"))
         | _ ->
@@ -1022,12 +1047,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 match baseline.Definitions.Fields.TryFind key with
                 | Some token ->
-                    let original =
-                        originalReader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle(originalRow TableNames.Field name token))
-
-                    checkSignature remapSignature name original.Signature field.Signature
+                    checkSignature remapSignature name (heldFieldSignature name token) field.Signature
                     token
                 | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the field"))
+
+    let lookupDefinition remapSignature freshToken =
+        match additions.TryToken freshToken with
+        | ValueSome token -> token
+        | ValueNone -> lookupHeldDefinition remapSignature freshToken
 
     let remapDefinition remapSignature freshToken =
         match definitions.TryGetValue freshToken with
@@ -1061,7 +1088,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             else
                 changed "its implementation flags"
 
-        checkSignature references.Signature name originalDef.Signature freshDef.Signature
+        checkSignature references.Signature name (originalReader.GetBlobBytes originalDef.Signature) freshDef.Signature
 
         if parameterShape originalReader originalDef <> parameterShape freshReader freshDef then
             changed "its parameters"
@@ -1076,18 +1103,44 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let key = methodDefinitionKey freshReader freshHandle
         let name = describeMethod key
 
-        let token =
-            match baseline.Definitions.Methods.TryFind key with
-            | Some token -> token
-            | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the method"))
-
-        let row = originalRow TableNames.Method name token
-
-        let originalDef =
-            originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
-
         let freshDef = freshReader.GetMethodDefinition freshHandle
-        checkMetadata name originalDef freshDef
+
+        let row, definition =
+            match additions.TryMethod freshHandle with
+            | Some addedMethod -> addedMethod.Row, additions.MethodRow(addedMethod, references.Signature)
+            | None ->
+                let token =
+                    match baseline.Definitions.Methods.TryFind key with
+                    | Some token -> token
+                    | None -> refuse (BodyEditRefusal.UnsupportedAddition(name, "the method"))
+
+                match baseline.Chain.AddedMethods.TryFind(rowOf token) with
+                | Some addedMethod ->
+                    rowOf token, updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature
+                | None ->
+                    let row = originalRow TableNames.Method name token
+
+                    let originalDef =
+                        originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
+
+                    checkMetadata name originalDef freshDef
+
+                    row,
+                    ({
+                        Key = key
+                        RowId = row
+                        IsAdded = false
+                        ParentTypeDefRowId = None
+                        Attributes = originalDef.Attributes
+                        ImplAttributes = originalDef.ImplAttributes
+                        Name = originalReader.GetString originalDef.Name
+                        NameOffset = Some(StringOffset(MetadataTokens.GetHeapOffset originalDef.Name))
+                        Signature = originalReader.GetBlobBytes originalDef.Signature
+                        SignatureOffset = Some(BlobOffset(MetadataTokens.GetHeapOffset originalDef.Signature))
+                        FirstParameterRowId = None
+                        CodeRva = None
+                    }
+                    : MethodDefinitionRowInfo)
 
         if freshDef.RelativeVirtualAddress = 0 then
             refuse (BodyEditRefusal.MetadataChanged(name, "to a method without an IL body"))
@@ -1107,7 +1160,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let update =
             builder.AddMethodBody(
-                token,
+                tokenOf TableNames.Method row,
                 localSignature,
                 il,
                 body.MaxStack,
@@ -1118,9 +1171,11 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let declaringType = freshDef.GetDeclaringType()
 
+        // An added method needs the generic add capability instead, which AddedDefinitions reports.
         let isGenericContext =
-            freshDef.GetGenericParameters().Count > 0
-            || freshReader.GetTypeDefinition(declaringType).GetGenericParameters().Count > 0
+            not definition.IsAdded
+            && (freshDef.GetGenericParameters().Count > 0
+                || freshReader.GetTypeDefinition(declaringType).GetGenericParameters().Count > 0)
 
         let declaringTypeRow =
             rowOf (references.Entity(entityToken (TypeDefinitionHandle.op_Implicit declaringType)))
@@ -1130,7 +1185,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 Key = key
                 Row = row
                 FreshHandle = freshHandle
-                Original = originalDef
+                Definition = definition
                 DeclaringTypeRow = declaringTypeRow
                 IsGenericContext = isGenericContext
                 Body = update
@@ -1142,6 +1197,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             match freshDefinitions.Methods.TryFind key, baseline.Definitions.Methods.TryFind key with
             | Some freshToken, Some _ -> enqueueMethod (MetadataTokens.MethodDefinitionHandle(rowOf freshToken))
             | _ -> refuse (BodyEditRefusal.MethodNotFound(describeMethod key))
+
+        for addedMethod in additions.Methods do
+            enqueueMethod addedMethod.FreshHandle
 
         while queue.Count > 0 do
             emitMethod (queue.Dequeue())
@@ -1164,24 +1222,12 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         let bodiesByToken = bodies |> List.map (fun body -> body.MethodToken, body) |> dict
 
-        let methodRows =
-            methods
-            |> List.map (fun (method, _) ->
-                ({
-                    Key = method.Key
-                    RowId = method.Row
-                    IsAdded = false
-                    ParentTypeDefRowId = None
-                    Attributes = method.Original.Attributes
-                    ImplAttributes = method.Original.ImplAttributes
-                    Name = originalReader.GetString method.Original.Name
-                    NameOffset = Some(StringOffset(MetadataTokens.GetHeapOffset method.Original.Name))
-                    Signature = originalReader.GetBlobBytes method.Original.Signature
-                    SignatureOffset = Some(BlobOffset(MetadataTokens.GetHeapOffset method.Original.Signature))
-                    FirstParameterRowId = None
-                    CodeRva = None
-                }
-                : MethodDefinitionRowInfo))
+        let methodRows = methods |> List.map (fun (method, _) -> method.Definition)
+
+        // The field signatures and attribute constructors can append reference rows, so these rows
+        // are built before the writer reads the reference rows.
+        let fieldRows = additions.FieldRows references.Signature
+        let customAttributeRows = additions.CustomAttributeRows references.Entity
 
         let updates =
             methods
@@ -1221,8 +1267,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 []
                 []
                 methodRows
-                []
-                []
+                additions.ParameterRows
+                fieldRows
                 references.TypeRefRows
                 references.MemberRefRows
                 references.MethodSpecRows
@@ -1236,7 +1282,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 []
                 []
                 streams.StandaloneSignatures
-                []
+                customAttributeRows
                 userStringUpdates
                 updates
                 (currentHeapOffsets baseline)
@@ -1258,7 +1304,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             if row > currentCounts[table.Index] then
                 added[table.Index] <- added[table.Index] + 1
 
-        let chain = references.ExtendChain baseline.Chain
+        let definitions, chain =
+            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows)
 
         let nextChain =
             { chain with
@@ -1291,15 +1338,20 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     EditAndContinueCapability.Baseline
                     if methods |> List.exists (fun (method, _) -> method.IsGenericContext) then
                         EditAndContinueCapability.GenericUpdateMethod
+                    yield! additions.RequiredCapabilities
                 ]
             GenerationId = encId
             BaseGenerationId = encBaseId
-            NextBaseline = { baseline with Chain = nextChain }
+            NextBaseline =
+                { baseline with
+                    Definitions = definitions
+                    Chain = nextChain
+                }
         }
 
 let emitMethodBodyDelta (request: MethodBodyDeltaRequest) =
     match List.distinct request.UpdatedMethods with
-    | [] -> Ok ValueNone
+    | [] when request.Additions.IsEmpty -> Ok ValueNone
     | updatedMethods ->
         let owned =
             { request with
@@ -1313,5 +1365,8 @@ let emitMethodBodyDelta (request: MethodBodyDeltaRequest) =
 
             use fresh = new PEReader(ImmutableCollectionsMarshal.AsImmutableArray owned.Image)
             Ok(ValueSome(Emission(owned, original, fresh).Run updatedMethods))
-        with Refused refusal ->
-            Error refusal
+        with
+        | Refused refusal -> Error refusal
+        | AdditionRefused(AdditionRefusal.NotAnAddition definition) -> Error(BodyEditRefusal.NotAnAddition definition)
+        | AdditionRefused(AdditionRefusal.Unsupported(definition, reason)) -> Error(BodyEditRefusal.UnsupportedAddition(definition, reason))
+        | AdditionRefused(AdditionRefusal.Changed(definition, detail)) -> Error(BodyEditRefusal.MetadataChanged(definition, detail))
