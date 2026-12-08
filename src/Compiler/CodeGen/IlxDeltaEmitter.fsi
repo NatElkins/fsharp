@@ -37,8 +37,9 @@ type MethodBodyDeltaRequest =
         Baseline: HotReloadBaseline.FSharpEmitBaseline
         /// The methods whose bodies the edit changed, keyed as HotReloadMetadataIdentity reads them.
         UpdatedMethods: MethodDefinitionKey list
-        /// The methods and fields that the edit adds to types the running module holds. Each
-        /// accessor of a new property or event is among the methods.
+        /// The types, methods and fields that the edit adds. An added type comes with its members.
+        /// Each accessor of a new property or event on a type that the running module holds is
+        /// among the methods.
         Additions: DefinitionAdditions
         /// The PE image of the edited compile.
         Image: byte[]
@@ -57,7 +58,8 @@ type IlxDelta =
         /// requested methods, these include the methods of the closure classes the bodies use and
         /// the added methods.
         UpdatedMethodTokens: int list
-        /// The types that declare a re-emitted method or an added method or field, once each, in row order.
+        /// The added types and the types that declare a re-emitted method or an added method or field,
+        /// once each, in row order.
         UpdatedTypeTokens: int list
         /// The (fresh token, delta token, literal) of each string the re-emitted bodies load.
         UserStringUpdates: (int * int * string) list

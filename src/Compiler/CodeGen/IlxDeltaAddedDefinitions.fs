@@ -16,19 +16,29 @@ open FSharp.Compiler.CodeGen
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReloadMetadataIdentity
 
-/// The definitions that an edit adds to types the running module holds, keyed as
-/// HotReloadMetadataIdentity reads them from the fresh image. A property or event has no key here:
-/// the edit declares its accessors, and the property or event comes with them.
+/// The definitions that an edit adds, keyed as HotReloadMetadataIdentity reads them from the fresh
+/// image. An added type comes with its methods, fields, properties and events. A property or event
+/// has no key here: the edit declares its accessors, and the property or event comes with them.
 type DefinitionAdditions =
     {
+        /// The types that the user declared, by typeDefinitionName. The nested types of an added
+        /// type must be added too.
+        Types: string list
         Methods: MethodDefinitionKey list
         Fields: FieldDefinitionKey list
     }
 
-    static member None = { Methods = []; Fields = [] }
+    static member None =
+        {
+            Types = []
+            Methods = []
+            Fields = []
+        }
 
     member additions.IsEmpty =
-        List.isEmpty additions.Methods && List.isEmpty additions.Fields
+        List.isEmpty additions.Types
+        && List.isEmpty additions.Methods
+        && List.isEmpty additions.Fields
 
 /// Why the emitter cannot write an addition. The emitter reports it as a BodyEditRefusal.
 [<RequireQualifiedAccess>]
@@ -59,6 +69,17 @@ let private typeDefOrRef token =
     | 0x02 -> TDR_TypeDef(TypeDefHandle(rowOf token))
     | 0x01 -> TDR_TypeRef(TypeRefHandle(rowOf token))
     | _ -> TDR_TypeSpec(TypeSpecHandle(rowOf token))
+
+let private methodDefOrRef token =
+    if token >>> 24 = TableNames.Method.Index then
+        MDOR_MethodDef(MethodDefHandle(rowOf token))
+    else
+        MDOR_MemberRef(MemberRefHandle(rowOf token))
+
+/// A closure, object expression or state machine class. Whether such a class is new is a question
+/// of its generated name, so an edit cannot declare one yet.
+let private isCompilerGeneratedName (name: string) =
+    name.IndexOf('@') >= 0 && not (name.StartsWith("<", StringComparison.Ordinal))
 
 /// The attributes, name and constraint tokens of each generic parameter of a method, with the
 /// constraints mapped by remapEntity.
@@ -161,6 +182,13 @@ let private hasFixedLayout (reader: MetadataReader) (typeDef: TypeDefinition) =
     isValueType
     || typeDef.Attributes &&& TypeAttributes.LayoutMask <> TypeAttributes.AutoLayout
 
+type AddedType =
+    {
+        Name: string
+        FreshHandle: TypeDefinitionHandle
+        Row: int
+    }
+
 type AddedMethod =
     {
         Key: MethodDefinitionKey
@@ -240,12 +268,13 @@ let updatedAddedMethodRow
         CodeRva = None
     }
 
-/// The rows of the methods, fields, properties and events that one delta adds. The constructor
-/// allocates the rows in the row order of the fresh image. A property or event is added with its
-/// accessors: the edit declares the accessor methods, and the property or event must be new to its
-/// type. The constructor refuses an addition that needs rows this module does not write: a new
-/// type, a literal, static data, a parameter or generic parameter with metadata, or an instance
-/// field of a value type.
+/// The rows of the types, methods, fields, properties and events that one delta adds. The
+/// constructor allocates the rows in the row order of the fresh image. A type is added with its
+/// members, and a property or event with its accessors: the edit declares the accessor methods, and
+/// the property or event must be new to its type. The constructor refuses an addition that needs
+/// rows this module does not write: a generic or compiler-generated type, a type with an explicit
+/// layout, an abstract method, a literal, static data, a parameter or generic parameter with
+/// metadata, or an instance field of a value type that the running module holds.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
@@ -254,13 +283,6 @@ type AddedDefinitions
         freshDefinitions: DefinitionTokens,
         additions: DefinitionAdditions
     ) =
-
-    let declaringTypeRow (declaringType: TypeDefinitionHandle) =
-        let name = typeDefinitionName fresh declaringType
-
-        match baseline.Definitions.Types.TryFind name with
-        | Some token -> rowOf token
-        | None -> refuse (AdditionRefusal.Unsupported(name, "the type"))
 
     let freshTokens (keys: 'Key list) (freshTokens: Map<'Key, int>) (held: Map<'Key, int>) describe =
         keys
@@ -288,10 +310,79 @@ type AddedDefinitions
             if parameter.GetCustomAttributes().Count > 0 then
                 refuse (AdditionRefusal.Unsupported(parameterName, "the parameter with custom attributes"))
 
+    let types =
+        let firstRow = currentRowCount baseline TableNames.TypeDef + 1
+        let declared = set additions.Types
+
+        freshTokens additions.Types freshDefinitions.Types baseline.Definitions.Types id
+        |> List.mapi (fun index (name, token) ->
+            let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
+            let typeDef = fresh.GetTypeDefinition handle
+
+            if isCompilerGeneratedName (fresh.GetString typeDef.Name) then
+                refuse (AdditionRefusal.Unsupported(name, "the compiler-generated class"))
+
+            if typeDef.GetGenericParameters().Count > 0 then
+                refuse (AdditionRefusal.Unsupported(name, "the generic type"))
+
+            if
+                typeDef.Attributes &&& TypeAttributes.LayoutMask = TypeAttributes.ExplicitLayout
+                || not (typeDef.GetLayout().IsDefault)
+            then
+                refuse (AdditionRefusal.Unsupported(name, "the type with an explicit layout"))
+
+            for nested in typeDef.GetNestedTypes() do
+                if not (declared.Contains(typeDefinitionName fresh nested)) then
+                    refuse (AdditionRefusal.Unsupported(name, "the type without its nested types"))
+
+            for implementation in typeDef.GetInterfaceImplementations() do
+                if fresh.GetInterfaceImplementation(implementation).GetCustomAttributes().Count > 0 then
+                    refuse (AdditionRefusal.Unsupported(name, "the interface implementation with custom attributes"))
+
+            {
+                Name = name
+                FreshHandle = handle
+                Row = firstRow + index
+            })
+
+    let typeRows = types |> List.map (fun added -> added.FreshHandle, added.Row) |> dict
+
+    let isAddedTypeRow row =
+        row > currentRowCount baseline TableNames.TypeDef
+
+    let declaringTypeRow (declaringType: TypeDefinitionHandle) =
+        match typeRows.TryGetValue declaringType with
+        | true, row -> row
+        | _ ->
+            let name = typeDefinitionName fresh declaringType
+
+            match baseline.Definitions.Types.TryFind name with
+            | Some token -> rowOf token
+            | None -> refuse (AdditionRefusal.Unsupported(name, "the type"))
+
+    let enclosingTypeRow (added: AddedType) =
+        let enclosing = fresh.GetTypeDefinition(added.FreshHandle).GetDeclaringType()
+
+        if enclosing.IsNil then
+            None
+        else
+            Some(declaringTypeRow enclosing)
+
+    /// The keys of the declared members and of the members of the added types.
+    let memberKeys (declared: 'Key list) (handlesOf: TypeDefinition -> 'Handle seq) (keyOf: 'Handle -> 'Key) =
+        [
+            yield! declared
+            for added in types do
+                for handle in handlesOf (fresh.GetTypeDefinition added.FreshHandle) do
+                    keyOf handle
+        ]
+
     let methods =
         let firstRow = currentRowCount baseline TableNames.Method + 1
 
-        freshTokens additions.Methods freshDefinitions.Methods baseline.Definitions.Methods describeMethod
+        let keys = memberKeys additions.Methods _.GetMethods() (methodDefinitionKey fresh)
+
+        freshTokens keys freshDefinitions.Methods baseline.Definitions.Methods describeMethod
         |> List.mapi (fun index (key, token) ->
             let handle = MetadataTokens.MethodDefinitionHandle(rowOf token)
             let methodDef = fresh.GetMethodDefinition handle
@@ -330,7 +421,9 @@ type AddedDefinitions
     let fields =
         let firstRow = currentRowCount baseline TableNames.Field + 1
 
-        freshTokens additions.Fields freshDefinitions.Fields baseline.Definitions.Fields describeField
+        let keys = memberKeys additions.Fields _.GetFields() (fieldDefinitionKey fresh)
+
+        freshTokens keys freshDefinitions.Fields baseline.Definitions.Fields describeField
         |> List.mapi (fun index (key, token) ->
             let handle = MetadataTokens.FieldDefinitionHandle(rowOf token)
             let field = fresh.GetFieldDefinition handle
@@ -353,6 +446,7 @@ type AddedDefinitions
 
             if
                 not (attributes.HasFlag FieldAttributes.Static)
+                && not (typeRows.ContainsKey declaringType)
                 && hasFixedLayout fresh (fresh.GetTypeDefinition declaringType)
             then
                 refuse (AdditionRefusal.Unsupported(name, "the instance field of a type with a fixed layout"))
@@ -496,6 +590,9 @@ type AddedDefinitions
     let tokens =
         let tokens = Dictionary<int, int>()
 
+        for added in types do
+            tokens[entityToken (TypeDefinitionHandle.op_Implicit added.FreshHandle)] <- tokenOf TableNames.TypeDef added.Row
+
         for added in methods do
             tokens[entityToken (MethodDefinitionHandle.op_Implicit added.FreshHandle)] <- tokenOf TableNames.Method added.Row
 
@@ -528,7 +625,7 @@ type AddedDefinitions
     let isStatic (added: AddedField) =
         fresh.GetFieldDefinition(added.FreshHandle).Attributes.HasFlag FieldAttributes.Static
 
-    /// The token of a method or field that this delta adds, by its token in the fresh image.
+    /// The token of a type, method or field that this delta adds, by its token in the fresh image.
     member _.TryToken(freshToken: int) =
         match tokens.TryGetValue freshToken with
         | true, token -> ValueSome token
@@ -536,10 +633,13 @@ type AddedDefinitions
 
     member _.Methods = methods
 
-    /// The TypeDef rows that declare an added method or field. A property or event has its
-    /// accessors in its own type, so the methods name the types of added properties and events.
+    /// The added TypeDef rows and the TypeDef rows that declare an added method or field. A property
+    /// or event has its accessors in its own type, so the methods name the types of added properties
+    /// and events.
     member _.DeclaringTypeRows =
         [
+            for added in types do
+                added.Row
             for added in methods do
                 added.DeclaringTypeRow
             for added in fields do
@@ -548,6 +648,76 @@ type AddedDefinitions
 
     member _.TryMethod(freshHandle: MethodDefinitionHandle) =
         methods |> List.tryFind (fun added -> added.FreshHandle = freshHandle)
+
+    /// The TypeDef rows of the added types, with the base type mapped by remapEntity.
+    member _.TypeDefinitionRows(remapEntity: int -> int) : TypeDefinitionRowInfo list =
+        types
+        |> List.map (fun added ->
+            let typeDef = fresh.GetTypeDefinition added.FreshHandle
+
+            {
+                FullName = added.Name
+                RowId = added.Row
+                Attributes = typeDef.Attributes
+                Name = fresh.GetString typeDef.Name
+                NameOffset = None
+                Namespace = fresh.GetString typeDef.Namespace
+                NamespaceOffset = None
+                Extends =
+                    if typeDef.BaseType.IsNil then
+                        None
+                    else
+                        Some(typeDefOrRef (remapEntity (entityToken typeDef.BaseType)))
+                EnclosingTypeDefRowId = enclosingTypeRow added
+            })
+
+    /// The NestedClass rows of the added nested types, in nested type row order.
+    member _.NestedClassRows: NestedClassRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.Nested + 1
+
+        types
+        |> List.choose (fun added -> enclosingTypeRow added |> Option.map (fun enclosing -> added.Row, enclosing))
+        |> List.mapi (fun index (nested, enclosing) ->
+            {
+                RowId = firstRow + index
+                NestedTypeDefRowId = nested
+                EnclosingTypeDefRowId = enclosing
+            })
+
+    /// The InterfaceImpl rows of the added types, with each interface mapped by remapEntity.
+    member _.InterfaceImplRows(remapEntity: int -> int) : InterfaceImplRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.InterfaceImpl + 1
+
+        [
+            for added in types do
+                for handle in fresh.GetTypeDefinition(added.FreshHandle).GetInterfaceImplementations() do
+                    added.Row, fresh.GetInterfaceImplementation(handle).Interface
+        ]
+        |> List.mapi (fun index (row, implemented) ->
+            {
+                RowId = firstRow + index
+                ClassTypeDefRowId = row
+                Interface = typeDefOrRef (remapEntity (entityToken implemented))
+            })
+
+    /// The MethodImpl rows of the added types, the explicit interface implementations of F#, with
+    /// each method mapped by remapEntity.
+    member _.MethodImplRows(remapEntity: int -> int) : MethodImplRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.MethodImpl + 1
+
+        [
+            for added in types do
+                for handle in fresh.GetTypeDefinition(added.FreshHandle).GetMethodImplementations() do
+                    let implementation = fresh.GetMethodImplementation handle
+                    added.Row, implementation.MethodBody, implementation.MethodDeclaration
+        ]
+        |> List.mapi (fun index (row, body, declaration) ->
+            {
+                RowId = firstRow + index
+                ClassTypeDefRowId = row
+                MethodBody = methodDefOrRef (remapEntity (entityToken body))
+                MethodDeclaration = methodDefOrRef (remapEntity (entityToken declaration))
+            })
 
     member _.MethodRow(added: AddedMethod, remapSignature: byte[] -> byte[]) : MethodDefinitionRowInfo =
         let methodDef = fresh.GetMethodDefinition added.FreshHandle
@@ -748,6 +918,9 @@ type AddedDefinitions
         let firstRow = currentRowCount baseline TableNames.CustomAttribute + 1
 
         [
+            for added in types do
+                for handle in fresh.GetTypeDefinition(added.FreshHandle).GetCustomAttributes() do
+                    HCA_TypeDef(TypeDefHandle added.Row), handle
             for added in methods do
                 for handle in fresh.GetMethodDefinition(added.FreshHandle).GetCustomAttributes() do
                     HCA_MethodDef(MethodDefHandle added.Row), handle
@@ -780,22 +953,40 @@ type AddedDefinitions
                 ValueOffset = None
             })
 
+    /// The capabilities that the added definitions need. The members of an added type need only
+    /// NewTypeDefinition, except for a generic method and an explicit interface implementation.
     member _.RequiredCapabilities =
+        let existingMethods =
+            methods
+            |> List.filter (fun added -> not (isAddedTypeRow added.DeclaringTypeRow))
+
+        let existingFields =
+            fields |> List.filter (fun added -> not (isAddedTypeRow added.DeclaringTypeRow))
+
         [
-            if not (List.isEmpty methods) then
+            if not (List.isEmpty types) then
+                EditAndContinueCapability.NewTypeDefinition
+
+            if
+                types
+                |> List.exists (fun added -> fresh.GetTypeDefinition(added.FreshHandle).GetMethodImplementations().Count > 0)
+            then
+                EditAndContinueCapability.AddExplicitInterfaceImplementation
+
+            if not (List.isEmpty existingMethods) then
                 EditAndContinueCapability.AddMethodToExistingType
 
             if methods |> List.exists isGenericMethod then
                 EditAndContinueCapability.GenericAddMethodToExistingType
 
-            if fields |> List.exists isStatic then
+            if existingFields |> List.exists isStatic then
                 EditAndContinueCapability.AddStaticFieldToExistingType
 
-            if fields |> List.exists (isStatic >> not) then
+            if existingFields |> List.exists (isStatic >> not) then
                 EditAndContinueCapability.AddInstanceFieldToExistingType
 
             if
-                fields
+                existingFields
                 |> List.exists (fun added -> isGenericType (fresh.GetFieldDefinition(added.FreshHandle).GetDeclaringType()))
             then
                 EditAndContinueCapability.GenericAddFieldToExistingType
@@ -853,6 +1044,9 @@ type AddedDefinitions
 
         let nextDefinitions =
             { definitions with
+                Types =
+                    (definitions.Types, types)
+                    ||> List.fold (fun map added -> Map.add added.Name (tokenOf TableNames.TypeDef added.Row) map)
                 Methods =
                     (definitions.Methods, methods)
                     ||> List.fold (fun map added -> Map.add added.Key (tokenOf TableNames.Method added.Row) map)

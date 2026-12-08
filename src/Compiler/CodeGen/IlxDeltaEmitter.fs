@@ -1220,6 +1220,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         // The field signatures and attribute constructors can append reference rows, so these rows
         // are built before the writer reads the reference rows.
+        let typeDefinitionRows = additions.TypeDefinitionRows references.Entity
+        let interfaceImplRows = additions.InterfaceImplRows references.Entity
+        let methodImplRows = additions.MethodImplRows references.Entity
         let fieldRows = additions.FieldRows references.Signature
         let propertyRows = additions.PropertyRows references.Signature
         let eventRows = additions.EventRows references.Entity
@@ -1258,10 +1261,10 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 encId
                 encBaseId
                 baseline.ModuleId
-                []
-                []
-                []
-                []
+                typeDefinitionRows
+                additions.NestedClassRows
+                interfaceImplRows
+                methodImplRows
                 []
                 methodRows
                 additions.ParameterRows
