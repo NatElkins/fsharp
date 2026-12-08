@@ -1001,7 +1001,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     let freshDefinitions = readDefinitionTokens freshReader
 
     let additions =
-        AddedDefinitions(baseline, freshReader, freshDefinitions, request.Additions)
+        AddedDefinitions(baseline, originalReader, freshReader, freshDefinitions, request.Additions)
 
     let builder =
         IlDeltaStreamBuilder((currentHeapOffsets baseline).UserStringHeapStart, currentRowCount baseline TableNames.StandAloneSig)
@@ -1223,7 +1223,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 match baseline.Chain.AddedMethods.TryFind(rowOf token) with
                 | Some addedMethod ->
                     rowOf token,
-                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature,
+                    updatedAddedMethodRow freshReader freshHandle key (rowOf token) addedMethod references.Signature references.Entity,
                     ValueSome(fun () -> addedMethod.Code)
                 | None ->
                     let row = originalRow TableNames.Method name token
@@ -1411,6 +1411,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         // The field signatures and attribute constructors can append reference rows, so these rows
         // are built before the writer reads the reference rows.
         let fieldRows = additions.FieldRows references.Signature
+        let propertyRows = additions.PropertyRows references.Signature
+        let eventRows = additions.EventRows references.Entity
+        let constraintRows = additions.GenericParamConstraintRows references.Entity
         let customAttributeRows = additions.CustomAttributeRows references.Entity
 
         let updates =
@@ -1457,14 +1460,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 references.MemberRefRows
                 references.MethodSpecRows
                 references.TypeSpecRows
-                []
-                []
+                additions.GenericParamRows
+                constraintRows
                 references.AssemblyRefRows
-                []
-                []
-                []
-                []
-                []
+                propertyRows
+                eventRows
+                additions.PropertyMapRows
+                additions.EventMapRows
+                additions.MethodSemanticsRows
                 streams.StandaloneSignatures
                 customAttributeRows
                 userStringUpdates
@@ -1498,7 +1501,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                         None)
                 |> Map.ofList
 
-            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows, addedCode)
+            additions.Extend(baseline.Definitions, references.ExtendChain baseline.Chain, methodRows, fieldRows, constraintRows, addedCode)
 
         let nextChain =
             { chain with

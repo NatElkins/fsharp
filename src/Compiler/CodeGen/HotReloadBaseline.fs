@@ -87,6 +87,9 @@ type AddedMethodDefinition =
         Signature: byte[]
         /// The sequence number, attributes and name of each parameter.
         Parameters: (int * System.Reflection.ParameterAttributes * string) list
+        /// The attributes, name and constraint tokens, in the running module's token space, of each
+        /// generic parameter.
+        GenericParameters: (System.Reflection.GenericParameterAttributes * string * int list) list
         /// The code that the delta added, as IlxDeltaEmitter compares bodies. A later delta that
         /// changes the method compares with it until DeltaChain.ChangedCode holds the method.
         Code: byte[]
@@ -117,6 +120,14 @@ type DeltaChain =
         /// The signatures of the fields that deltas added, in the running module's token space, by
         /// Field row.
         AddedFields: Map<int, byte[]>
+        /// The PropertyMap and EventMap rows that deltas added, by TypeDef row.
+        PropertyMaps: Map<int, int>
+        EventMaps: Map<int, int>
+        /// The declaring type, name and index parameter types of each property that deltas added,
+        /// which tell two properties apart.
+        AddedProperties: Set<string * string * ILType list>
+        /// The declaring type and name of each event that deltas added.
+        AddedEvents: Set<string * string>
         /// The last code of each method whose code a delta changed, by method token, as
         /// IlxDeltaEmitter compares bodies.
         ChangedCode: Map<int, byte[]>
@@ -140,6 +151,10 @@ let emptyDeltaChain =
         TypeSpecifications = Map.empty
         AddedMethods = Map.empty
         AddedFields = Map.empty
+        PropertyMaps = Map.empty
+        EventMaps = Map.empty
+        AddedProperties = Set.empty
+        AddedEvents = Set.empty
         ChangedCode = Map.empty
         UnprovenClasses = Set.empty
     }

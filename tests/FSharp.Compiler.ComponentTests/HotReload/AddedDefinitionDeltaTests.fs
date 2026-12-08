@@ -230,15 +230,14 @@ let ``Added methods and fields get rows in generation 1 and update in place in g
     Assert.Equal<EditAndContinueCapability list>([ EditAndContinueCapability.Baseline ], generations.Second.RequiredCapabilities)
     Assert.Equal(generations.First.GenerationId, generations.Second.BaseGenerationId)
 
-[<Fact>]
-let ``Added method and fields generations validate with mdv`` () =
-    let generations = emitGenerations "AddedMembersMdv"
+/// The mdv dump of the original image and its deltas. Skips the test when mdv is not on PATH.
+let private mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
     let directory = TestFramework.createTemporaryDirectory ()
-    let assemblyPath = Path.Combine(directory.FullName, "AddedMembersMdv.dll")
-    File.WriteAllBytes(assemblyPath, generations.Original.Assembly)
+    let assemblyPath = Path.Combine(directory.FullName, $"{assemblyName}.dll")
+    File.WriteAllBytes(assemblyPath, original.Assembly)
 
     let generationArguments =
-        [ generations.First; generations.Second ]
+        deltas
         |> List.mapi (fun index delta ->
             let metadataPath = Path.Combine(directory.FullName, $"{index + 1}.meta")
             let ilPath = Path.Combine(directory.FullName, $"{index + 1}.il")
@@ -260,7 +259,10 @@ let ``Added method and fields generations validate with mdv`` () =
             ValueNone
 
     match mdv with
-    | ValueNone -> Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+    | ValueNone ->
+        // Assert.Skip throws, so no test reads this dump.
+        Assert.Skip("metadata-tools (mdv) CLI not found on PATH.")
+        ""
     | ValueSome mdv ->
         use mdv = mdv
         let stdout = mdv.StandardOutput.ReadToEndAsync()
@@ -269,9 +271,15 @@ let ``Added method and fields generations validate with mdv`` () =
         let dump = stdout.Result
         Assert.True(mdv.ExitCode = 0 && String.IsNullOrWhiteSpace stderr.Result, $"mdv failed: {stderr.Result}\n{dump}")
         Assert.DoesNotContain("<bad metadata>", dump)
+        dump
 
-        for name in [ "'Scale'"; "'count'"; "'increment'"; "'amount'" ] do
-            Assert.Contains(name, dump)
+[<Fact>]
+let ``Added method and fields generations validate with mdv`` () =
+    let generations = emitGenerations "AddedMembersMdv"
+    let dump = mdvDump "AddedMembersMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Scale'"; "'count'"; "'increment'"; "'amount'" ] do
+        Assert.Contains(name, dump)
 
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
@@ -377,8 +385,13 @@ let ``An added function that nothing calls applies through the runtime with its 
 #endif
 
 [<Theory>]
-[<InlineData("", "    member _.Total = 5", "", "get_Total", "", "Sample.Counter::Total", "an accessor of the property")>]
-[<InlineData("", "    static member Pick<'T>(value: 'T) = value", "", "Pick", "", "Sample.Counter::Pick", "the generic method")>]
+[<InlineData("",
+             "    static member Pick<[<System.CLSCompliant(true)>] 'T>(value: 'T) = value",
+             "",
+             "Pick",
+             "",
+             "Sample.Counter::Pick<T>",
+             "the generic parameter with custom attributes")>]
 [<InlineData("",
              "    static member Pad([<System.Runtime.InteropServices.Optional; System.Runtime.InteropServices.DefaultParameterValue(3)>] width: int) = width",
              "",
@@ -541,4 +554,605 @@ let ``The updated types resolve after the runtime applies an added field`` () =
     extra.SetValue(instance, box 42)
     Assert.Equal(42, extra.GetValue instance :?> int)
     Assert.Equal(2, assembly.GetType("Sample").GetMethod("getValue").Invoke(null, [||]) :?> int)
+#endif
+
+[<Theory>]
+[<InlineData("    member _.Total with get () = 5\n",
+             "    member _.Total with get () = 5 and set (_: int) = ()\n",
+             "set_Total",
+             "Sample.Counter::Total",
+             "an accessor of the existing property")>]
+[<InlineData("",
+             "    member _.Total with get () = 5 and set (_: int) = ()\n",
+             "get_Total",
+             "Sample.Counter::Total",
+             "the property without all of its accessors")>]
+[<InlineData("",
+             "    let changed = Event<int>()\n    [<CLIEvent>]\n    member _.Changed = changed.Publish\n",
+             "add_Changed",
+             "Sample.Counter::Changed",
+             "the event without all of its accessors")>]
+let ``An added accessor needs a new property or event and each of its accessors``
+    (baselineExtra: string)
+    (freshExtra: string)
+    (addedMethod: string)
+    (definition: string)
+    (reason: string)
+    =
+    let original = compileImage "AddedAccessor" (counterSource (baselineExtra + baselineMembers))
+    let fresh = compileImage "AddedAccessor" (counterSource (freshExtra + baselineMembers))
+
+    let result =
+        emit
+            (baselineOf original)
+            fresh
+            {
+                Updated = []
+                AddedMethods = [ addedMethod ]
+                AddedFields = []
+            }
+
+    Assert.Equal(Result.Error(BodyEditRefusal.UnsupportedAddition(definition, reason)), result)
+
+/// Counter in three generations. Generation 0 has the property Start, so Counter has a PropertyMap
+/// row and no EventMap row. Generation 1 adds the event Changed, the auto property Label and the
+/// static val seed, which F# compiles to the field seed@ and a private static property.
+/// Generation 2 adds the property Doubled and the event Reset, so it reuses the original
+/// PropertyMap row and the EventMap row of generation 1.
+let private memberSource generation =
+    [
+        if generation >= 1 then
+            "    let changed = Event<int>()"
+        if generation >= 2 then
+            "    let reset = Event<unit>()"
+        if generation >= 1 then
+            "    [<DefaultValue>]"
+            "    static val mutable private seed: int"
+            "    [<CLIEvent>]"
+            "    member _.Changed = changed.Publish"
+        if generation >= 2 then
+            "    [<CLIEvent>]"
+            "    member _.Reset = reset.Publish"
+        if generation >= 1 then
+            "    member val Label = \"a\" with get, set"
+        "    member _.Start = 0"
+        if generation >= 2 then
+            "    member _.Doubled = Counter.seed * 2"
+        match generation with
+        | 0 -> "    member _.Next() = 1"
+        | 1 ->
+            "    member _.Next() =\n        Counter.seed <- Counter.seed + 1\n        changed.Trigger Counter.seed\n        Counter.seed"
+        | _ ->
+            "    member _.Next() =\n        Counter.seed <- Counter.seed + 10\n        changed.Trigger Counter.seed\n        reset.Trigger()\n        Counter.seed"
+    ]
+    |> String.concat "\n"
+    |> counterSource
+
+/// The Semantics, MethodDef row and association (table, row) of each MethodSemantics row of a
+/// delta, read from its table bytes: MetadataReader has no reader for this table.
+let private methodSemantics (delta: IlxDelta) =
+    withDeltaReader delta.Metadata (fun reader ->
+        let table = TableIndex.MethodSemantics
+        let offset = reader.GetTableMetadataOffset table
+        let rowSize = reader.GetTableRowSize table
+        // Semantics is 2 bytes. The Method and Association indexes have one size in a delta.
+        Assert.True(rowSize = 6 || rowSize = 10, $"MethodSemantics row size {rowSize}")
+        let indexSize = (rowSize - 2) / 2
+
+        let read position size =
+            if size = 2 then
+                int (BitConverter.ToUInt16(delta.Metadata, position))
+            else
+                BitConverter.ToInt32(delta.Metadata, position)
+
+        [
+            for row in 0 .. reader.GetTableRowCount table - 1 do
+                let start = offset + row * rowSize
+                let association = read (start + 2 + indexSize) indexSize
+
+                enum<MethodSemanticsAttributes> (read start 2),
+                read (start + 2) indexSize,
+                ((if association &&& 1 = 0 then
+                      TableNames.Event.Index
+                  else
+                      TableNames.Property.Index),
+                 association >>> 1)
+        ])
+
+type private MemberGenerations =
+    {
+        Original: Image
+        First: IlxDelta
+        Second: IlxDelta
+    }
+
+let private emitMemberGenerations assemblyName =
+    let original = compileImage assemblyName (memberSource 0)
+
+    let first =
+        emitted
+            (baselineOf original)
+            (compileImage assemblyName (memberSource 1))
+            {
+                Updated = [ ".ctor"; "Next" ]
+                AddedMethods = [ "get_seed"; "set_seed"; "add_Changed"; "remove_Changed"; "get_Label"; "set_Label" ]
+                AddedFields = [ "changed"; "seed@"; "Label@" ]
+            }
+
+    let second =
+        emitted
+            first.NextBaseline
+            (compileImage assemblyName (memberSource 2))
+            {
+                Updated = [ ".ctor"; "Next" ]
+                AddedMethods = [ "add_Reset"; "remove_Reset"; "get_Doubled" ]
+                AddedFields = [ "reset" ]
+            }
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``Added properties and events get map, member and semantics rows in two generations`` () =
+    let generations = emitMemberGenerations "AddedPropertiesEvents"
+    let baseline = baselineOf generations.Original
+    let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
+    let counter = baseline.Definitions.Types["Sample.Counter"]
+    Assert.Equal(1, rowCount TableNames.PropertyMap)
+    Assert.Equal(0, rowCount TableNames.EventMap)
+
+    let property = rowCount TableNames.Property
+    let semantics = rowCount TableNames.MethodSemantics
+
+    let methods = rowCount TableNames.Method
+
+    // The writer chooses the order of independent log groups. Each AddProperty or AddEvent entry
+    // must name the map row and precede its member row, and a new map row must precede the
+    // entry that names it.
+    let memberPairs delta =
+        let log = fst (encTables delta)
+
+        [
+            for index in 0 .. log.Length - 2 do
+                match log[index] with
+                | table, mapRow, operation when
+                    operation = int EditAndContinueOperation.AddProperty
+                    || operation = int EditAndContinueOperation.AddEvent
+                    ->
+                    let memberTable, memberRow, _ = log[index + 1]
+                    (table, mapRow), (memberTable, memberRow)
+                | _ -> ()
+        ]
+        |> List.sort
+
+    let logged delta entry =
+        fst (encTables delta) |> Array.tryFindIndex ((=) entry)
+
+    let propertyMap, eventMap = TableNames.PropertyMap.Index, TableNames.EventMap.Index
+    let propertyTable, eventTable = TableNames.Property.Index, TableNames.Event.Index
+
+    Assert.Equal<((int * int) * (int * int)) list>(
+        [
+            (eventMap, 1), (eventTable, 1)
+            (propertyMap, 1), (propertyTable, property + 1)
+            (propertyMap, 1), (propertyTable, property + 2)
+        ],
+        memberPairs generations.First
+    )
+
+    Assert.True(
+        logged generations.First (update TableNames.EventMap 1) < logged generations.First (add TableNames.EventMap 1 EditAndContinueOperation.AddEvent)
+    )
+
+    // Generation 2 reuses the original PropertyMap row and the EventMap row of generation 1.
+    Assert.Equal<((int * int) * (int * int)) list>(
+        [
+            (eventMap, 1), (eventTable, 2)
+            (propertyMap, 1), (propertyTable, property + 3)
+        ],
+        memberPairs generations.Second
+    )
+
+    Assert.DoesNotContain(fst (encTables generations.Second), (fun (table, _, operation) -> (table = propertyMap || table = eventMap) && operation = 0))
+
+    // The MethodSemantics rows follow the HasSemantics order of their associations: the rows of
+    // event 1 sort before those of property 2. Generation 1 adds get_seed, set_seed, add_Changed,
+    // remove_Changed, get_Label and set_Label, in that row order, and generation 2 adds add_Reset,
+    // remove_Reset and get_Doubled.
+    let eventRow row = TableNames.Event.Index, row
+    let propertyRow row = TableNames.Property.Index, row
+
+    Assert.Equal<(MethodSemanticsAttributes * int * (int * int)) list>(
+        [
+            MethodSemanticsAttributes.Adder, methods + 3, eventRow 1
+            MethodSemanticsAttributes.Remover, methods + 4, eventRow 1
+            MethodSemanticsAttributes.Getter, methods + 1, propertyRow (property + 1)
+            MethodSemanticsAttributes.Setter, methods + 2, propertyRow (property + 1)
+            MethodSemanticsAttributes.Getter, methods + 5, propertyRow (property + 2)
+            MethodSemanticsAttributes.Setter, methods + 6, propertyRow (property + 2)
+        ],
+        methodSemantics generations.First
+    )
+
+    Assert.Equal<(MethodSemanticsAttributes * int * (int * int)) list>(
+        [
+            MethodSemanticsAttributes.Adder, methods + 7, eventRow 2
+            MethodSemanticsAttributes.Remover, methods + 8, eventRow 2
+            MethodSemanticsAttributes.Getter, methods + 9, propertyRow (property + 3)
+        ],
+        methodSemantics generations.Second
+    )
+
+    for delta, rows in [ generations.First, [ semantics + 1 .. semantics + 6 ]; generations.Second, [ semantics + 7 .. semantics + 9 ] ] do
+        Assert.Equal<int list>(
+            rows,
+            snd (encTables delta)
+            |> Array.filter (fun (table, _) -> table = TableNames.MethodSemantics.Index)
+            |> Array.map snd
+            |> Array.toList
+        )
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.AddStaticFieldToExistingType
+            EditAndContinueCapability.AddInstanceFieldToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    Assert.Equal<int list>([ counter ], generations.First.UpdatedTypeTokens)
+    Assert.Equal<int list>([ counter ], generations.Second.UpdatedTypeTokens)
+
+    // CLIEvent marks each event, so each generation adds a CustomAttribute row with an Event parent.
+    for delta, eventRow in [ generations.First, 1; generations.Second, 2 ] do
+        let parents =
+            withDeltaReader delta.Metadata (fun reader ->
+                reader.CustomAttributes
+                |> Seq.map (fun handle -> MetadataTokens.GetToken(reader.GetCustomAttribute(handle).Parent))
+                |> Seq.toList)
+
+        Assert.Contains(0x14000000 ||| eventRow, parents)
+
+[<Fact>]
+let ``Added property and event generations validate with mdv`` () =
+    let generations = emitMemberGenerations "AddedPropertiesEventsMdv"
+
+    let dump =
+        mdvDump "AddedPropertiesEventsMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Changed'"; "'Label'"; "'seed'"; "'seed@'"; "'Reset'"; "'Doubled'" ] do
+        Assert.Contains(name, dump)
+
+#if NETCOREAPP
+/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
+/// agent does with the handlers that System.Private.CoreLib names.
+let private applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+
+    let updatedTypes =
+        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
+
+    for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
+        let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
+
+        match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
+        | null -> ()
+        | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
+
+[<FactForNETCOREAPP>]
+let ``Added properties and events apply through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitMemberGenerations "AddedPropertiesEventsRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let counterType = assembly.GetType("Sample+Counter", true)
+    let next (counter: obj) = counterType.GetMethod("Next").Invoke(counter, [||]) :?> int
+    applyWithHandlers assembly generations.First
+
+    let counter = Activator.CreateInstance counterType
+    let changes = Collections.Generic.List<int>()
+    counterType.GetEvent("Changed").AddEventHandler(counter, Handler<int>(fun _ value -> changes.Add value))
+    Assert.Equal(1, next counter)
+    Assert.Equal(2, next counter)
+    Assert.Equal<int seq>([ 1; 2 ], changes)
+
+    let label = counterType.GetProperty "Label"
+    Assert.Equal("a", label.GetValue counter :?> string)
+    label.SetValue(counter, "b")
+    Assert.Equal("b", label.GetValue counter :?> string)
+
+    let seed =
+        counterType.GetProperty("seed", BindingFlags.NonPublic ||| BindingFlags.Static)
+
+    Assert.Equal(2, seed.GetValue null :?> int)
+    applyWithHandlers assembly generations.Second
+
+    let counter = Activator.CreateInstance counterType
+    let mutable resets = 0
+    counterType.GetEvent("Reset").AddEventHandler(counter, Handler<unit>(fun _ () -> resets <- resets + 1))
+    Assert.Equal(12, next counter)
+    Assert.Equal(1, resets)
+    Assert.Equal(24, counterType.GetProperty("Doubled").GetValue counter :?> int)
+#endif
+
+/// Generation 1 adds the generic methods Pick and Close, where Close constrains its type parameter
+/// to IDisposable, and calls Pick from Next. Generation 2 changes the body of Pick.
+let private genericSource generation =
+    let pick =
+        if generation = 2 then
+            "    static member Pick<'T>(value: 'T) = [ value; value ]"
+        else
+            "    static member Pick<'T>(value: 'T) = [ value ]"
+
+    match generation with
+    | 0 -> counterSource baselineMembers
+    | _ ->
+        counterSource (
+            String.concat
+                "\n"
+                [
+                    pick
+                    "    static member Close<'T when 'T :> System.IDisposable>(value: 'T) = value.Dispose()"
+                    "    member _.Next() = (Counter.Pick 41).Length + 41"
+                ]
+        )
+
+let private emitGenericGenerations assemblyName =
+    let original = compileImage assemblyName (genericSource 0)
+
+    let first =
+        emitted
+            (baselineOf original)
+            (compileImage assemblyName (genericSource 1))
+            {
+                Updated = [ "Next" ]
+                AddedMethods = [ "Pick"; "Close" ]
+                AddedFields = []
+            }
+
+    let second =
+        emitted
+            first.NextBaseline
+            (compileImage assemblyName (genericSource 2))
+            {
+                Updated = [ "Pick" ]
+                AddedMethods = []
+                AddedFields = []
+            }
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``Added generic methods get generic parameter and constraint rows, and update in place`` () =
+    let generations = emitGenericGenerations "AddedGenericMethods"
+    let baseline = baselineOf generations.Original
+    let rowCount (table: TableName) = baseline.Metadata.TableRowCounts[table.Index]
+    let pickRow = rowCount TableNames.Method + 1
+    let closeRow = pickRow + 1
+    let genericParam = rowCount TableNames.GenericParam
+    let constraintRow = rowCount TableNames.GenericParamConstraint + 1
+
+    let genericLog delta =
+        fst (encTables delta)
+        |> Array.filter (fun (table, _, _) ->
+            table = TableNames.GenericParam.Index
+            || table = TableNames.GenericParamConstraint.Index)
+
+    Assert.Equal<(int * int * int)[]>(
+        [|
+            update TableNames.GenericParam (genericParam + 1)
+            update TableNames.GenericParam (genericParam + 2)
+            update TableNames.GenericParamConstraint constraintRow
+        |],
+        genericLog generations.First
+    )
+
+    // The GenericParam rows name the added methods as their owners, in method row order, and the
+    // constraint names the GenericParam row of Close. A delta's string offsets continue the
+    // baseline heap, so mdv checks the names.
+    withDeltaReader generations.First.Metadata (fun reader ->
+        let owners =
+            [
+                for row in 1..2 do
+                    let parameter = reader.GetGenericParameter(MetadataTokens.GenericParameterHandle row)
+                    MetadataTokens.GetToken(parameter.Parent: EntityHandle), parameter.Index
+            ]
+
+        Assert.Equal<(int * int) list>([ 0x06000000 ||| pickRow, 0; 0x06000000 ||| closeRow, 0 ], owners)
+
+        let constraintDef =
+            reader.GetGenericParameterConstraint(MetadataTokens.GenericParameterConstraintHandle 1)
+
+        Assert.Equal(0x2A000000 ||| (genericParam + 2), MetadataTokens.GetToken(GenericParameterHandle.op_Implicit constraintDef.Parameter: EntityHandle)))
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [
+            EditAndContinueCapability.Baseline
+            EditAndContinueCapability.AddMethodToExistingType
+            EditAndContinueCapability.GenericAddMethodToExistingType
+        ],
+        generations.First.RequiredCapabilities
+    )
+
+    // Generation 2 updates the body of the generic method that generation 1 added.
+    Assert.Empty(genericLog generations.Second)
+    Assert.Contains(update TableNames.Method pickRow, fst (encTables generations.Second))
+    Assert.Equal<int list>([ 0x06000000 ||| pickRow ], generations.Second.UpdatedMethodTokens)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.GenericUpdateMethod ],
+        generations.Second.RequiredCapabilities
+    )
+
+[<Fact>]
+let ``A later change to the constraint of an added generic method is refused`` () =
+    let generations = emitGenericGenerations "AddedGenericConstraint"
+
+    let changed =
+        (genericSource 1)
+            .Replace("'T when 'T :> System.IDisposable>(value: 'T) = value.Dispose()", "'T when 'T :> System.IComparable>(value: 'T) = ignore value")
+
+    let result =
+        emit
+            generations.First.NextBaseline
+            (compileImage "AddedGenericConstraint" changed)
+            {
+                Updated = [ "Close" ]
+                AddedMethods = []
+                AddedFields = []
+            }
+
+    Assert.Equal(Result.Error(BodyEditRefusal.MetadataChanged("Sample.Counter::Close", "its generic parameters")), result)
+
+[<Fact>]
+let ``Added generic method generations validate with mdv`` () =
+    let generations = emitGenericGenerations "AddedGenericMethodsMdv"
+
+    let dump =
+        mdvDump "AddedGenericMethodsMdv" generations.Original [ generations.First; generations.Second ]
+
+    for name in [ "'Pick'"; "'Close'"; "'T'"; "System.IDisposable" ] do
+        Assert.Contains(name, dump)
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``Added generic methods apply through the runtime for two generations`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitGenericGenerations "AddedGenericMethodsRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let counterType = assembly.GetType("Sample+Counter", true)
+    let getValue () = assembly.GetType("Sample").GetMethod("getValue").Invoke(null, [||]) :?> int
+
+    let pick (value: obj) =
+        counterType.GetMethod("Pick").MakeGenericMethod(value.GetType()).Invoke(null, [| value |]) :?> Collections.IEnumerable
+        |> Seq.cast<obj>
+        |> Seq.toList
+
+    Assert.Equal(1, getValue ())
+    applyWithHandlers assembly generations.First
+    Assert.Equal(42, getValue ())
+    Assert.Equal<obj list>([ box "a" ], pick "a")
+
+    let stream = new IO.MemoryStream()
+    counterType.GetMethod("Close").MakeGenericMethod(typeof<IO.MemoryStream>).Invoke(null, [| stream |]) |> ignore
+    Assert.False(stream.CanRead)
+
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(43, getValue ())
+    Assert.Equal<obj list>([ box "a"; box "a" ], pick "a")
+#endif
+
+/// Lookup has the indexer Item(int). Generation 1 adds the overload Item(string), and generation 2
+/// adds Item(int64). Each is a new property with the name Item.
+let private indexerSource (overloads: string list) =
+    String.concat
+        "\n"
+        [
+            "module Sample"
+            "type Lookup() ="
+            "    member _.Item with get (index: int) = index + 1"
+            yield! overloads
+        ]
+
+let private stringIndexer =
+    "    member _.Item with get (index: string) = index.Length + 20"
+
+let private int64Indexer = "    member _.Item with get (index: int64) = int index * 2"
+
+/// The key of the one method with the name that the image holds and the baseline does not.
+let private newMethodKey (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (name: string) =
+    withImageReader image.Assembly (fun reader ->
+        reader.MethodDefinitions
+        |> Seq.map (HotReloadMetadataIdentity.methodDefinitionKey reader)
+        |> Seq.filter (fun key -> key.Name = name && not (baseline.Definitions.Methods.ContainsKey key))
+        |> Seq.exactlyOne)
+
+let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image) (names: string list) =
+    emitMethodBodyDelta
+        {
+            Baseline = baseline
+            UpdatedMethods = []
+            Additions =
+                {
+                    Methods = names |> List.map (newMethodKey baseline image)
+                    Fields = []
+                }
+            Image = image.Assembly
+            Pdb = Some image.Pdb
+            ProvenClosureClasses = Map.empty
+        }
+
+let private emittedDelta result =
+    match result with
+    | Ok(ValueSome delta) -> delta
+    | Ok ValueNone -> failwith "The request produced no delta."
+    | Result.Error(refusal: BodyEditRefusal) -> failwith refusal.Message
+
+let private emitIndexerGenerations assemblyName =
+    let original = compileImage assemblyName (indexerSource [])
+
+    let first =
+        addMethods (baselineOf original) (compileImage assemblyName (indexerSource [ stringIndexer ])) [ "get_Item" ]
+        |> emittedDelta
+
+    let second =
+        addMethods first.NextBaseline (compileImage assemblyName (indexerSource [ stringIndexer; int64Indexer ])) [ "get_Item" ]
+        |> emittedDelta
+
+    {
+        Original = original
+        First = first
+        Second = second
+    }
+
+[<Fact>]
+let ``An added indexer overload is a new property in each generation`` () =
+    let generations = emitIndexerGenerations "AddedIndexer"
+    let baseline = baselineOf generations.Original
+    let property = baseline.Metadata.TableRowCounts[TableNames.Property.Index]
+
+    for delta, row in [ generations.First, property + 1; generations.Second, property + 2 ] do
+        let log = fst (encTables delta)
+        let addProperty = Array.findIndex ((=) (add TableNames.PropertyMap 1 EditAndContinueOperation.AddProperty)) log
+        Assert.Equal(update TableNames.Property row, log[addProperty + 1])
+
+    // Item(string) is a property that generation 1 added, so a setter is an accessor of it.
+    let withSetter =
+        compileImage
+            "AddedIndexer"
+            (indexerSource [ stringIndexer + " and set (index: string) (value: int) = ()" ])
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.UnsupportedAddition("Sample.Lookup::Item", "an accessor of the existing property")),
+        addMethods generations.First.NextBaseline withSetter [ "set_Item" ]
+    )
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``Added indexer overloads read through an instance created before the updates`` () =
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let generations = emitIndexerGenerations "AddedIndexerRuntime"
+    let assembly = Assembly.Load generations.Original.Assembly
+    let lookupType = assembly.GetType("Sample+Lookup", true)
+    let lookup = Activator.CreateInstance lookupType
+
+    let get (index: obj) =
+        lookupType.GetProperty("Item", [| index.GetType() |]).GetValue(lookup, [| index |]) :?> int
+
+    Assert.Equal(6, get 5)
+    applyWithHandlers assembly generations.First
+    Assert.Equal(6, get 5)
+    Assert.Equal(23, get "abc")
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(6, get 5)
+    Assert.Equal(23, get "abc")
+    Assert.Equal(8, get 4L)
 #endif

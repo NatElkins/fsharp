@@ -1,6 +1,6 @@
-/// Rows for the methods and fields that an edit adds to types the running module holds. The body
-/// emitter asks for the token of an added definition while it rewrites the bodies, and for the
-/// rows of every addition when it writes the delta.
+/// Rows for the methods, fields, properties and events that an edit adds to types the running
+/// module holds. The body emitter asks for the token of an added definition while it rewrites the
+/// bodies, and for the rows of every addition when it writes the delta.
 module internal FSharp.Compiler.IlxDeltaAddedDefinitions
 
 open System
@@ -12,11 +12,13 @@ open System.Reflection.Metadata.Ecma335
 open FSharp.Compiler.AbstractIL.BinaryConstants
 open FSharp.Compiler.AbstractIL.DeltaMetadataTypes
 open FSharp.Compiler.AbstractIL.ILDeltaHandles
+open FSharp.Compiler.CodeGen
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReloadMetadataIdentity
 
 /// The definitions that an edit adds to types the running module holds, keyed as
-/// HotReloadMetadataIdentity reads them from the fresh image.
+/// HotReloadMetadataIdentity reads them from the fresh image. A property or event has no key here:
+/// the edit declares its accessors, and the property or event comes with them.
 type DefinitionAdditions =
     {
         Methods: MethodDefinitionKey list
@@ -52,48 +54,96 @@ let private describeMethod (key: MethodDefinitionKey) = $"{key.DeclaringType}::{
 
 let private describeField (key: FieldDefinitionKey) = $"{key.DeclaringType}::{key.Name}"
 
+let private typeDefOrRef token =
+    match token >>> 24 with
+    | 0x02 -> TDR_TypeDef(TypeDefHandle(rowOf token))
+    | 0x01 -> TDR_TypeRef(TypeRefHandle(rowOf token))
+    | _ -> TDR_TypeSpec(TypeSpecHandle(rowOf token))
+
+/// The attributes, name and constraint tokens of each generic parameter of a method, with the
+/// constraints mapped by remapEntity.
+let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) (remapEntity: int -> int) =
+    [
+        for handle in methodDef.GetGenericParameters() do
+            let parameter = reader.GetGenericParameter handle
+
+            parameter.Attributes,
+            reader.GetString parameter.Name,
+            [
+                for constraintHandle in parameter.GetConstraints() do
+                    remapEntity (entityToken (reader.GetGenericParameterConstraint(constraintHandle).Type))
+            ]
+    ]
+
 let private currentRowCount (baseline: HotReloadBaseline.FSharpEmitBaseline) (table: TableName) =
     baseline.Metadata.TableRowCounts[table.Index]
     + baseline.Chain.TableEntriesAdded[table.Index]
 
-/// The kind and name of the property or event that has the method as an accessor.
+/// A property or event, which owns its accessor methods.
+[<RequireQualifiedAccess>]
+type AccessorOwner =
+    | Property of PropertyDefinitionHandle
+    | Event of EventDefinitionHandle
+
+/// The accessors of a property or event with their semantics, in the order Roslyn writes the
+/// MethodSemantics rows of one owner.
+let private accessors (reader: MetadataReader) (owner: AccessorOwner) =
+    match owner with
+    | AccessorOwner.Property handle ->
+        let accessors = reader.GetPropertyDefinition(handle).GetAccessors()
+
+        [
+            MethodSemanticsAttributes.Getter, accessors.Getter
+            MethodSemanticsAttributes.Setter, accessors.Setter
+            for other in accessors.Others do
+                MethodSemanticsAttributes.Other, other
+        ]
+    | AccessorOwner.Event handle ->
+        let accessors = reader.GetEventDefinition(handle).GetAccessors()
+
+        [
+            MethodSemanticsAttributes.Adder, accessors.Adder
+            MethodSemanticsAttributes.Remover, accessors.Remover
+            MethodSemanticsAttributes.Raiser, accessors.Raiser
+            for other in accessors.Others do
+                MethodSemanticsAttributes.Other, other
+        ]
+    |> List.filter (fun (_, handle) -> not handle.IsNil)
+
+let private ownerName (reader: MetadataReader) (owner: AccessorOwner) =
+    match owner with
+    | AccessorOwner.Property handle -> reader.GetString(reader.GetPropertyDefinition(handle).Name)
+    | AccessorOwner.Event handle -> reader.GetString(reader.GetEventDefinition(handle).Name)
+
+let private ownerKind (owner: AccessorOwner) =
+    match owner with
+    | AccessorOwner.Property _ -> "property"
+    | AccessorOwner.Event _ -> "event"
+
+/// The declaring type, name and index parameter types tell two properties apart. The property type
+/// is left out, so a property that differs from a held one only in its type matches it and stays
+/// refused.
+let private propertyIdentity (key: PropertyDefinitionKey) =
+    key.DeclaringType, key.Name, key.IndexParameterTypes
+
+/// An event cannot be overloaded, so its declaring type and name tell it apart.
+let private eventIdentity (key: EventDefinitionKey) = key.DeclaringType, key.Name
+
+/// The property or event that has the method as an accessor.
 let private accessorOwner (reader: MetadataReader) (handle: MethodDefinitionHandle) =
     let declaringType =
         reader.GetTypeDefinition(reader.GetMethodDefinition(handle).GetDeclaringType())
 
-    let isAccessor (accessors: MethodDefinitionHandle seq) = accessors |> Seq.contains handle
+    let owners =
+        [
+            for property in declaringType.GetProperties() do
+                AccessorOwner.Property property
+            for event in declaringType.GetEvents() do
+                AccessorOwner.Event event
+        ]
 
-    let property =
-        declaringType.GetProperties()
-        |> Seq.tryPick (fun propertyHandle ->
-            let property = reader.GetPropertyDefinition propertyHandle
-            let accessors = property.GetAccessors()
-
-            if isAccessor [ yield accessors.Getter; yield accessors.Setter; yield! accessors.Others ] then
-                Some("an accessor of the property", reader.GetString property.Name)
-            else
-                None)
-
-    match property with
-    | Some _ -> property
-    | None ->
-        declaringType.GetEvents()
-        |> Seq.tryPick (fun eventHandle ->
-            let event = reader.GetEventDefinition eventHandle
-            let accessors = event.GetAccessors()
-
-            if
-                isAccessor
-                    [
-                        yield accessors.Adder
-                        yield accessors.Remover
-                        yield accessors.Raiser
-                        yield! accessors.Others
-                    ]
-            then
-                Some("an accessor of the event", reader.GetString event.Name)
-            else
-                None)
+    owners
+    |> List.tryFind (fun owner -> accessors reader owner |> List.exists (fun (_, accessor) -> accessor = handle))
 
 /// A value type, or a type whose fields have a fixed layout, cannot take a new instance field.
 let private hasFixedLayout (reader: MetadataReader) (typeDef: TypeDefinition) =
@@ -127,6 +177,32 @@ type AddedField =
         DeclaringTypeRow: int
     }
 
+/// A property or event that owns added accessors.
+type AddedMember =
+    {
+        Owner: AccessorOwner
+        Name: string
+        DeclaringType: TypeDefinitionHandle
+        DeclaringTypeRow: int
+        /// The Property or Event row.
+        Row: int
+        /// The PropertyMap or EventMap row of the declaring type.
+        MapRow: int
+        /// The semantics and MethodDef row of each accessor.
+        Accessors: (MethodSemanticsAttributes * int) list
+    }
+
+/// The properties and events that one delta adds, with the PropertyMap and EventMap rows that it
+/// adds for their declaring types, by TypeDef row. A named record, since an anonymous one compiles
+/// to a public type of the assembly.
+type private AddedMembers =
+    {
+        Properties: AddedMember list
+        Events: AddedMember list
+        NewPropertyMaps: Map<int, int>
+        NewEventMaps: Map<int, int>
+    }
+
 /// The row of a method that an earlier delta added, for a delta that updates its body. Refuses a
 /// method that changed more than its body.
 let updatedAddedMethodRow
@@ -136,6 +212,7 @@ let updatedAddedMethodRow
     row
     (added: HotReloadBaseline.AddedMethodDefinition)
     (remapSignature: byte[] -> byte[])
+    (remapEntity: int -> int)
     : MethodDefinitionRowInfo =
     let methodDef = fresh.GetMethodDefinition freshHandle
 
@@ -156,6 +233,9 @@ let updatedAddedMethodRow
     if parameterShape fresh methodDef <> added.Parameters then
         changed "its parameters"
 
+    if genericParameterShape fresh methodDef remapEntity <> added.GenericParameters then
+        changed "its generic parameters"
+
     {
         Key = key
         RowId = row
@@ -171,13 +251,16 @@ let updatedAddedMethodRow
         CodeRva = None
     }
 
-/// The rows of the methods and fields that one delta adds. The constructor allocates the rows in
-/// the row order of the fresh image and refuses an addition that needs rows this module does not
-/// write: a new type, property or event, a generic method, a literal, static data, a parameter
-/// with metadata, or an instance field of a value type.
+/// The rows of the methods, fields, properties and events that one delta adds. The constructor
+/// allocates the rows in the row order of the fresh image. A property or event is added with its
+/// accessors: the edit declares the accessor methods, and the property or event must be new to its
+/// type. The constructor refuses an addition that needs rows this module does not write: a new
+/// type, a literal, static data, a parameter or generic parameter with metadata, or an instance
+/// field of a value type.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
+        original: MetadataReader,
         fresh: MetadataReader,
         freshDefinitions: DefinitionTokens,
         additions: DefinitionAdditions
@@ -225,12 +308,22 @@ type AddedDefinitions
             let methodDef = fresh.GetMethodDefinition handle
             let name = describeMethod key
 
-            match accessorOwner fresh handle with
-            | Some(reason, owner) -> refuse (AdditionRefusal.Unsupported($"{key.DeclaringType}::{owner}", reason))
-            | None -> ()
+            for handle in methodDef.GetGenericParameters() do
+                let parameter = fresh.GetGenericParameter handle
 
-            if methodDef.GetGenericParameters().Count > 0 then
-                refuse (AdditionRefusal.Unsupported(name, "the generic method"))
+                let hasAttributes =
+                    parameter.GetCustomAttributes().Count > 0
+                    || parameter.GetConstraints()
+                       |> Seq.exists (fun constraintHandle ->
+                           fresh.GetGenericParameterConstraint(constraintHandle).GetCustomAttributes().Count > 0)
+
+                if hasAttributes then
+                    refuse (
+                        AdditionRefusal.Unsupported(
+                            $"{name}<{fresh.GetString parameter.Name}>",
+                            "the generic parameter with custom attributes"
+                        )
+                    )
 
             if methodDef.RelativeVirtualAddress = 0 then
                 refuse (AdditionRefusal.Unsupported(name, "the method without an IL body"))
@@ -283,6 +376,134 @@ type AddedDefinitions
             }
             : AddedField))
 
+    /// The PropertyMap and EventMap rows of the original image, by TypeDef row.
+    let originalMaps =
+        lazy
+            (match ILBaselineReader.BaselineMetadataReader.Create baseline.Image with
+             | Some reader ->
+                 let rows count (parentOf: int -> int option) =
+                     [
+                         for row in 1..count do
+                             match parentOf row with
+                             | Some parent -> parent, row
+                             | None -> ()
+                     ]
+                     |> Map.ofList
+
+                 rows reader.PropertyMapCount (reader.GetPropertyMap >> Option.map _.Parent),
+                 rows reader.EventMapCount (reader.GetEventMap >> Option.map _.Parent)
+             | None -> invalidOp "The baseline image has no metadata tables.")
+
+    let members =
+        let methodRows =
+            methods |> List.map (fun added -> added.FreshHandle, added.Row) |> dict
+
+        let owners =
+            methods
+            |> List.choose (fun added -> accessorOwner fresh added.FreshHandle |> Option.map (fun owner -> owner, added))
+            |> List.distinctBy fst
+
+        /// Whether the original type or an earlier delta holds the same property or event.
+        let isHeld (owner: AccessorOwner) (declaringType: TypeDefinitionHandle) typeRow =
+            let originalType = MetadataTokens.TypeDefinitionHandle typeRow
+
+            let originalDef =
+                if typeRow <= original.TypeDefinitions.Count then
+                    ValueSome(original.GetTypeDefinition originalType)
+                else
+                    ValueNone
+
+            match owner with
+            | AccessorOwner.Property handle ->
+                let identity = propertyIdentity (propertyDefinitionKey fresh declaringType handle)
+
+                baseline.Chain.AddedProperties.Contains identity
+                || originalDef
+                   |> ValueOption.exists (fun typeDef ->
+                       typeDef.GetProperties()
+                       |> Seq.exists (fun held -> propertyIdentity (propertyDefinitionKey original originalType held) = identity))
+            | AccessorOwner.Event handle ->
+                let identity = eventIdentity (eventDefinitionKey fresh declaringType handle)
+
+                baseline.Chain.AddedEvents.Contains identity
+                || originalDef
+                   |> ValueOption.exists (fun typeDef ->
+                       typeDef.GetEvents()
+                       |> Seq.exists (fun held -> eventIdentity (eventDefinitionKey original originalType held) = identity))
+
+        let addMembers (table: TableName) (mapTable: TableName) originalMaps chainMaps ownerOf =
+            let owned =
+                owners
+                |> List.choose (fun (owner, added: AddedMethod) -> ownerOf owner |> Option.map (fun handle -> handle, owner, added))
+                |> List.sortBy (fun (handle, _, _) -> MetadataTokens.GetRowNumber(handle: EntityHandle))
+
+            let newMaps =
+                owned
+                |> List.map (fun (_, _, added) -> added.DeclaringTypeRow)
+                |> List.distinct
+                |> List.filter (fun typeRow -> not (Map.containsKey typeRow originalMaps || Map.containsKey typeRow chainMaps))
+                |> List.sort
+                |> List.mapi (fun index typeRow -> typeRow, currentRowCount baseline mapTable + 1 + index)
+                |> Map.ofList
+
+            let mapRow typeRow =
+                [ originalMaps; chainMaps; newMaps ] |> List.pick (Map.tryFind typeRow)
+
+            owned
+            |> List.mapi (fun index (_, owner, added) ->
+                let declaringType = fresh.GetMethodDefinition(added.FreshHandle).GetDeclaringType()
+                let name = ownerName fresh owner
+                let describe = $"{typeDefinitionName fresh declaringType}::{name}"
+
+                if isHeld owner declaringType added.DeclaringTypeRow then
+                    refuse (AdditionRefusal.Unsupported(describe, $"an accessor of the existing {ownerKind owner}"))
+
+                let accessorRows =
+                    accessors fresh owner
+                    |> List.map (fun (semantics, handle) ->
+                        match methodRows.TryGetValue handle with
+                        | true, row -> semantics, row
+                        | _ -> refuse (AdditionRefusal.Unsupported(describe, $"the {ownerKind owner} without all of its accessors")))
+
+                match owner with
+                | AccessorOwner.Property handle when fresh.GetPropertyDefinition(handle).Attributes.HasFlag PropertyAttributes.HasDefault ->
+                    refuse (AdditionRefusal.Unsupported(describe, "the property with a default value"))
+                | _ -> ()
+
+                {
+                    Owner = owner
+                    Name = name
+                    DeclaringType = declaringType
+                    DeclaringTypeRow = added.DeclaringTypeRow
+                    Row = currentRowCount baseline table + 1 + index
+                    MapRow = mapRow added.DeclaringTypeRow
+                    Accessors = accessorRows
+                }),
+            newMaps
+
+        let originalPropertyMaps, originalEventMaps =
+            if List.isEmpty owners then
+                Map.empty, Map.empty
+            else
+                originalMaps.Force()
+
+        let properties, newPropertyMaps =
+            addMembers TableNames.Property TableNames.PropertyMap originalPropertyMaps baseline.Chain.PropertyMaps (function
+                | AccessorOwner.Property handle -> Some(PropertyDefinitionHandle.op_Implicit handle: EntityHandle)
+                | _ -> None)
+
+        let events, newEventMaps =
+            addMembers TableNames.Event TableNames.EventMap originalEventMaps baseline.Chain.EventMaps (function
+                | AccessorOwner.Event handle -> Some(EventDefinitionHandle.op_Implicit handle: EntityHandle)
+                | _ -> None)
+
+        {
+            Properties = properties
+            Events = events
+            NewPropertyMaps = newPropertyMaps
+            NewEventMaps = newEventMaps
+        }
+
     let tokens =
         let tokens = Dictionary<int, int>()
 
@@ -294,8 +515,26 @@ type AddedDefinitions
 
         tokens
 
+    /// The added method, handle and GenericParam row of each generic parameter of the added
+    /// methods, in method row and parameter number order.
+    let genericParameters =
+        let firstRow = currentRowCount baseline TableNames.GenericParam + 1
+
+        methods
+        |> List.collect (fun added ->
+            fresh.GetMethodDefinition(added.FreshHandle).GetGenericParameters()
+            |> Seq.map (fun handle -> added, handle)
+            |> Seq.toList)
+        |> List.mapi (fun index (added, handle) -> added, handle, firstRow + index)
+
     let isGenericType (handle: TypeDefinitionHandle) =
         fresh.GetTypeDefinition(handle).GetGenericParameters().Count > 0
+
+    let isGenericMethod (added: AddedMethod) =
+        let methodDef = fresh.GetMethodDefinition added.FreshHandle
+
+        methodDef.GetGenericParameters().Count > 0
+        || isGenericType (methodDef.GetDeclaringType())
 
     let isStatic (added: AddedField) =
         fresh.GetFieldDefinition(added.FreshHandle).Attributes.HasFlag FieldAttributes.Static
@@ -308,7 +547,8 @@ type AddedDefinitions
 
     member _.Methods = methods
 
-    /// The TypeDef rows that declare an added method or field.
+    /// The TypeDef rows that declare an added method or field. A property or event has its
+    /// accessors in its own type, so the methods name the types of added properties and events.
     member _.DeclaringTypeRows =
         [
             for added in methods do
@@ -382,8 +622,139 @@ type AddedDefinitions
                 SignatureOffset = None
             })
 
-    /// The CustomAttribute rows of the added methods and fields. They follow the table's sort key,
-    /// the HasCustomAttribute parent, and keep the fresh order of each parent's attributes.
+    member _.GenericParamRows: GenericParamRowInfo list =
+        genericParameters
+        |> List.map (fun (added, handle, row) ->
+            let parameter = fresh.GetGenericParameter handle
+
+            {
+                RowId = row
+                Number = int parameter.Index
+                Attributes = parameter.Attributes
+                Owner = TOMD_MethodDef(MethodDefHandle added.Row)
+                Name = fresh.GetString parameter.Name
+                NameOffset = None
+            })
+
+    member _.GenericParamConstraintRows(remapEntity: int -> int) : GenericParamConstraintRowInfo list =
+        let firstRow = currentRowCount baseline TableNames.GenericParamConstraint + 1
+
+        [
+            for _, handle, row in genericParameters do
+                for constraintHandle in fresh.GetGenericParameter(handle).GetConstraints() do
+                    row, fresh.GetGenericParameterConstraint(constraintHandle).Type
+        ]
+        |> List.mapi (fun index (owner, constraintType) ->
+            {
+                RowId = firstRow + index
+                OwnerGenericParamRowId = owner
+                Constraint = typeDefOrRef (remapEntity (entityToken constraintType))
+            })
+
+    member _.PropertyRows(remapSignature: byte[] -> byte[]) : PropertyDefinitionRowInfo list =
+        members.Properties
+        |> List.choose (fun added ->
+            match added.Owner with
+            | AccessorOwner.Property handle ->
+                let property = fresh.GetPropertyDefinition handle
+
+                Some
+                    {
+                        Key = propertyDefinitionKey fresh added.DeclaringType handle
+                        RowId = added.Row
+                        IsAdded = true
+                        ParentPropertyMapRowId = Some added.MapRow
+                        Name = added.Name
+                        NameOffset = None
+                        Signature = remapSignature (fresh.GetBlobBytes property.Signature)
+                        SignatureOffset = None
+                        Attributes = property.Attributes
+                    }
+            | AccessorOwner.Event _ -> None)
+
+    member _.EventRows(remapEntity: int -> int) : EventDefinitionRowInfo list =
+        members.Events
+        |> List.choose (fun added ->
+            match added.Owner with
+            | AccessorOwner.Event handle ->
+                let event = fresh.GetEventDefinition handle
+                let eventType = remapEntity (entityToken event.Type)
+
+                Some
+                    {
+                        Key = eventDefinitionKey fresh added.DeclaringType handle
+                        RowId = added.Row
+                        IsAdded = true
+                        ParentEventMapRowId = Some added.MapRow
+                        Name = added.Name
+                        NameOffset = None
+                        Attributes = event.Attributes
+                        EventType = typeDefOrRef eventType
+                    }
+            | AccessorOwner.Property _ -> None)
+
+    /// The PropertyMap rows for the types that get their first property.
+    member _.PropertyMapRows: PropertyMapRowInfo list =
+        [
+            for KeyValue(typeRow, mapRow) in members.NewPropertyMaps do
+                let first =
+                    members.Properties |> List.find (fun added -> added.DeclaringTypeRow = typeRow)
+
+                {
+                    DeclaringType = typeDefinitionName fresh first.DeclaringType
+                    RowId = mapRow
+                    TypeDefRowId = typeRow
+                    FirstPropertyRowId = Some first.Row
+                    IsAdded = true
+                }
+        ]
+
+    /// The EventMap rows for the types that get their first event.
+    member _.EventMapRows: EventMapRowInfo list =
+        [
+            for KeyValue(typeRow, mapRow) in members.NewEventMaps do
+                let first =
+                    members.Events |> List.find (fun added -> added.DeclaringTypeRow = typeRow)
+
+                {
+                    DeclaringType = typeDefinitionName fresh first.DeclaringType
+                    RowId = mapRow
+                    TypeDefRowId = typeRow
+                    FirstEventRowId = Some first.Row
+                    IsAdded = true
+                }
+        ]
+
+    /// The MethodSemantics rows of the added properties and events. The table is sorted by its
+    /// HasSemantics association, so the rows are numbered in that order, each owner's accessors in
+    /// the order of AccessorOwner.
+    member _.MethodSemanticsRows: MethodSemanticsMetadataUpdate list =
+        let firstRow = currentRowCount baseline TableNames.MethodSemantics + 1
+
+        [
+            for added in [ yield! members.Properties; yield! members.Events ] do
+                let association =
+                    match added.Owner with
+                    | AccessorOwner.Property handle ->
+                        MethodSemanticsAssociation.PropertyAssociation(propertyDefinitionKey fresh added.DeclaringType handle, added.Row)
+                    | AccessorOwner.Event handle ->
+                        MethodSemanticsAssociation.EventAssociation(eventDefinitionKey fresh added.DeclaringType handle, added.Row)
+
+                for semantics, methodRow in added.Accessors do
+                    association, semantics, methodRow
+        ]
+        |> List.sortBy (fun (association, _, _) -> association.HasSemanticsKey)
+        |> List.mapi (fun index (association, semantics, methodRow) ->
+            {
+                RowId = firstRow + index
+                MethodToken = tokenOf TableNames.Method methodRow
+                Attributes = semantics
+                IsAdded = true
+                AssociationInfo = association
+            })
+
+    /// The CustomAttribute rows of the added definitions. They follow the table's sort key, the
+    /// HasCustomAttribute parent, and keep the fresh order of each parent's attributes.
     member _.CustomAttributeRows(remapEntity: int -> int) : CustomAttributeRowInfo list =
         let firstRow = currentRowCount baseline TableNames.CustomAttribute + 1
 
@@ -394,6 +765,14 @@ type AddedDefinitions
             for added in fields do
                 for handle in fresh.GetFieldDefinition(added.FreshHandle).GetCustomAttributes() do
                     HCA_Field(FieldHandle added.Row), handle
+            for added in [ yield! members.Properties; yield! members.Events ] do
+                match added.Owner with
+                | AccessorOwner.Property handle ->
+                    for attribute in fresh.GetPropertyDefinition(handle).GetCustomAttributes() do
+                        HCA_Property(PropertyHandle added.Row), attribute
+                | AccessorOwner.Event handle ->
+                    for attribute in fresh.GetEventDefinition(handle).GetCustomAttributes() do
+                        HCA_Event(EventHandle added.Row), attribute
         ]
         |> List.sortBy (fun (parent: HasCustomAttribute, _) -> (parent.RowId <<< 5) ||| parent.CodedTag)
         |> List.mapi (fun index (parent, handle) ->
@@ -417,10 +796,7 @@ type AddedDefinitions
             if not (List.isEmpty methods) then
                 EditAndContinueCapability.AddMethodToExistingType
 
-            if
-                methods
-                |> List.exists (fun added -> isGenericType (fresh.GetMethodDefinition(added.FreshHandle).GetDeclaringType()))
-            then
+            if methods |> List.exists isGenericMethod then
                 EditAndContinueCapability.GenericAddMethodToExistingType
 
             if fields |> List.exists isStatic then
@@ -443,6 +819,7 @@ type AddedDefinitions
             chain: HotReloadBaseline.DeltaChain,
             methodRows: MethodDefinitionRowInfo list,
             fieldRows: FieldDefinitionRowInfo list,
+            constraintRows: GenericParamConstraintRowInfo list,
             code: Map<int, byte[]>
         ) =
         let rowsByKey =
@@ -450,6 +827,41 @@ type AddedDefinitions
             |> List.filter _.IsAdded
             |> List.map (fun row -> row.Key, row)
             |> dict
+
+        // The constraint tokens that the delta wrote, by the GenericParam row that owns them.
+        let constraints =
+            constraintRows
+            |> List.groupBy _.OwnerGenericParamRowId
+            |> List.map (fun (owner, rows) ->
+                owner,
+                rows
+                |> List.map (fun row ->
+                    let table =
+                        match row.Constraint with
+                        | TDR_TypeDef _ -> TableNames.TypeDef
+                        | TDR_TypeRef _ -> TableNames.TypeRef
+                        | TDR_TypeSpec _ -> TableNames.TypeSpec
+
+                    tokenOf table row.Constraint.RowId))
+            |> dict
+
+        let genericParametersByMethod =
+            genericParameters |> List.groupBy (fun (added, _, _) -> added.Row) |> dict
+
+        let genericShape (added: AddedMethod) =
+            match genericParametersByMethod.TryGetValue added.Row with
+            | true, parameters ->
+                [
+                    for _, handle, row in parameters do
+                        let parameter = fresh.GetGenericParameter handle
+
+                        parameter.Attributes,
+                        fresh.GetString parameter.Name,
+                        match constraints.TryGetValue row with
+                        | true, tokens -> tokens
+                        | _ -> []
+                ]
+            | _ -> []
 
         let nextDefinitions =
             { definitions with
@@ -473,6 +885,7 @@ type AddedDefinitions
                         Name = row.Name
                         Signature = row.Signature
                         Parameters = parameterShape fresh (fresh.GetMethodDefinition added.FreshHandle)
+                        GenericParameters = genericShape added
                         Code = code[added.Row]
                     }
 
@@ -482,8 +895,27 @@ type AddedDefinitions
             (chain.AddedFields, fieldRows)
             ||> List.fold (fun map row -> Map.add row.RowId row.Signature map)
 
+        let union (held: Map<int, int>) (added: Map<int, int>) =
+            (held, added)
+            ||> Map.fold (fun map typeRow mapRow -> Map.add typeRow mapRow map)
+
         nextDefinitions,
         { chain with
             AddedMethods = addedMethods
             AddedFields = addedFields
+            PropertyMaps = union chain.PropertyMaps members.NewPropertyMaps
+            EventMaps = union chain.EventMaps members.NewEventMaps
+            AddedProperties =
+                (chain.AddedProperties, members.Properties)
+                ||> List.fold (fun keys added ->
+                    match added.Owner with
+                    | AccessorOwner.Property handle ->
+                        Set.add (propertyIdentity (propertyDefinitionKey fresh added.DeclaringType handle)) keys
+                    | AccessorOwner.Event _ -> keys)
+            AddedEvents =
+                (chain.AddedEvents, members.Events)
+                ||> List.fold (fun keys added ->
+                    match added.Owner with
+                    | AccessorOwner.Event handle -> Set.add (eventIdentity (eventDefinitionKey fresh added.DeclaringType handle)) keys
+                    | AccessorOwner.Property _ -> keys)
         }
