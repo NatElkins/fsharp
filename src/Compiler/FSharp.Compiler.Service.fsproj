@@ -335,6 +335,7 @@
     </Compile>
     <Compile Include="TypedTree\GeneratedNames.fs" />
     <Compile Include="TypedTree\CompilerGeneratedNameMapState.fs" />
+    <Compile Include="TypedTree\ClosureNameAllocationState.fs" />
     <Compile Include="$(FsYaccOutputFolder)pplex.fsi">
       <Link>SyntaxTree\FsLexOutput\pplex.fsi</Link>
     </Compile>
@@ -497,6 +498,7 @@
     <Compile Include="CodeGen\HotReloadBaseline.fs" />
     <Compile Include="CodeGen\IlxDeltaAddedDefinitions.fs" />
     <Compile Include="CodeGen\IlxDeltaMethodMetadata.fs" />
+    <Compile Include="CodeGen\HotReloadClosureNames.fs" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fsi" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fs" />
     <Compile Include="HotReload\MemberSignatures.fs" />
@@ -570,6 +572,7 @@
     <Compile Include="Driver\StaticLinking.fs" />
     <Compile Include="Driver\CreateILModule.fsi" />
     <Compile Include="Driver\CreateILModule.fs" />
+    <Compile Include="Driver\HotReloadCompile.fs" />
     <Compile Include="Driver\fsc.fsi" />
     <Compile Include="Driver\fsc.fs" />
 

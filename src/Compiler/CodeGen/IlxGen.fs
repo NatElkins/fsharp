@@ -324,6 +324,9 @@ type cenv =
         /// Guard the stack and move to a new one if necessary
         mutable stackGuard: StackGuard
 
+        /// Hot reload closure naming, resolved once per GenerateCode run. ValueNone outside hot reload.
+        hotReloadNames: ClosureNameAllocationState.ClosureNameStateHolder voption
+
     }
 
     member cenv.options =
@@ -7721,7 +7724,28 @@ and GetIlxClosureFreeVars cenv m (thisVars: ValRef list) boxity eenv takenNames 
                 else
                     Range.mkFileIndexRange eenv.cloc.Range.FileIndex expr.Range.Start expr.Range.End
 
-            g.CompilerGlobalState.Value.StableNameGenerator.GetUniqueCompilerGeneratedName(basenameSafeForUseAsTypename, nameRange, uniq)
+            // An assigned name takes no slot of the replay map, so adding a lambda does not
+            // rename the other generated types that share the member's name.
+            let assignedName =
+                match cenv.hotReloadNames with
+                | ValueSome names -> names.TryGetAssignedName uniq
+                | ValueNone -> ValueNone
+
+            let name =
+                match assignedName with
+                | ValueSome name -> name
+                | ValueNone ->
+                    g.CompilerGlobalState.Value.StableNameGenerator.GetUniqueCompilerGeneratedName(
+                        basenameSafeForUseAsTypename,
+                        nameRange,
+                        uniq
+                    )
+
+            match cenv.hotReloadNames with
+            | ValueSome names -> names.RecordEmittedName(uniq, name)
+            | ValueNone -> ()
+
+            name
 
         let ilCloTypeRef = NestedTypeRefForCompLoc eenv.cloc cloName
 
@@ -13552,6 +13576,17 @@ let GenerateCode (cenv, anonTypeTable, eenv, CheckedAssemblyAfterOptimization im
     use _ = UseBuildPhase BuildPhase.IlxGen
     let g = cenv.g
 
+    let cenv =
+        match g.CompilerGlobalState with
+        | Some compilerGlobalState ->
+            match ClosureNameAllocationState.tryGetClosureNameState (compilerGlobalState :> obj) with
+            | ValueSome names ->
+                { cenv with
+                    hotReloadNames = ValueSome names
+                }
+            | ValueNone -> cenv
+        | None -> cenv
+
     // Generate the implementations into the mgbuf
     let mgbuf = AssemblyBuilder(cenv, anonTypeTable)
 
@@ -13753,6 +13788,7 @@ type IlxAssemblyGenerator(amap: ImportMap, g: TcGlobals, tcVal: ConstraintSolver
             optimizeDuringCodeGen = (fun _flag expr -> expr)
             stackGuard = getEmptyStackGuard ()
             delayedGenMethods = Queue()
+            hotReloadNames = ValueNone
         }
 
     /// Register a set of referenced assemblies with the ILX code generator

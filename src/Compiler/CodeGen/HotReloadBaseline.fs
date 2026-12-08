@@ -417,12 +417,16 @@ let private formatOccurrenceChainKey (ordinalChain: int list) =
 let private formatGenerationSuffixedClosureName baseName generation ordinalChain =
     CompilerGeneratedNameSuffix baseName $"hotreload#g{generation}_o{formatOccurrenceChainKey ordinalChain}"
 
-let private cleanUpGeneratedTypeName (name: string) =
+let cleanUpGeneratedTypeName (name: string) =
     if name.IndexOfAny IllegalCharactersInTypeAndNamespaceNames = -1 then
         name
     else
         (name, IllegalCharactersInTypeAndNamespaceNames)
         ||> Array.fold (fun acc c -> acc.Replace(string c, "-"))
+
+/// The type name that a hot reload compile gives the closure of a lambda occurrence in a method.
+let occurrenceClosureName (methodName: string) (ordinalChain: int list) =
+    formatGenerationSuffixedClosureName (cleanUpGeneratedTypeName methodName) 0 ordinalChain
 
 let private typeDefSimpleNames (tokenMaps: BaselineTokenMaps) =
     tokenMaps.TypeTokens
