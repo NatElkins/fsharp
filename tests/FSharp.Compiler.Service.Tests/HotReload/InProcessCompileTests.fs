@@ -4,13 +4,17 @@ namespace FSharp.Compiler.Service.Tests.HotReload
 
 open System
 open System.IO
+open System.Reflection
+open System.Reflection.Metadata
 open Xunit
 
 open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.CodeAnalysis.ProjectSnapshot
 open FSharp.Compiler.CompilerGeneratedNameMapState
 open FSharp.Compiler.Diagnostics
 open FSharp.Compiler.HotReload.InProcessCompile
 open FSharp.Test
+open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
@@ -315,3 +319,327 @@ let point = {{| X = {offset}; Y = 2 |}}
             | other -> failwithf "Expected a compile that does not write, got %A" other
 
             Assert.False(File.Exists dllPath))
+
+/// Hot reload sessions that write each edit's output in process. The opt-in is a process-wide
+/// environment variable, so these tests share the collection of the other session tests.
+[<Collection(nameof NotThreadSafeResourceCollection)>]
+module InProcessCompileSessionTests =
+
+    type private Project =
+        {
+            Checker: FSharpChecker
+            Options: FSharpProjectOptions
+            SourcePath: string
+            OutputPath: string
+            Session: FSharpHotReloadSession
+        }
+
+        interface IDisposable with
+            member this.Dispose() = (this.Session :> IDisposable).Dispose()
+
+    let private withProjectDir name (test: string -> unit) =
+        let projectDir = Path.Combine(Path.GetTempPath(), name, Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory projectDir |> ignore
+
+        try
+            test projectDir
+        finally
+            try
+                Directory.Delete(projectDir, true)
+            with :? IOException | :? UnauthorizedAccessException ->
+                ()
+
+    let private withInProcessCompile (action: unit -> 'T) =
+        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
+
+        try
+            action ()
+        finally
+            Environment.SetEnvironmentVariable(EnvironmentVariable, null)
+
+    /// The capabilities that this runtime reports, as a host passes them to the session.
+    let private runtimeCapabilities () =
+        let capabilities =
+            typeof<MetadataUpdater>
+                .GetMethod("GetCapabilities", BindingFlags.NonPublic ||| BindingFlags.Static)
+                .Invoke(null, [||])
+            :?> string
+
+        capabilities.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+
+    let private librarySource (generation: int) =
+        $"""module Library
+
+let message () = "generation {generation}"
+
+let scaled (values: int list) =
+    values |> List.map (fun value -> value * {generation + 1})
+
+let total () = scaled [ 1; 2; 3 ] |> List.sum
+"""
+
+    let private snapshot options =
+        FSharpProjectSnapshot.FromOptions(options, DocumentSource.FileSystem)
+        |> Async.RunSynchronouslyImmediate
+
+    /// Builds generation 0 of the library with fsc and starts a session from that build. Library.fs,
+    /// the file that the tests edit, comes after earlierFiles.
+    let private startProject
+        scriptRules
+        (checker: FSharpChecker)
+        projectDir
+        (assemblyName: string)
+        extraOptions
+        (earlierFiles: (string * string) list)
+        (source: string)
+        =
+        Directory.CreateDirectory projectDir |> ignore
+        let sourcePath = Path.Combine(projectDir, "Library.fs")
+        let outputPath = Path.Combine(projectDir, $"{assemblyName}.dll")
+        File.WriteAllText(sourcePath, source)
+
+        let earlierPaths =
+            [|
+                for fileName, earlierSource in earlierFiles ->
+                    let path = Path.Combine(projectDir, fileName)
+                    File.WriteAllText(path, earlierSource)
+                    path
+            |]
+
+        let options =
+            { prepareProjectOptions OutputSwitch.Long extraOptions checker sourcePath outputPath source with
+                SourceFiles = Array.append earlierPaths [| sourcePath |]
+                UseScriptResolutionRules = scriptRules
+            }
+
+        compileProject checker options
+        let session = checker.CreateHotReloadSession(runtimeCapabilities ())
+
+        match session.AddProject(snapshot options) |> Async.RunSynchronouslyImmediate with
+        | Ok() -> ()
+        | Error error -> failwith $"AddProject failed: %A{error}"
+
+        {
+            Checker = checker
+            Options = options
+            SourcePath = sourcePath
+            OutputPath = outputPath
+            Session = session
+        }
+
+    let private startWith scriptRules checker projectDir assemblyName extraOptions source =
+        startProject scriptRules checker projectDir assemblyName extraOptions [] source
+
+    let private start = startWith false
+
+    /// Saves the edit. Only the build that a test runs, or the in-process compile, writes the output.
+    let private save (project: Project) (source: string) =
+        File.WriteAllText(project.SourcePath, source)
+
+        project.Checker.NotifyFileChanged(project.SourcePath, project.Options)
+        |> Async.RunSynchronouslyImmediate
+
+    let private emit (project: Project) =
+        project.Session.EmitDelta(snapshot project.Options)
+        |> Async.RunSynchronouslyImmediate
+
+    let private emitOrFail project =
+        match emit project with
+        | Ok delta -> delta
+        | Error error -> failwith $"EmitDelta failed: %A{error}"
+
+    let private outputBytes (project: Project) =
+        [
+            File.ReadAllBytes project.OutputPath
+            File.ReadAllBytes(Path.ChangeExtension(project.OutputPath, ".pdb"))
+        ]
+
+    let private invoke (assembly: Assembly) (name: string) =
+        assembly.GetType("Library").GetMethod(name).Invoke(null, [||])
+
+    let private errorNumbers (diagnostics: FSharpDiagnostic[]) =
+        diagnostics |> Array.map _.ErrorNumber |> Array.distinct |> List.ofArray
+
+    [<Fact>]
+    let ``Successive in-process edits write the build output and apply as the disk edits do`` () =
+        Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+
+        withProjectDir "fcs-hotreload-inprocess-session" (fun root ->
+            let diskDir = Path.Combine(root, "disk")
+            let inProcessDir = Path.Combine(root, "inprocess")
+            let assemblyName = $"InProcessSession{Guid.NewGuid():N}"
+            let checker = createChecker ()
+
+            // Both projects build the same source, so the map gives their folders one name.
+            let options =
+                [
+                    $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+                    "--test:HotReloadDeltas"
+                ]
+
+            use disk = start checker diskDir assemblyName options (librarySource 0)
+            use inProcess = start checker inProcessDir assemblyName options (librarySource 0)
+            Assert.Equal<byte[] list>(outputBytes disk, outputBytes inProcess)
+            let assembly = Assembly.Load(File.ReadAllBytes inProcess.OutputPath)
+
+            for generation in 1..3 do
+                save disk (librarySource generation)
+                compileProject checker disk.Options
+                let diskDelta = emitOrFail disk
+
+                save inProcess (librarySource generation)
+                let inProcessDelta = withInProcessCompile (fun () -> emitOrFail inProcess)
+
+                Assert.Equal<byte[] list>(outputBytes disk, outputBytes inProcess)
+                Assert.True(diskDelta.IL.AsSpan().SequenceEqual(ReadOnlySpan inProcessDelta.IL), "The IL deltas differ")
+                Assert.Equal<int list>(diskDelta.UpdatedMethods, inProcessDelta.UpdatedMethods)
+                Assert.NotEmpty(inProcessDelta.UpdatedMethods)
+
+                MetadataUpdater.ApplyUpdate(
+                    assembly,
+                    ReadOnlySpan inProcessDelta.Metadata,
+                    ReadOnlySpan inProcessDelta.IL,
+                    ReadOnlySpan(Option.defaultValue [||] inProcessDelta.Pdb)
+                )
+
+                disk.Session.Commit()
+                inProcess.Session.Commit()
+                Assert.Equal($"generation {generation}", invoke assembly "message" :?> string)
+                Assert.Equal(6 * (generation + 1), invoke assembly "total" :?> int))
+
+    [<Fact>]
+    let ``An in-process edit of a later file writes the build output while the earlier file keeps its check`` () =
+        withProjectDir "fcs-hotreload-inprocess-earlier" (fun root ->
+            let diskDir = Path.Combine(root, "disk")
+            let inProcessDir = Path.Combine(root, "inprocess")
+            let assemblyName = $"InProcessEarlier{Guid.NewGuid():N}"
+            let checker = createChecker ()
+
+            // The optimizer marks these functions, and the session optimizes the check of Shared.fs too.
+            let shared =
+                "module Shared
+
+"
+                + "let inline twice (x: int) = x + x
+
+"
+                + "let rec isEven n = if n = 0 then true else isOdd (n - 1)
+"
+                + "and isOdd n = if n = 0 then false else isEven (n - 1)
+
+"
+                + "let describe (values: int list) = values |> List.map (fun v -> if isEven v then \"even\" else \"odd\")
+"
+
+            let library (generation: int) =
+                $"module Library
+
+let message () = Shared.describe [ {generation}; twice {generation} ] |> String.concat \",\"
+"
+                    .Replace("twice", "Shared.twice")
+
+            let options =
+                [
+                    $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+                    "--test:HotReloadDeltas"
+                ]
+
+            let startIn dir =
+                startProject false checker dir assemblyName options [ "Shared.fs", shared ] (library 0)
+
+            use disk = startIn diskDir
+            use inProcess = startIn inProcessDir
+
+            for generation in 1..3 do
+                save disk (library generation)
+                compileProject checker disk.Options
+                let diskDelta = emitOrFail disk
+
+                save inProcess (library generation)
+                let inProcessDelta = withInProcessCompile (fun () -> emitOrFail inProcess)
+
+                Assert.Equal<byte[] list>(outputBytes disk, outputBytes inProcess)
+                Assert.True(diskDelta.IL.AsSpan().SequenceEqual(ReadOnlySpan inProcessDelta.IL), "The IL deltas differ")
+                Assert.Equal<int list>(diskDelta.UpdatedMethods, inProcessDelta.UpdatedMethods)
+                disk.Session.Commit()
+                inProcess.Session.Commit())
+
+    [<Fact>]
+    let ``Without the opt-in, EmitDelta refuses an edit that no build wrote`` () =
+        withProjectDir "fcs-hotreload-inprocess-off" (fun projectDir ->
+            use project =
+                start (createChecker ()) projectDir "InProcessOff" [] (librarySource 0)
+
+            let built = outputBytes project
+            save project (librarySource 1)
+
+            match emit project with
+            | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
+            | other -> failwith $"Expected the stale output to be refused, got %A{other}"
+
+            Assert.Equal<byte[] list>(built, outputBytes project))
+
+    [<Fact>]
+    let ``An in-process compile error reaches the caller and leaves the session ready for the next edit`` () =
+        withProjectDir "fcs-hotreload-inprocess-error" (fun projectDir ->
+            let source (recursion: string) =
+                $"module Library\n[<TailCall>]\nlet rec f (n: int) : int = if n = 0 then 0 else {recursion}\n"
+
+            use project =
+                start (createChecker ()) projectDir "InProcessError" [ "--warnaserror+:3569" ] (source "f (n - 1)")
+
+            let built = outputBytes project
+            save project (source "1 + f (n - 1)")
+
+            match withInProcessCompile (fun () -> emit project) with
+            | Error(FSharpHotReloadError.CompilationFailed errors) -> Assert.Equal<int list>([ 3569 ], errorNumbers errors)
+            | other -> failwith $"Expected the compile errors, got %A{other}"
+
+            Assert.Equal<byte[] list>(built, outputBytes project)
+
+            save project (source "f (n - 2)")
+            let delta = withInProcessCompile (fun () -> emitOrFail project)
+            Assert.NotEmpty(delta.UpdatedMethods))
+
+    [<Fact>]
+    let ``An in-process compile that cannot run falls back to the build output`` () =
+        withProjectDir "fcs-hotreload-inprocess-fallback" (fun projectDir ->
+            // A check with script rules cannot give the output of fsc, so the build supplies it.
+            use project =
+                startWith true (createChecker ()) projectDir "InProcessFallback" [] (librarySource 0)
+
+            save project (librarySource 1)
+            compileProject project.Checker project.Options
+            let built = outputBytes project
+            let writeTime = File.GetLastWriteTimeUtc project.OutputPath
+
+            let delta = withInProcessCompile (fun () -> emitOrFail project)
+            Assert.NotEmpty(delta.UpdatedMethods)
+            Assert.Equal(writeTime, File.GetLastWriteTimeUtc project.OutputPath)
+            Assert.Equal<byte[] list>(built, outputBytes project))
+
+    [<Fact>]
+    let ``An in-process compile leaves the output of an untracked project untouched`` () =
+        withProjectDir "fcs-hotreload-inprocess-untracked" (fun projectDir ->
+            use project =
+                start (createChecker ()) projectDir "InProcessTracked" [] (librarySource 0)
+
+            let untrackedSource = Path.Combine(projectDir, "Untracked.fs")
+            let untrackedOutput = Path.Combine(projectDir, "Untracked.dll")
+            File.WriteAllText(untrackedSource, librarySource 0)
+
+            let untracked =
+                { prepareProjectOptions OutputSwitch.Long [] project.Checker untrackedSource untrackedOutput (librarySource 0) with
+                    UseScriptResolutionRules = false
+                }
+
+            let result =
+                withInProcessCompile (fun () ->
+                    project.Session.EmitDelta(snapshot untracked)
+                    |> Async.RunSynchronouslyImmediate)
+
+            match result with
+            | Error FSharpHotReloadError.NoActiveSession -> ()
+            | other -> failwith $"Expected NoActiveSession, got %A{other}"
+
+            Assert.False(File.Exists untrackedOutput))

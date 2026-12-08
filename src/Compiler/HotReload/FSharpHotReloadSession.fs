@@ -286,7 +286,15 @@ type FSharpHotReloadSession
             projectSnapshot.ProjectConfig.OtherOptions
             |> List.contains "--test:HotReloadDeltas"
         then
-            let g, _, _, _, files = projectResults.OptimizedImplementationFiles
+            // Optimizing changes the checked values that an in-process compile of an unchanged file reads.
+            let optimize () =
+                projectResults.OptimizedImplementationFiles
+
+            let g, _, _, _, files =
+                match projectResults.CompilationData with
+                | ValueSome data -> InProcessCompile.withCheckedValues data optimize
+                | ValueNone -> optimize ()
+
             ValueSome(ClosureIdentity.collect g files)
         else
             ValueNone
@@ -299,8 +307,29 @@ type FSharpHotReloadSession
             TrackedInputs = trackedInputs
         }
 
-    /// Compiles the project, then reads the build output that the compile must match.
-    let readBuild (projectSnapshot: FSharpProjectSnapshot) opName (outputPath: string option) action =
+    /// Writes the output of a tracked project in process when FSHARP_HOTRELOAD_INPROCESS_COMPILE is set.
+    /// Ok true: the compile wrote the output. Ok false: the build supplies it.
+    let compileInProcess key (projectSnapshot: FSharpProjectSnapshot) projectResults outputPath =
+        if not (InProcessCompile.isEnabled ()) then
+            Ok false
+        elif (store.TryGetSession key).IsNone then
+            // An untracked project gets NoActiveSession with its output untouched.
+            Error FSharpHotReloadError.NoActiveSession
+        else
+            let sourceFiles = [ for file in projectSnapshot.SourceFiles -> file.FileName ]
+
+            match InProcessCompile.compile projectResults sourceFiles outputPath with
+            | InProcessCompile.InProcessCompileResult.Written -> Ok true
+            | InProcessCompile.InProcessCompileResult.NotWritten _ -> Ok false
+            | InProcessCompile.InProcessCompileResult.Failed errors -> Error(FSharpHotReloadError.CompilationFailed errors)
+            | InProcessCompile.InProcessCompileResult.PartlyWritten reason ->
+                Error(FSharpHotReloadError.DeltaEmissionFailed $"The in-process compile changed the output before it failed: {reason}")
+
+    /// The external build writes the output.
+    let fromBuild (_: FSharpCheckProjectResults) (_: string) : Result<bool, FSharpHotReloadError> = Ok false
+
+    /// Checks the project, lets writeOutput write its output, then reads the output that the check must match.
+    let readBuild (projectSnapshot: FSharpProjectSnapshot) opName (outputPath: string option) action writeOutput =
         async {
             match outputPath with
             | None -> return Error FSharpHotReloadError.MissingOutputPath
@@ -308,12 +337,20 @@ type FSharpHotReloadSession
                 let! projectResults = parseAndCheckSnapshot projectSnapshot opName
                 let errors = errorDiagnostics projectResults
 
-                if projectResults.HasCriticalErrors || errors.Length > 0 then
-                    return Error(FSharpHotReloadError.CompilationFailed errors)
-                elif not (File.Exists outputPath) then
+                let written =
+                    if projectResults.HasCriticalErrors || errors.Length > 0 then
+                        Error(FSharpHotReloadError.CompilationFailed errors)
+                    else
+                        writeOutput projectResults outputPath
+
+                match written with
+                | Error error -> return Error error
+                | Ok _ when not (File.Exists outputPath) ->
                     return Error(FSharpHotReloadError.DeltaEmissionFailed $"Output assembly '{outputPath}' was not found. {action}")
-                else
-                    do! FSharpHotReloadFileSystem.waitForStableFile outputPath
+                | Ok written ->
+                    // Only an external writer can still be writing the output.
+                    if not written then
+                        do! FSharpHotReloadFileSystem.waitForStableFile outputPath
 
                     match FSharpHotReloadFileSystem.tryReadAllBytes File.ReadAllBytes outputPath with
                     | None -> return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to read the output assembly '{outputPath}'.")
@@ -355,7 +392,9 @@ type FSharpHotReloadSession
             // An input edited during the capture must count as changed at the next emit.
             let trackedInputs = computeTrackedInputs projectSnapshot
 
-            match! readBuild projectSnapshot opName resolvedOutputPath "Build the project before starting a hot reload session." with
+            match!
+                readBuild projectSnapshot opName resolvedOutputPath "Build the project before starting a hot reload session." fromBuild
+            with
             | Error error -> return Error error
             | Ok(path, _, files, closures, image, pdb) ->
                 match tryReadFromAssemblyAndPdbBytes image pdb with
@@ -420,6 +459,7 @@ type FSharpHotReloadSession
                     opName
                     (resolveOutputPath key projectSnapshot)
                     "Build the project before emitting a hot reload delta."
+                    (compileInProcess key projectSnapshot)
             with
             | Error error -> return Error error
             | Ok(path, g, files, closures, image, pdb) ->
