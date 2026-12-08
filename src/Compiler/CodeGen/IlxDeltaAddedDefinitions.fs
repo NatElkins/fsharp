@@ -21,12 +21,13 @@ open FSharp.Compiler.HotReloadMetadataIdentity
 /// has no key here: the edit declares its accessors, and the property or event comes with them.
 type DefinitionAdditions =
     {
-        /// The types that the user declared, by typeDefinitionName. The nested types of an added
-        /// type must be added too.
+        /// The types that the user declared, by typeDefinitionName. An added type comes with its
+        /// nested types, which no type the running module holds can match.
         Types: string list
-        /// The closure, object expression and state machine classes that the caller matched to no
-        /// class the running module holds, by typeDefinitionName. The emitter adds them as it adds
-        /// declared types. Without this proof, it refuses a new compiler-generated class.
+        /// The closure, object expression and state machine classes outside the added types that
+        /// the caller matched to no class the running module holds, by typeDefinitionName. The
+        /// emitter adds them as it adds declared types. Without this proof, it refuses a new
+        /// compiler-generated class.
         GeneratedTypes: string list
         Methods: MethodDefinitionKey list
         Fields: FieldDefinitionKey list
@@ -319,18 +320,32 @@ type AddedDefinitions
     let types =
         let firstRow = currentRowCount baseline TableNames.TypeDef + 1
         let generated = set additions.GeneratedTypes
-        let added = generated + set additions.Types
 
-        freshTokens (List.ofSeq added) freshDefinitions.Types baseline.Definitions.Types id
-        |> List.mapi (fun index (name, token) ->
-            let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
-            let typeDef = fresh.GetTypeDefinition handle
+        let listed =
+            freshTokens [ yield! additions.Types; yield! additions.GeneratedTypes ] freshDefinitions.Types baseline.Definitions.Types id
+            |> List.map (fun (name, token) -> name, MetadataTokens.TypeDefinitionHandle(rowOf token))
 
+        for name, handle in listed do
             if
-                isCompilerGeneratedName (fresh.GetString typeDef.Name)
+                isCompilerGeneratedName (fresh.GetString(fresh.GetTypeDefinition(handle).Name))
                 && not (generated.Contains name)
             then
                 refuse (AdditionRefusal.Unsupported(name, "the compiler-generated class"))
+
+        let rec withNested (handle: TypeDefinitionHandle) =
+            [
+                handle
+                for nested in fresh.GetTypeDefinition(handle).GetNestedTypes() do
+                    yield! withNested nested
+            ]
+
+        listed
+        |> List.collect (snd >> withNested)
+        |> List.distinct
+        |> List.sortBy (fun handle -> MetadataTokens.GetRowNumber(TypeDefinitionHandle.op_Implicit handle: EntityHandle))
+        |> List.mapi (fun index handle ->
+            let typeDef = fresh.GetTypeDefinition handle
+            let name = typeDefinitionName fresh handle
 
             if typeDef.GetGenericParameters().Count > 0 then
                 refuse (AdditionRefusal.Unsupported(name, "the generic type"))
@@ -340,10 +355,6 @@ type AddedDefinitions
                 || not (typeDef.GetLayout().IsDefault)
             then
                 refuse (AdditionRefusal.Unsupported(name, "the type with an explicit layout"))
-
-            for nested in typeDef.GetNestedTypes() do
-                if not (added.Contains(typeDefinitionName fresh nested)) then
-                    refuse (AdditionRefusal.Unsupported(name, "the type without its nested types"))
 
             for implementation in typeDef.GetInterfaceImplementations() do
                 if fresh.GetInterfaceImplementation(implementation).GetCustomAttributes().Count > 0 then
