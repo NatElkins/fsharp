@@ -219,9 +219,9 @@ let second () = [| 7; 8; 9; 10; 11; 12 |].[0]
 
 let private staticDataBaseline = "1; 2; 3; 4; 5; 6"
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit applies through the runtime for two generations`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let original = compileImage "BodyEditRuntime" (concatSource 42)
 
@@ -301,9 +301,9 @@ let ``A body edit keeps the method token and chains rows and generations`` () =
     Assert.Equal<string list>([ "v"; "43" ], first.UserStringUpdates |> List.map (fun (_, _, literal) -> literal))
     Assert.True(hasInstruction 0x72uy literalToken (Assert.Single(deltaBodies first)).Code)
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit appends a new member reference once and reuses it in the next generation`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let original = compileImage "BodyEditReferences" (maxSource "0")
     let baseline = baselineOf original
@@ -335,9 +335,9 @@ let ``A body edit appends a new member reference once and reuses it in the next 
     Assert.Equal(box 4, invoke assembly "getValue")
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit with an exception handler applies through the runtime`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let source (value: int) =
         $"""
@@ -384,9 +384,9 @@ let ``A body edit that uses a new assembly appends its AssemblyRef once and reus
     Assert.Empty(loggedRows TableNames.AssemblyRef second)
     Assert.Single(loggedRows TableNames.TypeRef second) |> ignore
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit re-emits the closure classes that the method uses`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let original = compileImage "BodyEditClosure" (closureSource closureBaselineBody)
     let baseline = baselineOf original
@@ -511,9 +511,9 @@ let private provenHandlerClasses (baseline: HotReloadBaseline.FSharpEmitBaseline
         |> Map.ofList)
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``Reordered handlers keep the stored delegates correct or ask for a restart that leaves the baseline usable`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let distinct = handlersSource (handler "A" "x + 1") (handler "B" "x * 10")
     let twins = handlersSource (handler "A" "x + 1") (handler "B" "x + 1")
@@ -536,9 +536,9 @@ let ``Reordered handlers keep the stored delegates correct or ask for a restart 
             Assert.Equal(inPlaceResult, runHandlers assembly)
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``Handler edits in place apply when the method that creates the closures keeps its code`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let distinct = handlersSource (handler "A" "x + 1") (handler "B" "x * 10")
 
@@ -556,9 +556,9 @@ let ``Handler edits in place apply when the method that creates the closures kee
         Assert.Equal(result, runHandlers assembly)
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A closure edit counts every body that the method creating the closures ran with`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let assembly, baseline = registered (handlersSource (handler "A" "x + 1") (handler "B" "x + 1"))
     let edited = handlersSource (handler "A" "x + 2") (handler "B" "x + 1")
@@ -584,9 +584,9 @@ let ``A closure edit counts every body that the method creating the closures ran
     |> ignore
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A proof from the caller applies a closure edit whose creating method changed, for the pairing the emitter uses`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
 
     let emitProven pair (source: string) =
@@ -631,9 +631,9 @@ let ``A proof from the caller applies a closure edit whose creating method chang
     ()
 #endif
 
+#if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit pairs static data with the baseline field that holds the same bytes`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let original = compileImage "BodyEditStaticData" (staticDataSource staticDataBaseline)
     let baseline = baselineOf original
