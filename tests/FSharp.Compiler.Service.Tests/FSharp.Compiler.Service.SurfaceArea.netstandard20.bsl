@@ -2297,6 +2297,8 @@ FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Int32 GetHashCode()
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Int32 GetHashCode(System.Collections.IEqualityComparer)
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpAddedOrChangedMethodInfo] AddedOrChangedMethods
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpAddedOrChangedMethodInfo] get_AddedOrChangedMethods()
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates] SequencePointUpdates
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates] get_SequencePointUpdates()
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[System.Int32] UpdatedMethods
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[System.Int32] UpdatedTypes
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Microsoft.FSharp.Collections.FSharpList`1[System.Int32] get_UpdatedMethods()
@@ -2312,7 +2314,7 @@ FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: System.Guid GenerationId
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: System.Guid get_BaseGenerationId()
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: System.Guid get_GenerationId()
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: System.String ToString()
-FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Void .ctor(Byte[], Byte[], Microsoft.FSharp.Core.FSharpOption`1[System.Byte[]], Microsoft.FSharp.Collections.FSharpList`1[System.Int32], Microsoft.FSharp.Collections.FSharpList`1[System.Int32], Microsoft.FSharp.Collections.FSharpList`1[System.String], Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpAddedOrChangedMethodInfo], Microsoft.FSharp.Collections.FSharpList`1[System.ValueTuple`3[System.Int32,System.Int32,System.String]], System.Guid, System.Guid)
+FSharp.Compiler.CodeAnalysis.FSharpHotReloadDelta: Void .ctor(Byte[], Byte[], Microsoft.FSharp.Core.FSharpOption`1[System.Byte[]], Microsoft.FSharp.Collections.FSharpList`1[System.Int32], Microsoft.FSharp.Collections.FSharpList`1[System.Int32], Microsoft.FSharp.Collections.FSharpList`1[System.String], Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpAddedOrChangedMethodInfo], Microsoft.FSharp.Collections.FSharpList`1[System.ValueTuple`3[System.Int32,System.Int32,System.String]], System.Guid, System.Guid, Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates])
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadError+CompilationFailed: FSharp.Compiler.Diagnostics.FSharpDiagnostic[] Item
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadError+CompilationFailed: FSharp.Compiler.Diagnostics.FSharpDiagnostic[] get_Item()
 FSharp.Compiler.CodeAnalysis.FSharpHotReloadError+DeltaEmissionFailed: System.String Item
@@ -2514,6 +2516,36 @@ FSharp.Compiler.CodeAnalysis.FSharpReferencedProject: Int32 get_Tag()
 FSharp.Compiler.CodeAnalysis.FSharpReferencedProject: System.String OutputFile
 FSharp.Compiler.CodeAnalysis.FSharpReferencedProject: System.String ToString()
 FSharp.Compiler.CodeAnalysis.FSharpReferencedProject: System.String get_OutputFile()
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates, System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Boolean Equals(System.Object)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Boolean Equals(System.Object, System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Int32 CompareTo(FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Int32 CompareTo(System.Object)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Int32 CompareTo(System.Object, System.Collections.IComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Int32 GetHashCode()
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Int32 GetHashCode(System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate] LineUpdates
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate] get_LineUpdates()
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: System.String FileName
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: System.String ToString()
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: System.String get_FileName()
+FSharp.Compiler.CodeAnalysis.FSharpSequencePointUpdates: Void .ctor(System.String, Microsoft.FSharp.Collections.FSharpList`1[FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate])
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Boolean Equals(FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate, System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Boolean Equals(System.Object)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Boolean Equals(System.Object, System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 CompareTo(FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 CompareTo(System.Object)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 CompareTo(System.Object, System.Collections.IComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 GetHashCode()
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 GetHashCode(System.Collections.IEqualityComparer)
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 NewLine
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 OldLine
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 get_NewLine()
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Int32 get_OldLine()
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: System.String ToString()
+FSharp.Compiler.CodeAnalysis.FSharpSourceLineUpdate: Void .ctor(Int32, Int32)
 FSharp.Compiler.CodeAnalysis.FSharpSymbolUse: Boolean IsFromAttribute
 FSharp.Compiler.CodeAnalysis.FSharpSymbolUse: Boolean IsFromComputationExpression
 FSharp.Compiler.CodeAnalysis.FSharpSymbolUse: Boolean IsFromDefinition

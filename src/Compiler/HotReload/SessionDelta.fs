@@ -10,6 +10,8 @@ open System.Reflection.PortableExecutable
 open FSharp.Compiler.AbstractIL.BinaryConstants
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.AbstractIL.ILBinaryReader
+open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.HotReload.ActiveStatementAnalysis
 open FSharp.Compiler.HotReload.DeltaBuilder
 open FSharp.Compiler.HotReload.MemberSignatures
 open FSharp.Compiler.HotReload.SequencePoints
@@ -39,8 +41,10 @@ type AddedOrChangedMethod =
 /// or discards it.
 type SessionUpdate =
     {
-        Delta: IlxDelta
+        /// The metadata delta, or ValueNone when only debugger lines moved.
+        Delta: IlxDelta voption
         AddedOrChangedMethods: AddedOrChangedMethod list
+        SequencePointUpdates: FSharpSequencePointUpdates list
         Pending: HotReloadProjectGeneration
     }
 
@@ -133,36 +137,60 @@ let private methodTokenPairs (committed: HotReloadProjectGeneration) (fresh: Def
 
 type private LineAnalysis =
     {
-        /// Running-module tokens of the methods the edit does not update but whose sequence points
-        /// changed. The delta recompiles them, so the debugger takes their new lines from its PDB.
+        Segments: LineShiftSegment list
+        /// Running-module tokens of methods whose sequence points changed by more than a line shift.
         Recompile: int list
         /// The fresh sequence points by running-module token, or None without a usable fresh PDB.
         Fresh: Map<int, MethodSequencePoints> option
     }
 
 /// Compares the sequence points of every method the edit does not update with the ones the
-/// debugger holds.
+/// debugger holds. A uniform shift becomes a line update. Any other difference recompiles the
+/// method so its debug information stays accurate.
 let private analyzeLines (committed: Map<int, MethodSequencePoints>) (freshPdb: byte[] option) pairs (updatedTokens: Set<int>) =
     match freshPdb with
     | Some pdb when not committed.IsEmpty ->
         let freshPoints = decodeMethodSequencePoints pdb
 
-        let recompile =
-            pairs
-            |> List.filter (fun (freshToken, token) ->
-                not (updatedTokens.Contains token)
-                && Map.tryFind token committed <> Map.tryFind freshToken freshPoints)
-            |> List.map snd
+        let segments, recompile =
+            (([], []), pairs)
+            ||> List.fold (fun (segments, recompile) (freshToken, token) ->
+                if updatedTokens.Contains token then
+                    segments, recompile
+                else
+                    match Map.tryFind token committed, Map.tryFind freshToken freshPoints with
+                    | Some committedPoints, Some points ->
+                        match compareMethodSequencePoints committedPoints points with
+                        | SequencePointComparison.Identical ->
+                            // A zero shift still takes part in the overlap check.
+                            match tryCreateLineShiftSegment token committedPoints 0 with
+                            | Some segment -> segment :: segments, recompile
+                            | None -> segments, recompile
+                        | SequencePointComparison.UniformLineShift lineDelta ->
+                            match tryCreateLineShiftSegment token committedPoints lineDelta with
+                            | Some segment -> segment :: segments, recompile
+                            | None -> segments, token :: recompile
+                        | SequencePointComparison.Different -> segments, token :: recompile
+                    | None, None -> segments, recompile
+                    | _ -> segments, token :: recompile)
+
+        let _, overlapping = mergeLineShiftSegments segments
 
         {
-            Recompile = recompile |> List.distinct |> List.sort
+            Segments = segments
+            Recompile = [ yield! recompile; yield! overlapping ] |> List.distinct |> List.sort
             Fresh =
                 pairs
                 |> List.choose (fun (freshToken, token) -> Map.tryFind freshToken freshPoints |> Option.map (fun points -> token, points))
                 |> Map.ofList
                 |> Some
         }
-    | _ -> { Recompile = []; Fresh = None }
+    | _ ->
+        {
+            Segments = []
+            Recompile = []
+            Fresh = None
+        }
 
 /// The method bodies a delta carries, read back from its MethodDef rows and body headers.
 let private methodBodies (delta: IlxDelta) =
@@ -228,16 +256,31 @@ let private emitBodies (session: HotReloadSession) methods image pdb =
 let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
     let committed = session.Project.Committed
 
-    match delta with
-    | ValueNone -> Error HotReloadError.NoChanges
-    | ValueSome delta ->
+    let recompiled =
+        delta
+        |> ValueOption.map (fun delta -> Set.ofList delta.UpdatedMethodTokens)
+        |> ValueOption.defaultValue Set.empty
+
+    // The debugger takes the sequence points of a recompiled method from the delta's PDB.
+    let lineUpdates, _ =
+        lines.Segments
+        |> List.filter (fun segment -> not (recompiled.Contains segment.MethodToken))
+        |> mergeLineShiftSegments
+
+    if delta.IsNone && lineUpdates.IsEmpty then
+        Error HotReloadError.NoChanges
+    else
         Ok
             {
                 Delta = delta
-                AddedOrChangedMethods = methodBodies delta
+                AddedOrChangedMethods = delta |> ValueOption.map methodBodies |> ValueOption.defaultValue []
+                SequencePointUpdates = lineUpdates
                 Pending =
                     {
-                        Baseline = delta.NextBaseline
+                        Baseline =
+                            delta
+                            |> ValueOption.map _.NextBaseline
+                            |> ValueOption.defaultValue committed.Baseline
                         SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                         ImplementationFiles = fresh
                         Output = observed

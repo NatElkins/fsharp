@@ -85,6 +85,7 @@ type FSharpHotReloadDelta =
         UserStringUpdates: struct (int * int * string) list
         GenerationId: Guid
         BaseGenerationId: Guid
+        SequencePointUpdates: FSharpSequencePointUpdates list
     }
 
 module internal FSharpHotReloadPublicMapping =
@@ -108,22 +109,37 @@ module internal FSharpHotReloadPublicMapping =
                     CodeLength = info.CodeLength
                 })
 
-        let delta = update.Delta
-
-        {
-            Metadata = Array.copy delta.Metadata
-            IL = Array.copy delta.IL
-            Pdb = delta.Pdb |> Option.map Array.copy
-            UpdatedTypes = delta.UpdatedTypeTokens
-            UpdatedMethods = delta.UpdatedMethodTokens
-            RequiredCapabilities = delta.RequiredCapabilities |> List.map _.Name
-            AddedOrChangedMethods = methods
-            UserStringUpdates =
-                delta.UserStringUpdates
-                |> List.map (fun (fresh, token, literal) -> struct (fresh, token, literal))
-            GenerationId = delta.GenerationId
-            BaseGenerationId = delta.BaseGenerationId
-        }
+        match update.Delta with
+        | ValueSome delta ->
+            {
+                Metadata = Array.copy delta.Metadata
+                IL = Array.copy delta.IL
+                Pdb = delta.Pdb |> Option.map Array.copy
+                UpdatedTypes = delta.UpdatedTypeTokens
+                UpdatedMethods = delta.UpdatedMethodTokens
+                RequiredCapabilities = delta.RequiredCapabilities |> List.map _.Name
+                AddedOrChangedMethods = methods
+                UserStringUpdates =
+                    delta.UserStringUpdates
+                    |> List.map (fun (fresh, token, literal) -> struct (fresh, token, literal))
+                GenerationId = delta.GenerationId
+                BaseGenerationId = delta.BaseGenerationId
+                SequencePointUpdates = update.SequencePointUpdates
+            }
+        | ValueNone ->
+            {
+                Metadata = [||]
+                IL = [||]
+                Pdb = None
+                UpdatedTypes = []
+                UpdatedMethods = []
+                RequiredCapabilities = []
+                AddedOrChangedMethods = methods
+                UserStringUpdates = []
+                GenerationId = Guid.Empty
+                BaseGenerationId = Guid.Empty
+                SequencePointUpdates = update.SequencePointUpdates
+            }
 
 /// <summary>
 /// A hot reload (Edit and Continue) session, the F# analogue of Roslyn's <c>DebuggingSession</c>.

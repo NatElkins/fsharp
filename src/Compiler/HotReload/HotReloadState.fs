@@ -37,7 +37,8 @@ type HotReloadProjectGeneration =
 
 /// <summary>
 /// One project of a session, the F# analogue of a Roslyn project baseline. A pending generation
-/// is an update the host has not yet applied or rejected.
+/// is an update the host has not yet applied or rejected. A debugger line update keeps the
+/// committed baseline, so it consumes no generation.
 /// </summary>
 type HotReloadProjectState =
     {

@@ -500,6 +500,7 @@
     <Compile Include="HotReload\MemberSignatures.fs" />
     <Compile Include="HotReload\DeltaBuilder.fs" />
     <Compile Include="HotReload\SequencePoints.fs" />
+    <Compile Include="HotReload\ActiveStatements.fs" />
     <Compile Include="HotReload\TrackedInputs.fs" />
     <Compile Include="HotReload\HotReloadState.fs" />
     <Compile Include="HotReload\HotReloadCapabilities.fs" />
