@@ -882,3 +882,62 @@ let ``An added getter updates only when an edit changes it`` () =
     Assert.Equal(43, getter.Invoke(sample, [||]) :?> int)
     expectNoChanges (pointsSource (Some 43) 2)
 #endif
+
+#if NETCOREAPP
+// The member lines stay empty in the baseline, so no existing method moves. The events of the
+// module stay the same, so only the members of the class change.
+let private eventSource (members: string) =
+    $"\nmodule Sample.Events\n\nopen System\n\nlet private signals = Event<EventHandler, EventArgs>()\nlet private others = Event<EventHandler, EventArgs>()\nlet raiseSignal () = signals.Trigger(null, EventArgs.Empty)\nlet raiseOther () = others.Trigger(null, EventArgs.Empty)\n\ntype Source() =\n    member _.Keep() = 1\n{members}"
+
+/// A [<CLIEvent>] property compiles to an event and no method: its add and remove methods carry its code.
+[<FactForNETCOREAPP>]
+let ``An added CLIEvent waits for its capability, then adds, fires and removes handlers, and its next edit updates its accessors`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedEvent", eventSource "")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let eventsModule = assembly.GetType("Sample.Events")
+    let sourceType = assembly.GetType("Sample.Events+Source")
+    let source = Activator.CreateInstance sourceType
+    let trigger name = eventsModule.GetMethod(name).Invoke(null, [||]) |> ignore
+    let hits = ref 0
+    let handler = EventHandler(fun _ _ -> hits.Value <- hits.Value + 1)
+
+    let members (publisher: string) =
+        $"    member _.Secondary = 42\n    member _.Changed = signals.Publish\n    [<CLIEvent>]\n    member _.OnUpdated = {publisher}.Publish\n"
+
+    project.Edit(session, eventSource (members "signals")) |> expectCapabilityRefusal "AddMethodToExistingType"
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "AddMethodToExistingType" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+
+    // A property, an F# event that compiles to a property, and a CLIEvent that compiles to an event.
+    Assert.Equal(42, sourceType.GetProperty("Secondary").GetValue(source) :?> int)
+    Assert.Null(sourceType.GetEvent("Changed"))
+    let changed = sourceType.GetProperty("Changed").GetValue(source) :?> IEvent<EventHandler, EventArgs>
+    changed.AddHandler handler
+    trigger "raiseSignal"
+    changed.RemoveHandler handler
+    Assert.Equal(1, hits.Value)
+
+    let onUpdated = sourceType.GetEvent("OnUpdated")
+    Assert.Equal<string list>([ "add_OnUpdated"; "remove_OnUpdated" ], [ onUpdated.AddMethod.Name; onUpdated.RemoveMethod.Name ])
+    onUpdated.AddEventHandler(source, handler)
+    trigger "raiseSignal"
+    onUpdated.RemoveEventHandler(source, handler)
+    trigger "raiseSignal"
+    Assert.Equal(2, hits.Value)
+
+    // An edit of the CLIEvent updates the accessors of its event.
+    apply assembly (project.Edit(session, eventSource (members "others")) |> expectDelta)
+    session.Commit()
+    onUpdated.AddEventHandler(source, handler)
+    trigger "raiseSignal"
+    trigger "raiseOther"
+    onUpdated.RemoveEventHandler(source, handler)
+    trigger "raiseOther"
+    Assert.Equal(3, hits.Value)
+#endif

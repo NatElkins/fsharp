@@ -77,7 +77,7 @@ module DeltaBuilderTests =
         let edit =
             body [ "Sample"; "Outer"; "Nested" ] "format" (Option.ofObj containingEntity) 1L
 
-        Assert.Equal(Ok [ format ], DeltaBuilder.resolveUpdatedMethods running (fun _ -> intToString) [ edit ])
+        Assert.Equal(Ok [ format ], DeltaBuilder.resolveUpdatedMethods running (fun _ -> intToString) DeltaBuilder.CompiledEvents.None [ edit ])
 
     /// Stamp 1 has the signature of the nested method, stamp 2 has none, and stamp 3 returns int.
     let private signatureOf stamp =
@@ -117,7 +117,7 @@ module DeltaBuilderTests =
         let edit, reason = refusedEdits[case]
         let resolvable = body [ "Sample"; "Outer"; "Nested" ] "format" None 1L
 
-        match DeltaBuilder.resolveUpdatedMethods running signatureOf [ resolvable; edit ] with
+        match DeltaBuilder.resolveUpdatedMethods running signatureOf DeltaBuilder.CompiledEvents.None [ resolvable; edit ] with
         | Error [ message ] -> Assert.Contains(reason, message)
         | result -> failwith $"Expected one refusal, got %A{result}"
 
@@ -129,7 +129,7 @@ module DeltaBuilderTests =
         let edit =
             body [ "Sample"; "Outer"; "Nested" ] "format" (Some "Sample.Outer.Nested") 1L
 
-        match DeltaBuilder.resolveUpdatedMethods ambiguous signatureOf [ edit ] with
+        match DeltaBuilder.resolveUpdatedMethods ambiguous signatureOf DeltaBuilder.CompiledEvents.None [ edit ] with
         | Error [ message ] -> Assert.Contains("Ambiguous", message)
         | result -> failwith $"Expected an ambiguity refusal, got %A{result}"
 
@@ -224,6 +224,7 @@ module DeltaBuilderTests =
                     })
             (fun _ -> None)
             (fun _ -> DeltaBuilder.AddedValueShape.ModuleValue true)
+            DeltaBuilder.CompiledEvents.None
             (fun key -> if key = getter then ValueSome backingField else ValueNone)
             (fun method field -> initializerSetsField && method = initializer && field = backingField)
             [ added SymbolKind.Value [ "Sample"; "Counter" ] "total" ]
@@ -254,3 +255,64 @@ module DeltaBuilderTests =
             match resolveModuleValue false running with
             | Error [ refused ] -> Assert.Contains("does not set the field", refused.Message)
             | result -> failwith $"Expected a refusal, got %A{result}"
+
+    let private eventAccessor declaringType name =
+        {
+            DeclaringType = declaringType
+            Name = name
+            GenericArity = 0
+            ParameterTypes = [ ilType "System.EventHandler" ]
+            ReturnType = ILType.Void
+        }
+
+    let private adder = eventAccessor "Sample.Source" "add_OnUpdated"
+    let private remover = eventAccessor "Sample.Source" "remove_OnUpdated"
+    let private otherAdder = eventAccessor "Sample.Other" "add_OnUpdated"
+
+    /// The value with stamp 7 compiles to the event 'OnUpdated'. Another type has an event of the same name.
+    let private events: DeltaBuilder.CompiledEvents =
+        {
+            NameOf = fun stamp -> if stamp = 7L then ValueSome "OnUpdated" else ValueNone
+            AccessorsOf =
+                fun declaringType name ->
+                    match declaringType, name with
+                    | "Sample.Source", "OnUpdated" -> ValueSome [ adder; remover ]
+                    | "Sample.Other", "OnUpdated" -> ValueSome [ otherAdder ]
+                    | _ -> ValueNone
+        }
+
+    [<Fact>]
+    let ``A CLIEvent property resolves to the accessors of the event of its own type`` () =
+        let types = [ "Sample.Source"; "Sample.Other" ]
+        let fresh = definitions types [ adder; remover; otherAdder ]
+
+        let resolve running events =
+            DeltaBuilder.resolveAddedValues
+                running
+                fresh
+                (fun _ -> ValueNone)
+                (fun _ -> Some "Sample.Source")
+                (fun _ -> DeltaBuilder.AddedValueShape.Method)
+                events
+                (fun _ -> ValueNone)
+                (fun _ _ -> false)
+                [ added SymbolKind.Value [ "Sample"; "Source" ] "get_OnUpdated" ]
+
+        match resolve (definitions types [ otherAdder ]) events with
+        | Ok members -> Assert.Equal<MethodDefinitionKey list>([ adder; remover ], members.Methods)
+        | Error refused -> failwith $"Expected the event to resolve, got %A{refused}"
+
+        // An edit of the property updates the accessors that the running module holds.
+        let edit =
+            body [ "Sample"; "Source" ] "get_OnUpdated" (Some "Sample.Source") 7L
+
+        Assert.Equal(Ok [ adder; remover ], DeltaBuilder.resolveUpdatedMethods fresh (fun _ -> ValueNone) events [ edit ])
+
+        for running, events, reason in
+            [
+                definitions types [ adder ], events, "already holds"
+                definitions types [], { events with AccessorsOf = fun _ _ -> ValueNone }, "one event 'OnUpdated'"
+            ] do
+            match resolve running events with
+            | Error [ refused ] -> Assert.Contains(reason, refused.Message)
+            | result -> failwith $"Expected a refusal with '{reason}', got %A{result}"

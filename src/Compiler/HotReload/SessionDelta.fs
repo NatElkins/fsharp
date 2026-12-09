@@ -20,8 +20,10 @@ open FSharp.Compiler.HotReloadMetadataIdentity
 open FSharp.Compiler.HotReloadState
 open FSharp.Compiler.IlxDeltaAddedDefinitions
 open FSharp.Compiler.IlxDeltaEmitter
+open FSharp.Compiler.Infos
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
+open FSharp.Compiler.TypedTreeBasics
 open FSharp.Compiler.TypedTreeOps
 
 [<RequireQualifiedAccess>]
@@ -194,6 +196,38 @@ let private storesStaticField (image: byte[]) (fresh: DefinitionTokens) method f
 
             scan 0
     | _ -> false
+
+/// The accessors that an image declares for the event of a type with a name: its add, remove and
+/// raise methods and any others. ValueNone unless the type has exactly one event of that name.
+let private eventAccessors (image: byte[]) (declaringType: string) (name: string) =
+    use pe = new PEReader(ImmutableArray.Create<byte>(image))
+    let reader = pe.GetMetadataReader()
+
+    let events =
+        [
+            for typeHandle in reader.TypeDefinitions do
+                if typeDefinitionName reader typeHandle = declaringType then
+                    for eventHandle in reader.GetTypeDefinition(typeHandle).GetEvents() do
+                        let event = reader.GetEventDefinition eventHandle
+
+                        if reader.GetString event.Name = name then
+                            event
+        ]
+
+    match events with
+    | [ event ] ->
+        let accessors = event.GetAccessors()
+
+        [
+            accessors.Adder
+            accessors.Remover
+            accessors.Raiser
+            yield! accessors.Others
+        ]
+        |> List.filter (fun handle -> not handle.IsNil)
+        |> List.map (methodDefinitionKey reader)
+        |> ValueSome
+    | _ -> ValueNone
 
 /// A build without hot reload names puts the source line of a closure or state machine class after
 /// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
@@ -446,6 +480,17 @@ let emit
         | Some var when IsCompiledAsStaticProperty g var -> AddedValueShape.ModuleValue var.IsMutable
         | _ -> AddedValueShape.Method
 
+    // A [<CLIEvent>] property compiles to an event with the name of the property, and to no method.
+    let events =
+        {
+            NameOf =
+                fun stamp ->
+                    match valsByStamp.TryFind stamp with
+                    | Some var when (mkLocalValRef var).IsFSharpEventProperty g -> ValueSome var.PropertyName
+                    | _ -> ValueNone
+            AccessorsOf = eventAccessors image
+        }
+
     let diff = diffImplementations g committed.ImplementationFiles fresh
 
     let added, rudeEdits =
@@ -476,7 +521,7 @@ let emit
     | Some _, _ -> refuse [ RudeEditDiagnostics.unsupported PendingUpdateMessage ]
     | None, _ :: _ -> refuse (RudeEditDiagnostics.ofRudeEdits diff.RudeEdits)
     | None, [] ->
-        match resolveUpdatedMethods committed.Baseline.Definitions signatureOf diff.SemanticEdits with
+        match resolveUpdatedMethods committed.Baseline.Definitions signatureOf events diff.SemanticEdits with
         | Error messages -> refuse (messages |> List.map RudeEditDiagnostics.unsupported)
         | Ok updatedMethods when
             (not updatedMethods.IsEmpty
@@ -504,6 +549,7 @@ let emit
                     signatureOf
                     containingTypeOf
                     shapeOf
+                    events
                     (staticFieldReadBy image freshDefinitions)
                     (storesStaticField image freshDefinitions)
                     addedValues

@@ -173,15 +173,55 @@ let private resolveMethod
             Error
                 $"Ambiguous method mapping for '{describeSymbol symbol}' (type={declaringType}, matches=[{matches}]); full rebuild required."
 
-/// The running module's methods whose bodies the edits change. Fails closed: an edit that does not
-/// resolve to exactly one method returns its reason instead of being dropped.
-let resolveUpdatedMethods (definitions: DefinitionTokens) (signatureOf: Stamp -> MemberSignature voption) (edits: SemanticEdit list) =
+/// The events that [<CLIEvent>] properties compile to. Such a property compiles to an event and no
+/// method of its own: the type checker generates the add and remove methods of the event as members
+/// of their own, which carry the code of the property and get edits of their own.
+type CompiledEvents =
+    {
+        /// The name of the event that a value compiles to, or ValueNone for any other value.
+        NameOf: Stamp -> string voption
+        /// The accessors that the fresh image declares for the event of a type with a name, or
+        /// ValueNone unless the type has exactly one such event.
+        AccessorsOf: string -> string -> MethodDefinitionKey list voption
+    }
+
+    /// No value compiles to an event.
+    static member None =
+        {
+            NameOf = fun _ -> ValueNone
+            AccessorsOf = fun _ _ -> ValueNone
+        }
+
+/// The accessors of the event that a [<CLIEvent>] property compiles to, as the fresh image declares
+/// them. Each one must be a method of the given definitions.
+let private resolveEvent (definitions: DefinitionTokens) moduleName (events: CompiledEvents) (symbol: SymbolId) containingEntity name =
+    resolveDeclaringType definitions symbol containingEntity
+    |> Result.bind (fun declaringType ->
+        match events.AccessorsOf declaringType name with
+        | ValueSome(_ :: _ as accessors) when accessors |> List.forall definitions.Methods.ContainsKey -> Ok accessors
+        | _ ->
+            Error
+                $"Unable to resolve '{describeSymbol symbol}' to the accessors of one event '{name}' of {moduleName} (type={declaringType}); full rebuild required.")
+
+/// The running module's methods whose bodies the edits change. A [<CLIEvent>] property updates the
+/// accessors of its event. Fails closed: an edit that does not resolve to exactly one method, or
+/// to the accessors of one event, returns its reason instead of being dropped.
+let resolveUpdatedMethods
+    (definitions: DefinitionTokens)
+    (signatureOf: Stamp -> MemberSignature voption)
+    (events: CompiledEvents)
+    (edits: SemanticEdit list)
+    =
     let resolved =
         edits
         |> List.map (fun edit ->
             match edit.Kind, edit.Symbol.Kind with
             | SemanticEditKind.MethodBody, SymbolKind.Value ->
-                resolveMethod definitions "the running module" signatureOf edit.Symbol edit.ContainingEntity
+                match events.NameOf edit.Symbol.Stamp with
+                | ValueSome name -> resolveEvent definitions "the running module" events edit.Symbol edit.ContainingEntity name
+                | ValueNone ->
+                    resolveMethod definitions "the running module" signatureOf edit.Symbol edit.ContainingEntity
+                    |> Result.map List.singleton
             | kind, _ -> Error $"The {kind} edit of '{describeSymbol edit.Symbol}' needs a rebuild.")
 
     let errors =
@@ -191,7 +231,13 @@ let resolveUpdatedMethods (definitions: DefinitionTokens) (signatureOf: Stamp ->
             | Ok _ -> [])
 
     match errors with
-    | [] -> resolved |> List.choose Result.toOption |> List.distinct |> Ok
+    | [] ->
+        resolved
+        |> List.collect (function
+            | Ok keys -> keys
+            | Error _ -> [])
+        |> List.distinct
+        |> Ok
     | errors -> Error(List.distinct errors)
 
 /// True for a value that the edit adds. Its methods can go into a delta; an added type cannot.
@@ -333,15 +379,17 @@ let private resolveModuleValue
 
 /// The methods and fields of the fresh image that added values compile to. A function or member
 /// resolves by runtime signature like an updated member, so each accessor of an overloaded indexer
-/// gets its own key. A module value resolves to its accessors and the field that its getter reads.
-/// A rude edit does not carry the containing entity, so the caller reads it from the added value. A
-/// value that does not resolve comes back as its rude edit with the reason.
+/// gets its own key. A [<CLIEvent>] property resolves to the accessors of its new event. A module
+/// value resolves to its accessors and the field that its getter reads. A rude edit does not carry
+/// the containing entity, so the caller reads it from the added value. A value that does not
+/// resolve comes back as its rude edit with the reason.
 let resolveAddedValues
     (running: DefinitionTokens)
     (fresh: DefinitionTokens)
     (signatureOf: Stamp -> MemberSignature voption)
     (containingTypeOf: Stamp -> string option)
     (shapeOf: Stamp -> AddedValueShape)
+    (events: CompiledEvents)
     (staticFieldReadBy: MethodDefinitionKey -> FieldDefinitionKey voption)
     (storesStaticField: MethodDefinitionKey -> FieldDefinitionKey -> bool)
     (added: RudeEdit list)
@@ -350,8 +398,20 @@ let resolveAddedValues
     |> List.map (fun edit ->
         match edit.Symbol with
         | Some symbol when isAddedValue edit ->
-            match shapeOf symbol.Stamp, signatureOf symbol.Stamp with
-            | AddedValueShape.Method, _ ->
+            match events.NameOf symbol.Stamp, shapeOf symbol.Stamp, signatureOf symbol.Stamp with
+            | ValueSome name, _, _ ->
+                resolveEvent fresh "the fresh image" events symbol (containingTypeOf symbol.Stamp) name
+                |> Result.bind (fun accessors ->
+                    if accessors |> List.exists running.Methods.ContainsKey then
+                        Error $"The running module already holds an accessor of the event '{name}' of '{describeSymbol symbol}'."
+                    else
+                        Ok
+                            {
+                                Methods = accessors
+                                Fields = []
+                                UpdatedInitializers = []
+                            })
+            | ValueNone, AddedValueShape.Method, _ ->
                 resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
                 |> Result.map (fun key ->
                     {
@@ -359,11 +419,11 @@ let resolveAddedValues
                         Fields = []
                         UpdatedInitializers = []
                     })
-            | AddedValueShape.ModuleValue isMutable, ValueSome signature ->
+            | ValueNone, AddedValueShape.ModuleValue isMutable, ValueSome signature ->
                 resolveDeclaringType fresh symbol None
                 |> Result.bind (fun declaringType ->
                     resolveModuleValue running fresh staticFieldReadBy storesStaticField symbol signature declaringType isMutable)
-            | AddedValueShape.ModuleValue _, ValueNone ->
+            | ValueNone, AddedValueShape.ModuleValue _, ValueNone ->
                 Error $"Unable to resolve '{describeSymbol symbol}' because its runtime type is unknown."
             |> Result.mapError (fun reason -> { edit with Message = reason })
         | _ -> Error edit)
