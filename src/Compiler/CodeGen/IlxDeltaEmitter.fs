@@ -646,9 +646,9 @@ let private convertExceptionRegions (regions: ImmutableArray<ExceptionRegion>) :
         : IlExceptionRegion))
     |> Seq.toArray
 
-/// The offset and operand type of each token operand of a method body.
+/// The offset, operand type and opcode value of each token operand of a method body.
 let private tokenOperands (methodName: string) (il: byte[]) =
-    let operands = ResizeArray<struct (int * OperandType)>()
+    let operands = ResizeArray<struct (int * OperandType * int)>()
     let mutable offset = 0
 
     while offset < il.Length do
@@ -681,7 +681,7 @@ let private tokenOperands (methodName: string) (il: byte[]) =
         | OperandType.InlineMethod
         | OperandType.InlineTok
         | OperandType.InlineType ->
-            operands.Add(struct (offset, operandType))
+            operands.Add(struct (offset, operandType, opCodeValue))
             offset <- offset + 4
         | OperandType.InlineSwitch -> offset <- offset + 4 + 4 * BitConverter.ToInt32(il, offset)
         | OperandType.InlineSig -> refuse (BodyEditRefusal.UnsupportedConstruct $"a calli instruction in '{methodName}'")
@@ -692,7 +692,7 @@ let private tokenOperands (methodName: string) (il: byte[]) =
 let private rewriteInstructions (methodName: string) (remapUserString: int -> int) (remapEntity: int -> int) (il: byte[]) =
     let rewritten = Array.copy il
 
-    for struct (offset, operandType) in tokenOperands methodName il do
+    for struct (offset, operandType, _) in tokenOperands methodName il do
         let token = BitConverter.ToInt32(il, offset)
 
         let updated =
@@ -728,17 +728,19 @@ let rec private definedType (reader: MetadataReader) (token: int) =
     | 0x2B -> definedType reader (entityToken (reader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle row).Method))
     | _ -> ValueNone
 
-/// The type definition whose instance constructor a token names, or whose instantiation's constructor it names.
-let private constructedType (reader: MetadataReader) (token: int) =
-    let isConstructor (name: StringHandle) =
-        reader.StringComparer.Equals(name, ".ctor")
+/// The type definitions whose instances a method body creates: the declaring types of the constructors
+/// that its newobj instructions call. An instruction that names a constructor in another way, such as
+/// ldtoken or ldftn, creates no instance.
+let private newObjectTypes (reader: MetadataReader) (methodName: string) (il: byte[]) =
+    let newobj = int OpCodes.Newobj.Value
 
-    match tableOf token with
-    | 0x06 when isConstructor (reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(rowOf token)).Name) ->
-        definedType reader token
-    | 0x0A when isConstructor (reader.GetMemberReference(MetadataTokens.MemberReferenceHandle(rowOf token)).Name) ->
-        definedType reader token
-    | _ -> ValueNone
+    [
+        for struct (offset, _, opCode) in tokenOperands methodName il do
+            if opCode = newobj then
+                match definedType reader (BitConverter.ToInt32(il, offset)) with
+                | ValueSome declaringType -> declaringType
+                | ValueNone -> ()
+    ]
 
 /// A method body in a form that is equal for two compiles exactly when the bodies run the same code: tokens
 /// as the running module numbers them, string literals by value and method instantiations by content.
@@ -759,7 +761,7 @@ let private methodCode
 
     let mutable last = 0
 
-    for struct (offset, _) in tokenOperands methodName il do
+    for struct (offset, _, _) in tokenOperands methodName il do
         code.WriteBytes(il, last, offset - last)
         let token = BitConverter.ToInt32(il, offset)
 
@@ -857,8 +859,6 @@ type private EmittedMethod =
         Changed: bool
         /// The fresh type definitions that the body refers to.
         Uses: HashSet<TypeDefinitionHandle>
-        /// The fresh type definitions whose instance constructors the body calls.
-        Constructs: HashSet<TypeDefinitionHandle>
     }
 
 let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
@@ -1349,7 +1349,6 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     ValueSome originalCode
 
         let uses = HashSet<TypeDefinitionHandle>()
-        let constructs = HashSet<TypeDefinitionHandle>()
 
         // AddedDefinitions admits an added method without a body only when it is abstract or the
         // runtime implements it. Its row has no code.
@@ -1371,10 +1370,6 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 let remapEntity freshToken =
                     definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
-
-                    constructedType freshReader freshToken
-                    |> ValueOption.iter (constructs.Add >> ignore)
-
                     references.Entity freshToken
 
                 let il =
@@ -1434,7 +1429,6 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 Code = code
                 Changed = changed
                 Uses = uses
-                Constructs = constructs
              },
              rowOf localSignature)
 
@@ -1457,15 +1451,28 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             refuse (BodyEditRefusal.UnsupportedAddition(typeDefinitionName freshReader handle, "fields to the compiler-generated class"))
 
         // A state machine class takes new fields only when methods of request.FirstResumePoints alone
-        // construct it. Another method that names the class holds an instance that a constructor handed on,
-        // as backgroundTask hands its state machine to a closure that Task.Run starts. That closure must be
+        // construct it. The class is sealed, so IL creates an instance only with a newobj of its constructor.
+        // Another method that names the class, with any other instruction, holds an instance that a
+        // constructor handed on, as backgroundTask hands its state machine to a closure that Task.Run
+        // starts. That closure must be
         // one that the constructors alone create. It can start an instance after the update that a
         // constructor made before it. New fields that MoveNext sets before it reads them are safe for that
         // instance. A new captured value is not, because only a constructor sets it. The closure proof does
         // not prove a state machine whose captured values change, so the check of unknown classes below
         // refuses that edit.
         let admitsStateMachineFields handle (users: EmittedMethod list) =
-            let constructors, holders = users |> List.partition _.Constructs.Contains(handle)
+            // Only the methods that name a class with new fields are read again, so other edits skip this.
+            let constructs (user: EmittedMethod) =
+                let methodDef = freshReader.GetMethodDefinition user.FreshHandle
+
+                methodDef.RelativeVirtualAddress <> 0
+                && newObjectTypes
+                    freshReader
+                    (describeMethod user.Key)
+                    (nonNull (fresh.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()))
+                   |> List.contains handle
+
+            let constructors, holders = users |> List.partition constructs
 
             let isHandedOn (holder: EmittedMethod) =
                 let closure = declaringTypeOf holder
@@ -1478,7 +1485,8 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                        || not (method.Uses.Contains closure)
                        || constructors |> List.exists (fun constructor -> constructor.Row = method.Row))
 
-            not constructors.IsEmpty
+            freshReader.GetTypeDefinition(handle).Attributes.HasFlag TypeAttributes.Sealed
+            && not constructors.IsEmpty
             && constructors
                |> List.forall (fun constructor -> request.FirstResumePoints.Contains(tokenOf TableNames.Method constructor.Row))
             && List.forall isHandedOn holders

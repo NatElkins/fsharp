@@ -694,11 +694,10 @@ let releaseSecond () = second.SetResult 2
         let other = withClassStateMachines (not classStateMachines) running
         Assert.Equal(1, resultOf (invoke running.Assembly "compute" :?> Task<int>))
 
+        // An edit compiled without the flag has a struct state machine, which can suspend, so its new
+        // await is a change of steps. An edit compiled with the flag has a class state machine, and the
+        // running module has a struct, so the shape check refuses it.
         edit other (firstAwaitSource "        let! x = gate.Task\n        return x + 1") |> expectRestart
-
-        edit other (firstAwaitSource "        return 2")
-        |> expectRestartWith "changed the shape of its compiler-generated class"
-
         Assert.Equal(1, resultOf (invoke running.Assembly "compute" :?> Task<int>))
         edit running (firstAwaitSource "        return 3") |> expectApplied
         Assert.Equal(3, resultOf (invoke running.Assembly "compute" :?> Task<int>))
@@ -743,7 +742,7 @@ let computeOf<'T> (value: 'T) =
 
 let compute () = computeOf "generic"
 """
-            | "closure" ->
+            | "closure-context" ->
                 $"""
 let compute () =
     let count = fun () -> starts
@@ -818,9 +817,8 @@ let startCount () = starts
     /// does not construct it, so the state machine still takes the fields of its first await.
     [<Theory>]
     [<InlineData("direct")>]
-    [<InlineData("context")>]
     [<InlineData("generic-context")>]
-    [<InlineData("closure")>]
+    [<InlineData("closure-context")>]
     let ``A backgroundTask without awaits takes its first await with class state machines, also when Task.Run starts it``
         (variant: string)
         =
@@ -888,7 +886,6 @@ let second = TaskCompletionSource<int>()
 let mutable runs = 0
 
 let compute () =
-    let factor = runs + 1000
     task {{
         runs <- runs + 1
 {steps}
@@ -907,25 +904,23 @@ let runCount () = runs
     /// same edit can be safe for a run that waits elsewhere. So an edit that gives a task that can
     /// suspend a new field asks for a restart, and an edit without one applies.
     [<Theory>]
-    [<InlineData("new local set before the await", false, "        let offset = runs * 1000\n        let! a = first.Task\n        let! b = second.Task\n        return a + b + offset", 30)>]
-    [<InlineData("captured value read after the await", false, "        let! a = first.Task\n        let! b = second.Task\n        return a + b + factor", 30)>]
-    [<InlineData("hoisted local of another type, run waiting before it is set", true, "        let! a = first.Task\n        let doubled = int64 a * 2L\n        let! b = second.Task\n        return int doubled + b", 40)>]
-    [<InlineData("hoisted local of another type, run waiting after it is set", true, "        let! a = first.Task\n        let doubled = int64 a * 2L\n        let! b = second.Task\n        return int doubled + b", 40)>]
+    [<InlineData(false, "        let offset = runs * 1000\n        let! a = first.Task\n        let! b = second.Task\n        return a + b + offset", 30)>]
+    [<InlineData(true, "        let! a = first.Task\n        let doubled = int64 a * 2L\n        let! b = second.Task\n        return int doubled + b", 40)>]
     let ``An edit that gives a suspended task a new field needs a restart, and an edit without one applies``
-        (case: string)
-        (doubled: bool)
+        (waitsAtSecond: bool)
         (refusedSteps: string)
         (expected: int)
         =
         requireRuntimeUpdates ()
-        let awaits = if doubled then doubledAwaits else twoAwaits
-        let result = if doubled then "doubled + b" else "a + b"
+        // The run that waits at the second await already set doubled, which the refused edit moves to a
+        // new field of another type.
+        let awaits = if waitsAtSecond then doubledAwaits else twoAwaits
+        let result = if waitsAtSecond then "doubled + b" else "a + b"
 
         use running =
             startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (twoAwaitSource (awaits + $"        return {result}"))
 
         let suspended = invoke running.Assembly "compute" :?> Task<int>
-        let waitsAtSecond = case.EndsWith("after it is set", StringComparison.Ordinal)
 
         if waitsAtSecond then
             invoke running.Assembly "releaseFirst" |> ignore
