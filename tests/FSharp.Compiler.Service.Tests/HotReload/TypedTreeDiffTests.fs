@@ -302,7 +302,7 @@ type TypedTreeDiffTests() =
 
         Assert.Contains(
             changed.RudeEdits,
-            fun edit -> edit.Kind = RudeEditKind.TypeLayoutChange && edit.Message.Contains(reason, StringComparison.Ordinal)
+            fun edit -> edit.Kind = RudeEditKind.TypeLayoutChange && edit.Message.IndexOf(reason, StringComparison.Ordinal) >= 0
         )
 
     [<Theory>]
@@ -1197,7 +1197,7 @@ type LambdaOccurrenceTests() =
         Assert.Empty unchanged.NewClasses
 
         let unknown = ClosureIdentity.compare committed committedTypes fresh (freshTypes.Add("Elsewhere.register@hotreload#g0_o9", 0x02000007))
-        Assert.Contains(unknown.Refusals, fun refusal -> refusal.Contains("Elsewhere.register@hotreload#g0_o9", StringComparison.Ordinal))
+        Assert.Contains(unknown.Refusals, fun refusal -> refusal.IndexOf("Elsewhere.register@hotreload#g0_o9", StringComparison.Ordinal) >= 0)
 
     /// A pattern can rebind tuple elements to any names, and the targets of a match share their
     /// receiver, so neither identifies one lambda.
