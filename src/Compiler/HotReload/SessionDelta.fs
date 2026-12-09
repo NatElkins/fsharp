@@ -4,7 +4,10 @@ module internal FSharp.Compiler.HotReload.SessionDelta
 open System
 open System.Buffers.Binary
 open System.Collections.Immutable
+open System.Reflection
+open System.Reflection.Emit
 open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
@@ -19,6 +22,7 @@ open FSharp.Compiler.IlxDeltaAddedDefinitions
 open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
+open FSharp.Compiler.TypedTreeOps
 
 [<RequireQualifiedAccess>]
 type HotReloadError =
@@ -76,6 +80,120 @@ let private moduleLevelAttributes (image: byte[]) =
 let private readImageDefinitions (image: byte[]) =
     use pe = new PEReader(ImmutableArray.Create<byte>(image))
     readDefinitionTokens (pe.GetMetadataReader())
+
+/// The static field that a getter returns when its body only loads that field: `ldsfld`, then
+/// `ret`, with any `nop` around them. ValueNone for any other body, such as a constant.
+let private staticFieldReadBy (image: byte[]) (fresh: DefinitionTokens) getter =
+    match fresh.Methods.TryFind getter with
+    | None -> ValueNone
+    | Some token ->
+        use pe = new PEReader(ImmutableArray.Create<byte>(image))
+        let reader = pe.GetMetadataReader()
+
+        let methodDef =
+            reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token &&& 0x00FFFFFF))
+
+        match
+            if methodDef.RelativeVirtualAddress = 0 then
+                null
+            else
+                pe.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()
+        with
+        | null -> ValueNone
+        | il ->
+            let rec skipNops index =
+                if index < il.Length && il[index] = byte ILOpCode.Nop then
+                    skipNops (index + 1)
+                else
+                    index
+
+            let load = skipNops 0
+
+            if load + 5 > il.Length || il[load] <> byte ILOpCode.Ldsfld then
+                ValueNone
+            else
+                let fieldToken =
+                    BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, load + 1, 4))
+
+                let ret = skipNops (load + 5)
+
+                if ret = il.Length - 1 && il[ret] = byte ILOpCode.Ret && fieldToken >>> 24 = 0x04 then
+                    ValueSome(fieldDefinitionKey reader (MetadataTokens.FieldDefinitionHandle(fieldToken &&& 0x00FFFFFF)))
+                else
+                    ValueNone
+
+/// The operand type of each IL opcode, by opcode value.
+let private operandTypes =
+    lazy
+        (typeof<OpCodes>.GetFields(BindingFlags.Public ||| BindingFlags.Static)
+         |> Seq.map (fun field ->
+             let opCode = field.GetValue(null) :?> OpCode
+             int (uint16 opCode.Value), opCode.OperandType)
+         |> dict)
+
+/// The size of an IL operand that starts at an offset, or ValueNone for one that cannot be read.
+let private operandSize (il: byte[]) offset operandType =
+    match operandType with
+    | OperandType.InlineNone -> ValueSome 0
+    | OperandType.ShortInlineBrTarget
+    | OperandType.ShortInlineI
+    | OperandType.ShortInlineVar -> ValueSome 1
+    | OperandType.InlineVar -> ValueSome 2
+    | OperandType.InlineBrTarget
+    | OperandType.InlineField
+    | OperandType.InlineI
+    | OperandType.InlineMethod
+    | OperandType.InlineSig
+    | OperandType.InlineString
+    | OperandType.InlineTok
+    | OperandType.InlineType
+    | OperandType.ShortInlineR -> ValueSome 4
+    | OperandType.InlineI8
+    | OperandType.InlineR -> ValueSome 8
+    | OperandType.InlineSwitch when offset + 4 <= il.Length ->
+        ValueSome(4 + 4 * BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, offset, 4)))
+    | _ -> ValueNone
+
+/// True when a method of the fresh image stores a static field: its body has an `stsfld` of the
+/// field. False for a body that cannot be read.
+let private storesStaticField (image: byte[]) (fresh: DefinitionTokens) method field =
+    match fresh.Methods.TryFind method, fresh.Fields.TryFind field with
+    | Some methodToken, Some fieldToken ->
+        use pe = new PEReader(ImmutableArray.Create<byte>(image))
+
+        let methodDef =
+            pe.GetMetadataReader().GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(methodToken &&& 0x00FFFFFF))
+
+        match
+            if methodDef.RelativeVirtualAddress = 0 then
+                null
+            else
+                pe.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()
+        with
+        | null -> false
+        | il ->
+            let rec scan offset =
+                if offset >= il.Length then
+                    false
+                else
+                    let opCode, operand =
+                        if il[offset] = 0xFEuy && offset + 1 < il.Length then
+                            0xFE00 ||| int il[offset + 1], offset + 2
+                        else
+                            int il[offset], offset + 1
+
+                    match operandTypes.Value.TryGetValue opCode with
+                    | false, _ -> false
+                    | true, operandType ->
+                        match operandSize il operand operandType with
+                        | ValueSome size when operand + size <= il.Length ->
+                            (opCode = int ILOpCode.Stsfld
+                             && BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(il, operand, 4)) = fieldToken)
+                            || scan (operand + size)
+                        | _ -> false
+
+            scan 0
+    | _ -> false
 
 /// A build without hot reload names puts the source line of a closure or state machine class after
 /// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
@@ -310,6 +428,11 @@ let emit
         freshEntities.TryFind stamp
         |> Option.bind (fun entity -> tryFieldTypeIdentity g entity name)
 
+    let shapeOf stamp =
+        match valsByStamp.TryFind stamp with
+        | Some var when IsCompiledAsStaticProperty g var -> AddedValueShape.ModuleValue var.IsMutable
+        | _ -> AddedValueShape.Method
+
     let diff = diffImplementations g committed.ImplementationFiles fresh
 
     let added, rudeEdits =
@@ -319,7 +442,8 @@ let emit
     let addedEntities, addedMembers = added |> List.partition isAddedEntity
     let addedFields, addedValues = addedMembers |> List.partition isAddedField
 
-    // An added type comes with its members.
+    // An added type comes with its members. A module value of an added module still resolves,
+    // because its field and the initializer that sets it are on the startup class of its file.
     let addedEntityStamps =
         addedEntities
         |> List.choose (fun edit -> edit.Symbol |> Option.map _.Stamp)
@@ -329,9 +453,11 @@ let emit
         addedValues
         |> List.filter (fun edit ->
             edit.Symbol
-            |> Option.bind (fun symbol -> valsByStamp.TryFind symbol.Stamp)
-            |> Option.bind declaringEntityStamp
-            |> Option.forall (addedEntityStamps.Contains >> not))
+            |> Option.forall (fun symbol ->
+                (shapeOf symbol.Stamp).IsModuleValue
+                || valsByStamp.TryFind symbol.Stamp
+                   |> Option.bind declaringEntityStamp
+                   |> Option.forall (addedEntityStamps.Contains >> not)))
 
     match session.Project.Pending, rudeEdits with
     | Some _, _ -> refuse [ RudeEditDiagnostics.unsupported PendingUpdateMessage ]
@@ -359,7 +485,15 @@ let emit
             let types = resolveAddedTypes running freshDefinitions typeNameOf addedEntities
 
             let values =
-                resolveAddedMethods freshDefinitions signatureOf containingTypeOf addedValues
+                resolveAddedValues
+                    running
+                    freshDefinitions
+                    signatureOf
+                    containingTypeOf
+                    shapeOf
+                    (staticFieldReadBy image freshDefinitions)
+                    (storesStaticField image freshDefinitions)
+                    addedValues
 
             let fields =
                 resolveAddedFields running freshDefinitions typeNameOf fieldTypeOf addedFields
@@ -370,6 +504,10 @@ let emit
                 | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
                 | Ok evidence ->
                     let pairs = methodTokenPairs committed freshDefinitions
+
+                    let updatedMethods =
+                        [ yield! updatedMethods; yield! addedValues.UpdatedInitializers ]
+                        |> List.distinct
 
                     let updatedTokens =
                         updatedMethods
@@ -390,12 +528,26 @@ let emit
                         ]
                         |> List.distinct
 
+                    let outsideAddedTypes (declaringType: string) =
+                        addedTypes
+                        |> List.forall (fun name ->
+                            declaringType <> name
+                            && not (declaringType.StartsWith(name + ".", StringComparison.Ordinal)))
+
                     let additions =
                         {
                             Types = addedTypes
                             GeneratedTypes = evidence.GeneratedTypes
-                            Methods = addedValues
-                            Fields = addedFields
+                            Methods =
+                                addedValues.Methods
+                                |> List.filter (fun key -> outsideAddedTypes key.DeclaringType)
+                            Fields =
+                                [
+                                    yield!
+                                        addedValues.Fields
+                                        |> List.filter (fun key -> outsideAddedTypes key.DeclaringType)
+                                    yield! addedFields
+                                ]
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb

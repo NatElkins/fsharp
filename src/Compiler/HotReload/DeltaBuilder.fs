@@ -204,6 +204,25 @@ let isAddedField (edit: RudeEdit) =
     edit.Kind = RudeEditKind.DeclarationAdded
     && edit.Symbol |> Option.exists (fun symbol -> symbol.Kind = SymbolKind.Field)
 
+/// How an added value compiles.
+[<RequireQualifiedAccess>]
+type AddedValueShape =
+    /// A function or a member: one method.
+    | Method
+    /// A module value: a static property, and the static field that its getter reads unless the
+    /// getter returns a constant.
+    | ModuleValue of isMutable: bool
+
+/// The methods and fields of the fresh image that added declarations compile to, outside added types.
+type AddedMembers =
+    {
+        Methods: MethodDefinitionKey list
+        Fields: FieldDefinitionKey list
+        /// The type initializers of the running module that set the added fields. The runtime runs
+        /// one only if its class has not initialized yet.
+        UpdatedInitializers: MethodDefinitionKey list
+    }
+
 let private collectResolved (resolved: Result<'T, RudeEdit> list) =
     match
         resolved
@@ -215,25 +234,146 @@ let private collectResolved (resolved: Result<'T, RudeEdit> list) =
     | [] -> resolved |> List.choose Result.toOption |> Ok
     | refused -> Error refused
 
-/// The methods of the fresh image that added values compile to, resolved by runtime signature like
-/// updated members, so each accessor of an overloaded indexer gets its own key. A rude edit does
-/// not carry the containing entity, so the caller reads it from the added value. A value that does
-/// not resolve to exactly one fresh method comes back as its rude edit with the reason.
-let resolveAddedMethods
+let private resolveAccessor (fresh: DefinitionTokens) declaringType name parameterTypes returnType =
+    let declaringPath = typePath declaringType
+
+    let candidates =
+        fresh.Methods.Keys
+        |> Seq.filter (fun key ->
+            typePath key.DeclaringType = declaringPath
+            && String.Equals(key.Name, name, StringComparison.Ordinal)
+            && key.GenericArity = 0
+            && (key.ParameterTypes |> List.map ilTypeIdentity) = parameterTypes
+            && ilTypeIdentity key.ReturnType = returnType)
+        |> Seq.toList
+
+    match candidates with
+    | [ key ] -> Ok key
+    | _ -> Error $"The fresh image has no single accessor '{declaringType}::{name}'."
+
+let private int32Type = RuntimeTypeIdentity.NamedType("System.Int32", [])
+
+/// The rows of an added module value: its accessors, and the static field that its getter reads.
+/// The type initializer of the field's class must set the field. A new initializer comes with the
+/// value, with the 'init@' field that triggers it. An initializer of the running module is updated
+/// instead. The runtime does not run it again, so in a class that has initialized, the value
+/// starts with its default value. A class without a type initializer counts as initialized once
+/// anything in the process loads it, so a new initializer runs only if nothing has loaded the class.
+let private resolveModuleValue
+    (running: DefinitionTokens)
+    (fresh: DefinitionTokens)
+    (staticFieldReadBy: MethodDefinitionKey -> FieldDefinitionKey voption)
+    (storesStaticField: MethodDefinitionKey -> FieldDefinitionKey -> bool)
+    (symbol: SymbolId)
+    (signature: MemberSignature)
+    declaringType
+    isMutable
+    =
+    let name = methodName symbol
+    let valueType = signature.ReturnType
+
+    let setter =
+        if isMutable then
+            resolveAccessor fresh declaringType $"set_{name}" [ valueType ] RuntimeTypeIdentity.VoidType
+            |> Result.map List.singleton
+        else
+            Ok []
+
+    match resolveAccessor fresh declaringType $"get_{name}" [] valueType, setter with
+    | Error reason, _
+    | _, Error reason -> Error reason
+    | Ok getter, Ok setter ->
+        let accessors = getter :: setter
+
+        match staticFieldReadBy getter with
+        | ValueNone ->
+            Ok
+                {
+                    Methods = accessors
+                    Fields = []
+                    UpdatedInitializers = []
+                }
+        | ValueSome field when ilTypeIdentity field.FieldType <> valueType || running.Fields.ContainsKey field ->
+            Error $"The getter of '{describeSymbol symbol}' reads a field that the value does not add."
+        | ValueSome field ->
+            let initializerOf (definitions: DefinitionTokens) =
+                definitions.Methods.Keys
+                |> Seq.filter (fun key ->
+                    key.DeclaringType = field.DeclaringType
+                    && String.Equals(key.Name, ".cctor", StringComparison.Ordinal))
+                |> Seq.toList
+
+            match initializerOf running, initializerOf fresh with
+            | _, [ initializer ] when not (storesStaticField initializer field) ->
+                Error $"The type initializer of '{field.DeclaringType}' does not set the field of '{describeSymbol symbol}'."
+            | [ _ ], [ initializer ] ->
+                Ok
+                    {
+                        Methods = accessors
+                        Fields = [ field ]
+                        UpdatedInitializers = [ initializer ]
+                    }
+            | [], [ initializer ] ->
+                let trigger =
+                    fresh.Fields.Keys
+                    |> Seq.filter (fun key ->
+                        key.DeclaringType = field.DeclaringType
+                        && String.Equals(key.Name, "init@", StringComparison.Ordinal)
+                        && ilTypeIdentity key.FieldType = int32Type
+                        && not (running.Fields.ContainsKey key))
+                    |> Seq.toList
+
+                Ok
+                    {
+                        Methods = [ yield! accessors; initializer ]
+                        Fields = [ field; yield! trigger ]
+                        UpdatedInitializers = []
+                    }
+            | _ -> Error $"The fresh image has no single initializer of '{field.DeclaringType}' for '{describeSymbol symbol}'."
+
+/// The methods and fields of the fresh image that added values compile to. A function or member
+/// resolves by runtime signature like an updated member, so each accessor of an overloaded indexer
+/// gets its own key. A module value resolves to its accessors and the field that its getter reads.
+/// A rude edit does not carry the containing entity, so the caller reads it from the added value. A
+/// value that does not resolve comes back as its rude edit with the reason.
+let resolveAddedValues
+    (running: DefinitionTokens)
     (fresh: DefinitionTokens)
     (signatureOf: Stamp -> MemberSignature voption)
     (containingTypeOf: Stamp -> string option)
+    (shapeOf: Stamp -> AddedValueShape)
+    (staticFieldReadBy: MethodDefinitionKey -> FieldDefinitionKey voption)
+    (storesStaticField: MethodDefinitionKey -> FieldDefinitionKey -> bool)
     (added: RudeEdit list)
     =
     added
     |> List.map (fun edit ->
         match edit.Symbol with
         | Some symbol when isAddedValue edit ->
-            resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
+            match shapeOf symbol.Stamp, signatureOf symbol.Stamp with
+            | AddedValueShape.Method, _ ->
+                resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
+                |> Result.map (fun key ->
+                    {
+                        Methods = [ key ]
+                        Fields = []
+                        UpdatedInitializers = []
+                    })
+            | AddedValueShape.ModuleValue isMutable, ValueSome signature ->
+                resolveDeclaringType fresh symbol None
+                |> Result.bind (fun declaringType ->
+                    resolveModuleValue running fresh staticFieldReadBy storesStaticField symbol signature declaringType isMutable)
+            | AddedValueShape.ModuleValue _, ValueNone ->
+                Error $"Unable to resolve '{describeSymbol symbol}' because its runtime type is unknown."
             |> Result.mapError (fun reason -> { edit with Message = reason })
         | _ -> Error edit)
     |> collectResolved
-    |> Result.map List.distinct
+    |> Result.map (fun members ->
+        {
+            Methods = members |> List.collect _.Methods |> List.distinct
+            Fields = members |> List.collect _.Fields |> List.distinct
+            UpdatedInitializers = members |> List.collect _.UpdatedInitializers |> List.distinct
+        })
 
 /// The fields of the fresh image that instance fields added to classes of the running module
 /// compile to, by the declaring type, compiled name and runtime type of each field.

@@ -47,6 +47,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
         |> Async.RunSynchronously
 
     let mutable references: string list = []
+    let mutable extraOptions: string list = []
 
     let options () =
         { scriptOptions with
@@ -56,6 +57,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
                     yield! [| "--target:library"; "--langversion:preview"; "--optimize-"; "--debug:portable"; "--deterministic"; $"--out:{outputPath}" |]
                     for reference in references do
                         yield $"-r:{reference}"
+                    yield! extraOptions
                     yield! scriptOptions.OtherOptions
                 |]
         }
@@ -64,6 +66,11 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
     member _.References
         with get () = references
         and set value = references <- value
+
+    /// Compiler options that the next build adds after the defaults, such as another target.
+    member _.Options
+        with get () = extraOptions
+        and set value = extraOptions <- value
 
     member _.Snapshot =
         FSharpProjectSnapshot.FromOptions(options (), DocumentSource.FileSystem)
@@ -402,7 +409,146 @@ let private expectCapabilityRefusal (capability: string) (result: Result<FSharpH
     | other -> failwithf "Expected a refusal for the missing %s capability, got %A" capability other
 #endif
 
+// The declaration line stays empty in the baseline, so no existing method moves.
+let private moduleValueSource (declaration: string) (readBody: string) =
+    $"\nmodule Sample.Counter\n\n{declaration}\nlet read () = {readBody}\n"
+
 #if NETCOREAPP
+/// The HasCustomAttribute coded index of each attribute row of a delta, in row order.
+let private attributeParents (delta: FSharpHotReloadDelta) =
+    use provider =
+        MetadataReaderProvider.FromMetadataImage(System.Collections.Immutable.ImmutableArray.CreateRange delta.Metadata)
+
+    let reader = provider.GetMetadataReader()
+
+    let tag (kind: HandleKind) =
+        match kind with
+        | HandleKind.MethodDefinition -> 0
+        | HandleKind.FieldDefinition -> 1
+        | HandleKind.TypeDefinition -> 3
+        | HandleKind.Parameter -> 4
+        | HandleKind.PropertyDefinition -> 9
+        | other -> failwith $"Unexpected attribute parent {other}"
+
+    [
+        for handle in reader.CustomAttributes do
+            let parent = reader.GetCustomAttribute(handle).Parent
+            (Ecma335.MetadataTokens.GetRowNumber parent <<< 5) ||| tag parent.Kind
+    ]
+
+[<FactForNETCOREAPP>]
+let ``An added module value waits for the static field capability and then reads and writes its field`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModuleValue", moduleValueSource "" "0")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let counter = assembly.GetType("Sample.Counter")
+    let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(0, read ())
+
+    // The startup class of the file has no type initializer, so the runtime counts it as initialized
+    // once anything in the process loads it. Load it here, so the outcome does not depend on that.
+    assembly.GetType("<StartupCode$AddedModuleValue>.$Sample.Counter", true) |> ignore
+
+    let total = "[<System.ComponentModel.Description(\"running total\")>]\nlet mutable total = 41"
+    project.Edit(session, moduleValueSource total "0") |> expectCapabilityRefusal "AddStaticFieldToExistingType"
+
+    // Had the refused emit staged the value, this commit would hide it from the retry.
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ])
+    let delta = session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta
+    Assert.Contains("AddStaticFieldToExistingType", delta.RequiredCapabilities)
+
+    // The property, its accessors and the field get attribute rows, which the delta adds in the
+    // order of their parents, as a sorted table needs.
+    let parents = attributeParents delta
+    Assert.True(parents.Length > 1, $"Expected several attribute rows, got %A{parents}")
+    Assert.Equal<int list>(List.sort parents, parents)
+    apply assembly delta
+    session.Commit()
+
+    // The class has initialized, so the new type initializer does not run and the value starts
+    // at its default value.
+    let property = counter.GetProperty("total")
+    Assert.Equal(0, property.GetValue(null) :?> int)
+    property.SetValue(null, 7)
+    Assert.Equal(7, property.GetValue(null) :?> int)
+
+    let description =
+        property.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.exactlyOne
+        :?> System.ComponentModel.DescriptionAttribute
+
+    Assert.Equal("running total", description.Description)
+
+    // A later body edit reads the field that the delta added, and the field keeps its state.
+    apply assembly (project.Edit(session, moduleValueSource total "total + 1") |> expectDelta)
+    session.Commit()
+    Assert.Equal(8, read ())
+
+    // The file has initialized now. An edit that changes its startup code, or adds a side effect to
+    // it, is refused whole, and the values keep their state.
+    let extra = "let mutable extra = 7"
+    let changedTotal = total.Replace("41", "42")
+
+    for source, reason in
+        [
+            moduleValueSource $"{total}\n{extra}\ndo total <- 100" "total + extra", "cannot be reapplied"
+            moduleValueSource $"{changedTotal}\n{extra}" "total + extra", "cannot be reapplied"
+            // The existing value moves down a line, which renames the field that its initializer sets.
+            moduleValueSource $"{extra}\n{total}" "total + extra", "total@"
+        ] do
+        Assert.Contains(reason, project.Edit(session, source) |> expectRestart)
+        Assert.Equal(8, read ())
+
+    // A second value goes into the type initializer of the file. The runtime does not run it again,
+    // so the value starts at its default value.
+    apply assembly (project.Edit(session, moduleValueSource $"{total}\n{extra}" "total + extra") |> expectDelta)
+    session.Commit()
+    let extraProperty = counter.GetProperty("extra")
+    Assert.Equal(0, extraProperty.GetValue(null) :?> int)
+    Assert.Equal(7, read ())
+    extraProperty.SetValue(null, 13)
+    Assert.Equal(13, extraProperty.GetValue(null) :?> int)
+    Assert.Equal(7, property.GetValue(null) :?> int)
+    property.SetValue(null, 9)
+    Assert.Equal(22, read ())
+
+/// The startup class of a file has a type initializer only if the file has static state. A class
+/// without one counts as initialized once anything loads it, which a test cannot rule out, so each
+/// row loads the class before the update.
+[<TheoryForNETCOREAPP>]
+[<InlineData("let mutable seed = 1", 5)>]
+[<InlineData("", 0)>]
+let ``An added module puts its value on the startup class, which runs its initializer unless the class has initialized``
+    (state: string, initialValue: int)
+    =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource state "0")
+    project.Build()
+
+    use session =
+        startSessionWith checker project [ "Baseline"; "NewTypeDefinition"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+
+    let assembly = project.LoadRunningCopy()
+    assembly.GetType("<StartupCode$AddedModule>.$Sample.Counter", true) |> ignore
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    let tools = $"{state}\nmodule Tools =\n    let mutable counter = 5"
+
+    // A loaded class whose type initializer has not run still runs it, so the updated initializer
+    // sets the value. A loaded class without one has initialized, so the value starts at 0.
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter") |> expectDelta)
+    session.Commit()
+    Assert.Equal(initialValue, read ())
+
+    assembly.GetType("Sample.Counter+Tools").GetProperty("counter").SetValue(null, 6)
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter * 2") |> expectDelta)
+    session.Commit()
+    Assert.Equal(12, read ())
+
 let private counterClassSource (field: string) (snapshotBody: string) =
     $"\nmodule Sample.Fields\n\ntype Counter() =\n{field}\n    member _.Snapshot() = {snapshotBody}\n"
 
@@ -628,4 +774,60 @@ let ``An edit that changes only a parameter default is refused, and a retry that
     Assert.Equal(400, call 4)
     let factor = scale.GetParameters() |> Array.exactlyOne
     Assert.Equal(box 2, factor.DefaultValue)
+
+[<FactForNETCOREAPP>]
+let ``A value added to the entry file of an executable after its entry point ran starts at its default value`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let source declarations readBody = moduleValueSource declarations readBody + "\n[<EntryPoint>]\nlet main _ = 0\n"
+    let total = "let mutable total = 41"
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "EntryFileValue", source total "total", Options = [ "--target:exe" ])
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    assembly.EntryPoint.Invoke(null, [| box Array.empty<string> |]) |> ignore
+    let counter = assembly.GetType("Sample.Counter")
+    let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(41, read ())
+
+    apply assembly (project.Edit(session, source $"{total}\nlet mutable extra = 7" "total + extra") |> expectDelta)
+    session.Commit()
+    Assert.Equal(41, read ())
+    counter.GetProperty("extra").SetValue(null, 13)
+    Assert.Equal(54, read ())
+#endif
+
+/// An executable whose last file has no entry point sets its values in 'main@'. A --realsig+ build
+/// sets them in a method that the type initializer of the module calls.
+[<Theory>]
+[<InlineData("--target:exe", "no single initializer")>]
+[<InlineData("--realsig+", "does not set the field")>]
+let ``A value whose field the type initializer does not set is refused and stages nothing`` (option: string, reason: string) =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+#endif
+    let checker = createChecker ()
+    let total = "let mutable total = 41"
+    let name = if option = "--realsig+" then "RealsigValue" else "MainValue"
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, moduleValueSource total "total", Options = [ option ])
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+#if NETCOREAPP
+    let assembly = project.LoadRunningCopy()
+
+    match assembly.EntryPoint with
+    | null -> ()
+    | entryPoint -> entryPoint.Invoke(null, [||]) |> ignore
+
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    Assert.Equal(41, read ())
+#endif
+    Assert.Contains(reason, project.Edit(session, moduleValueSource $"{total}\nlet mutable extra = 7" "total + extra") |> expectRestart)
+
+    // The refusal staged nothing, so the retry is a delta from the baseline.
+    let retry = project.Edit(session, moduleValueSource total "total + 1") |> expectDelta
+    Assert.Equal(1, retry.UpdatedMethods.Length)
+#if NETCOREAPP
+    apply assembly retry
+    Assert.Equal(42, read ())
 #endif
