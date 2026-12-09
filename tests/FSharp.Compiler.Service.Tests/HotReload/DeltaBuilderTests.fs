@@ -52,6 +52,7 @@ module DeltaBuilderTests =
             BaselineHash = None
             UpdatedHash = None
             IsSynthesized = false
+            BaselineCannotSuspend = false
             ContainingEntity = containingEntity
         }
 

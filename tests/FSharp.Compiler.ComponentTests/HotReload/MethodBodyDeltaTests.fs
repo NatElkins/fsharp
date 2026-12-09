@@ -32,6 +32,7 @@ let private emitWith pdb (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
             Image = image.Assembly
             Pdb = pdb
             ProvenClosureClasses = Map.empty
+            FirstResumePoints = Set.empty
         }
 
 let private emit baseline (image: Image) methods = emitWith (Some image.Pdb) baseline image methods
@@ -561,6 +562,7 @@ let ``A proof from the caller applies a closure edit whose creating method chang
                     Image = image.Assembly
                     Pdb = Some image.Pdb
                     ProvenClosureClasses = proven
+                    FirstResumePoints = Set.empty
                 }
 
         proven, assembly, appliedOrRefused assembly source result
@@ -755,6 +757,7 @@ let ``An empty edit produces no generation`` () =
                 Image = image.Assembly
                 Pdb = Some image.Pdb
                 ProvenClosureClasses = Map.empty
+                FirstResumePoints = Set.empty
             }
 
     Assert.Equal(Ok ValueNone, result)

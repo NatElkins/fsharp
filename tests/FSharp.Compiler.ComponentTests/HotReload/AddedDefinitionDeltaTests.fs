@@ -45,6 +45,7 @@ let private emit (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: Image)
             Image = image.Assembly
             Pdb = Some image.Pdb
             ProvenClosureClasses = Map.empty
+            FirstResumePoints = Set.empty
         }
 
 let private emitted baseline image edit =
@@ -1067,6 +1068,7 @@ let private addMethods (baseline: HotReloadBaseline.FSharpEmitBaseline) (image: 
             Image = image.Assembly
             Pdb = Some image.Pdb
             ProvenClosureClasses = Map.empty
+            FirstResumePoints = Set.empty
         }
 
 let private emittedDelta result =
@@ -1194,6 +1196,7 @@ let private addTypes
             Image = image.Assembly
             Pdb = Some image.Pdb
             ProvenClosureClasses = Map.empty
+            FirstResumePoints = Set.empty
         }
 
 let private emitTypeGenerationsWith compile assemblyName =
@@ -1615,6 +1618,7 @@ let private generateWith
             Image = image.Assembly
             Pdb = Some image.Pdb
             ProvenClosureClasses = proven
+            FirstResumePoints = Set.empty
         }
 
 let private addGenerated = generateWith Map.empty
@@ -2023,6 +2027,7 @@ let private emitModuleGenerations assemblyName =
                 Image = image.Assembly
                 Pdb = Some image.Pdb
                 ProvenClosureClasses = Map.empty
+                FirstResumePoints = Set.empty
             }
         |> emittedDelta
 

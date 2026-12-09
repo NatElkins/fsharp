@@ -262,22 +262,29 @@ type ClosureEvidence =
         ProvenClosureClasses: Map<int, int>
         /// The full names, by typeDefinitionName, of the classes proved new.
         GeneratedTypes: string list
+        /// The fresh state map of each method whose state machine gets its first resume points, by
+        /// running MethodDef token. No run of it waits, so its class can take new fields.
+        FirstResumePoints: Map<int, EncStateMachineStateInfo list>
     }
 
     static member None =
         {
             ProvenClosureClasses = Map.empty
             GeneratedTypes = []
+            FirstResumePoints = Map.empty
         }
 
 /// Matches the compiler-generated classes of a fresh image (its definitions, image and portable PDB)
-/// to those of the committed generation, or returns the reasons the edit needs a restart.
-type ClosureProof = HotReloadProjectGeneration -> DefinitionTokens -> byte[] -> byte[] option -> Result<ClosureEvidence, string list>
+/// to those of the committed generation, or returns the reasons the edit needs a restart. The set
+/// holds the running MethodDef tokens of the methods whose resumable code TypedTreeDiff proved
+/// could not suspend.
+type ClosureProof =
+    HotReloadProjectGeneration -> Set<int> -> DefinitionTokens -> byte[] -> byte[] option -> Result<ClosureEvidence, string list>
 
 /// The proof for a build without hot reload names. Its closure names carry source lines, so it
 /// refuses an edit that moves them and proves no class.
 let ordinaryClosures: ClosureProof =
-    fun committed fresh _ _ ->
+    fun committed _ fresh _ _ ->
         match tryMovedFamily committed.Baseline.Definitions fresh with
         | Some family -> Error [ movedFamilyMessage family ]
         | None -> Ok ClosureEvidence.None
@@ -388,7 +395,7 @@ let private methodBodies (delta: IlxDelta) =
 let private refuse diagnostics =
     Error(HotReloadError.UnsupportedEdit diagnostics)
 
-let private emitBodies (session: HotReloadSession) methods (additions: DefinitionAdditions) provenClasses image pdb =
+let private emitBodies (session: HotReloadSession) methods (additions: DefinitionAdditions) (evidence: ClosureEvidence) image pdb =
     if List.isEmpty methods && additions = DefinitionAdditions.None then
         Ok ValueNone
     else
@@ -399,7 +406,8 @@ let private emitBodies (session: HotReloadSession) methods (additions: Definitio
                 Additions = additions
                 Image = image
                 Pdb = pdb
-                ProvenClosureClasses = provenClasses
+                ProvenClosureClasses = evidence.ProvenClosureClasses
+                FirstResumePoints = Set.ofSeq evidence.FirstResumePoints.Keys
             }
 
         match emitMethodBodyDelta request with
@@ -410,8 +418,39 @@ let private emitBodies (session: HotReloadSession) methods (additions: Definitio
             | [] -> Ok(ValueSome delta)
             | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
 
-let private finish (session: HotReloadSession) fresh freshClosures (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+let private finish
+    (session: HotReloadSession)
+    fresh
+    freshClosures
+    (lines: LineAnalysis)
+    (evidence: ClosureEvidence)
+    (delta: IlxDelta voption)
+    observed
+    =
     let committed = session.Project.Committed
+
+    // The state maps of the running module, with those of the state machines that got their first
+    // resume points in this delta.
+    let baseline =
+        let baseline =
+            delta
+            |> ValueOption.map _.NextBaseline
+            |> ValueOption.defaultValue committed.Baseline
+
+        { baseline with
+            EncMethodDebugInfos =
+                (baseline.EncMethodDebugInfos, evidence.FirstResumePoints)
+                ||> Map.fold (fun infos token states ->
+                    let info =
+                        infos.TryFind token |> Option.defaultValue EncMethodDebugInformation.Empty
+
+                    Map.add
+                        token
+                        { info with
+                            StateMachineStates = states
+                        }
+                        infos)
+        }
 
     let recompiled =
         delta
@@ -445,10 +484,7 @@ let private finish (session: HotReloadSession) fresh freshClosures (lines: LineA
                     ActiveStatementUpdates = activeStatementUpdates
                     Pending =
                         {
-                            Baseline =
-                                delta
-                                |> ValueOption.map _.NextBaseline
-                                |> ValueOption.defaultValue committed.Baseline
+                            Baseline = baseline
                             SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                             ImplementationFiles = fresh
                             Closures = freshClosures
@@ -458,15 +494,15 @@ let private finish (session: HotReloadSession) fresh freshClosures (lines: LineA
 
 /// The proof for a project, given the closures of its fresh compile. A build with
 /// --test:HotReloadDeltas names its closures by lambda occurrence. Its classes are proved by full
-/// name from the trees of the two generations, and each paired method keeps its resume points.
-/// A build without the flag gets the proof of an ordinary build. Turning the flag on or off
-/// needs a restart.
+/// name from the trees of the two generations, and each paired method keeps its resume points,
+/// unless it gets its first ones. A build without the flag gets the proof of an ordinary build.
+/// Turning the flag on or off needs a restart.
 let provedClosures (freshClosures: ClosureIdentity.ClosureOccurrences voption) : ClosureProof =
-    fun committed fresh image pdb ->
+    fun committed cannotSuspend fresh image pdb ->
         match committed.Closures, freshClosures with
-        | ValueNone, ValueNone -> ordinaryClosures committed fresh image pdb
+        | ValueNone, ValueNone -> ordinaryClosures committed cannotSuspend fresh image pdb
         | ValueSome committedClosures, ValueSome freshClosures ->
-            match ordinaryClosures committed fresh image pdb with
+            match ordinaryClosures committed cannotSuspend fresh image pdb with
             | Error reasons -> Error reasons
             | Ok _ ->
                 let pairs = methodTokenPairs committed fresh
@@ -491,23 +527,21 @@ let provedClosures (freshClosures: ClosureIdentity.ClosureOccurrences voption) :
                 let proof =
                     ClosureIdentity.compare committedClosures committed.Baseline.Definitions.Types freshClosures fresh.Types
 
-                let reasons =
-                    [
-                        yield! proof.Refusals
-                        yield!
-                            ClosureIdentity.changedResumePoints
-                                (committed.Baseline.EncMethodDebugInfos
-                                 |> Map.filter (fun token _ -> pairedTokens.Contains token))
-                                freshDebugInfos
-                                methodNames
-                    ]
+                let resumePoints =
+                    ClosureIdentity.changedResumePoints
+                        (committed.Baseline.EncMethodDebugInfos
+                         |> Map.filter (fun token _ -> pairedTokens.Contains token))
+                        freshDebugInfos
+                        methodNames
+                        cannotSuspend
 
-                match List.distinct reasons with
+                match List.distinct [ yield! proof.Refusals; yield! resumePoints.Refusals ] with
                 | [] ->
                     Ok
                         {
                             ProvenClosureClasses = proof.ProvenClosureClasses
                             GeneratedTypes = proof.NewClasses
+                            FirstResumePoints = resumePoints.FirstResumePoints
                         }
                 | reasons -> Error reasons
         | _ ->
@@ -625,7 +659,16 @@ let emit
 
             match types, values, fields with
             | Ok addedTypes, Ok addedValues, Ok addedFields ->
-                match proveClosures committed freshDefinitions image pdb with
+                let cannotSuspend =
+                    match
+                        diff.SemanticEdits
+                        |> List.filter _.BaselineCannotSuspend
+                        |> resolveUpdatedMethods committed.Baseline.Definitions signatureOf
+                    with
+                    | Ok methods -> methods |> List.choose running.Methods.TryFind |> Set.ofList
+                    | Error _ -> Set.empty
+
+                match proveClosures committed cannotSuspend freshDefinitions image pdb with
                 | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
                 | Ok evidence ->
                     let pairs = methodTokenPairs committed freshDefinitions
@@ -675,8 +718,8 @@ let emit
                                 ]
                         }
 
-                    emitBodies session methods additions evidence.ProvenClosureClasses image pdb
-                    |> Result.bind (fun delta -> finish session fresh freshClosures lines delta observed)
+                    emitBodies session methods additions evidence image pdb
+                    |> Result.bind (fun delta -> finish session fresh freshClosures lines evidence delta observed)
             | _ ->
                 let refusedBy result =
                     match result with

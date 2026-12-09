@@ -57,6 +57,11 @@ type MethodBodyDeltaRequest =
         /// whose creating method changes without a proof cannot change its code in this or a later delta.
         /// Empty without such proof.
         ProvenClosureClasses: Map<int, int>
+        /// The running MethodDef tokens of the methods whose state machine gets its first resume points,
+        /// as the caller proved: no run of the running state machine waits at a resume point. The
+        /// emitter adds the new instance fields of a compiler-generated class that only these methods
+        /// create. Empty without such proof.
+        FirstResumePoints: Set<int>
     }
 
 type IlxDelta =

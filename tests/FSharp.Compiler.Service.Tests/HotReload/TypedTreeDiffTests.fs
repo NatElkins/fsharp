@@ -1051,6 +1051,82 @@ module Library =
             let edit = Assert.Single(result.SemanticEdits)
             Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
 
+    /// With class state machines, a task that cannot suspend can take its first await, because no
+    /// run of it waits. A task that can suspend keeps its steps, as does a build of struct machines.
+    [<Theory>]
+    [<InlineData(true, "return 1", "let! value = Task.FromResult 1|return value", true)>]
+    [<InlineData(true, "if true then return 1 else return 2", "let! value = Task.FromResult 1|return value", true)>]
+    [<InlineData(true,
+                 "let mutable total = 0|for i in 1 .. 2 do|    total <- total + i|return total",
+                 "let mutable total = 0|for i in 1 .. 2 do|    let! value = Task.FromResult i|    total <- total + value|return total",
+                 true)>]
+    [<InlineData(false, "return 1", "let! value = Task.FromResult 1|return value", false)>]
+    [<InlineData(true, "let! value = Task.FromResult 1|return value", "do! Task.Yield()|let! value = Task.FromResult 1|return value", false)>]
+    [<InlineData(true, "let! value = Task.FromResult 1|return value", "return 1", false)>]
+    member _.``with class state machines only a task that cannot suspend changes its steps``
+        (classStateMachines: bool, baselineSteps: string, updatedSteps: string, isAccepted: bool)
+        =
+        use harness =
+            new DiffTestHarness(
+                [|
+                    if classStateMachines then
+                        "--test:HotReloadClassStateMachines"
+                |]
+            )
+
+        let tasks (steps: string) =
+            Sources.moduleHeader
+            + "open System.Threading.Tasks\n"
+            + "let runTask () =\n"
+            + "    task {\n        "
+            + steps.Replace("|", "\n        ")
+            + "\n    }\n"
+
+        harness.Rewrite(tasks baselineSteps)
+        let baseline = harness.Compile()
+        harness.Rewrite(tasks updatedSteps)
+        let updated = harness.Compile()
+
+        let result = harness.Diff baseline updated
+
+        if isAccepted then
+            Assert.Empty(result.RudeEdits)
+            let edit = Assert.Single(result.SemanticEdits)
+            Assert.True(edit.BaselineCannotSuspend)
+        else
+            Assert.Empty(result.SemanticEdits)
+            let rudeEdit = Assert.Single(result.RudeEdits)
+            Assert.Equal(RudeEditKind.StateMachineShapeChange, rudeEdit.Kind)
+
+    /// Only the task builder of FSharp.Core proves that a step cannot suspend. This Return awaits.
+    [<Fact>]
+    member _.``a builder with the names of the FSharp.Core task builder can suspend`` () =
+        use harness = new DiffTestHarness([| "--test:HotReloadClassStateMachines" |])
+
+        let source expression =
+            $"""
+namespace Microsoft.FSharp.Control
+
+open System.Threading.Tasks
+
+type TaskBuilderBase() =
+    member inline _.Return(t: Task<int>) : TaskCode<int, int> = task.Bind(t, task.Return)
+
+module Library =
+    let run (b: TaskBuilderBase) (t: Task<int>) = task.Run({expression})
+"""
+
+        harness.Rewrite(source "b.Return t")
+        let baseline = harness.Compile()
+        harness.Rewrite(source "if t.IsCompleted then b.Return(Task.FromResult 42) else b.Return t")
+        let updated = harness.Compile()
+
+        let result = harness.Diff baseline updated
+
+        Assert.Empty(result.SemanticEdits)
+        let rudeEdit = Assert.Single(result.RudeEdits)
+        Assert.Equal(RudeEditKind.StateMachineShapeChange, rudeEdit.Kind)
+
 type LambdaOccurrenceTests() =
 
     static let occurrencesOf (memberName: string) withBodies (tcGlobals, implFile) =

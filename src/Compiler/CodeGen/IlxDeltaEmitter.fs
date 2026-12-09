@@ -55,6 +55,7 @@ type MethodBodyDeltaRequest =
         Image: byte[]
         Pdb: byte[] option
         ProvenClosureClasses: Map<int, int>
+        FirstResumePoints: Set<int>
     }
 
 type IlxDelta =
@@ -1001,8 +1002,41 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     let freshReader = fresh.GetMetadataReader()
     let freshDefinitions = readDefinitionTokens freshReader
 
+    // A state machine that gets its first resume points has new fields for the values and awaiters
+    // that live across them. These are the new instance fields of the compiler-generated classes of
+    // the running module, by the class that declares each. checkCreatedClasses admits them only on a
+    // class that methods of request.FirstResumePoints alone create.
+    let stateMachineFields =
+        if request.FirstResumePoints.IsEmpty then
+            Map.empty
+        else
+            Map.ofList
+                [
+                    for KeyValue(key, token) in freshDefinitions.Fields do
+                        let field =
+                            freshReader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle(rowOf token))
+
+                        let declaringType = field.GetDeclaringType()
+
+                        if
+                            not (field.Attributes.HasFlag FieldAttributes.Static)
+                            && not (baseline.Definitions.Fields.ContainsKey key)
+                            && baseline.Definitions.Types.ContainsKey(typeDefinitionName freshReader declaringType)
+                            && isClosureLikeName (freshReader.GetString(freshReader.GetTypeDefinition(declaringType).Name))
+                        then
+                            key, declaringType
+                ]
+
     let additions =
-        AddedDefinitions(baseline, originalReader, freshReader, freshDefinitions, request.Additions)
+        AddedDefinitions(
+            baseline,
+            originalReader,
+            freshReader,
+            freshDefinitions,
+            { request.Additions with
+                Fields = [ yield! request.Additions.Fields; yield! stateMachineFields.Keys ]
+            }
+        )
 
     let builder =
         IlDeltaStreamBuilder((currentHeapOffsets baseline).UserStringHeapStart, currentRowCount baseline TableNames.StandAloneSig)
@@ -1042,7 +1076,22 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 | Some shape -> shape
                 | None -> typeShape originalReader (MetadataTokens.TypeDefinitionHandle(originalRow TableNames.TypeDef name token))
 
-            if typeShape freshReader handle <> heldShape then
+            // The fields of a state machine that this delta or an earlier one adds to a class of the
+            // running module are not in the shape that the module loaded.
+            let isAddedField key =
+                stateMachineFields.ContainsKey key
+                || not (baseline.Chain.AddedTypes.ContainsKey(rowOf token))
+                   && baseline.Definitions.Fields.TryFind key
+                      |> Option.exists (fun field -> rowOf field > originalRowCount baseline TableNames.Field)
+
+            let freshShape =
+                let shape = typeShape freshReader handle
+
+                { shape with
+                    Fields = shape.Fields |> List.filter (fst >> isAddedField >> not)
+                }
+
+            if freshShape <> heldShape then
                 refuse (BodyEditRefusal.MetadataChanged(name, "the shape of its compiler-generated class"))
 
             for method in freshReader.GetTypeDefinition(handle).GetMethods() do
@@ -1379,6 +1428,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let methods = emitted.Values |> Seq.map fst |> Seq.toList
         let unknown = ResizeArray<string>()
         let moved = ResizeArray<int>()
+        let stateMachineTypes = HashSet<TypeDefinitionHandle>(stateMachineFields.Values)
+
+        let refuseStateMachineFields handle =
+            refuse (BodyEditRefusal.UnsupportedAddition(typeDefinitionName freshReader handle, "fields to the compiler-generated class"))
+
+        for handle in stateMachineTypes do
+            if not (checkedTypes.Contains handle) then
+                refuseStateMachineFields handle
 
         for handle in checkedTypes do
             let own, others =
@@ -1388,6 +1445,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             let creators = others |> List.filter _.Uses.Contains(handle)
             let name = typeDefinitionName freshReader handle
             let running = baseline.Definitions.Types[name]
+
+            if
+                stateMachineTypes.Contains handle
+                && (creators.IsEmpty
+                    || creators
+                       |> List.exists (fun creator -> not (request.FirstResumePoints.Contains(tokenOf TableNames.Method creator.Row))))
+            then
+                refuseStateMachineFields handle
 
             let keepsPlace =
                 not (List.exists _.Changed creators)

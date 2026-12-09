@@ -71,7 +71,7 @@ module ClosureIdentityTests =
 
     /// Each project gets its own directory and assembly name, so the test process can load the
     /// running assembly and full builds side by side.
-    let private projectOptionsWith (hotReloadDeltas: bool) (checker: FSharpChecker) (source: string) =
+    let private projectOptionsWith (testFlags: string list) (checker: FSharpChecker) (source: string) =
         let name = $"ClosureIdentity{Guid.NewGuid():N}"
         let directory = Path.Combine(Path.GetTempPath(), "fcs-closure-identity", name)
         Directory.CreateDirectory directory |> ignore
@@ -98,8 +98,8 @@ module ClosureIdentityTests =
                             "--langversion:preview"
                             "--optimize-"
                             "--debug:portable"
-                            if hotReloadDeltas then
-                                "--test:HotReloadDeltas"
+                            for flag in testFlags do
+                                $"--test:{flag}"
                             $"""-o:{Path.Combine(directory, name + ".dll")}"""
                         |]
                         options.OtherOptions
@@ -107,7 +107,7 @@ module ClosureIdentityTests =
 
         options, sourcePath
 
-    let private projectOptions = projectOptionsWith true
+    let private projectOptions = projectOptionsWith [ "HotReloadDeltas" ]
 
     let private outputPath (options: FSharpProjectOptions) =
         options.OtherOptions
@@ -129,9 +129,9 @@ module ClosureIdentityTests =
         FSharpProjectSnapshot.FromOptions(options, DocumentSource.FileSystem)
         |> Async.RunSynchronouslyImmediate
 
-    let private startWith (hotReloadDeltas: bool) (source: string) =
+    let private startWith (testFlags: string list) (source: string) =
         let checker = createChecker ()
-        let options, sourcePath = projectOptionsWith hotReloadDeltas checker source
+        let options, sourcePath = projectOptionsWith testFlags checker source
         compile checker options
         let assembly = Assembly.Load(File.ReadAllBytes(outputPath options))
         let session = checker.CreateHotReloadSession(runtimeCapabilities ())
@@ -148,7 +148,7 @@ module ClosureIdentityTests =
             Assembly = assembly
         }
 
-    let private start = startWith true
+    let private start = startWith [ "HotReloadDeltas" ]
 
     /// Builds the edited source and applies its delta to the running assembly.
     let private edit (running: Running) (source: string) =
@@ -494,6 +494,118 @@ let releaseSecond () = second.SetResult 1000
         Assert.True(suspended.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
         Assert.Equal(105, suspended.Result)
 
+    let private firstAwaitSource (body: string) =
+        $"""
+module Sample
+
+open System.Threading.Tasks
+
+let gate = TaskCompletionSource<int>()
+let mutable starts = 0
+
+let compute () =
+    task {{
+        starts <- starts + 1
+{body}
+    }}
+
+let release () = gate.SetResult 5
+let startCount () = starts
+"""
+
+    /// With class state machines, a task that cannot suspend can take its first await: no run of
+    /// it waits, and its class takes the new fields. Once it can suspend, its awaits keep their places.
+    [<Fact>]
+    let ``A task without awaits takes its first await with class state machines, and then keeps its awaits in place`` () =
+        requireRuntimeUpdates ()
+
+        use running =
+            startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (firstAwaitSource "        return 1")
+
+        Assert.Equal(1, (invoke running.Assembly "compute" :?> Task<int>).Result)
+
+        edit running (firstAwaitSource "        let! x = gate.Task\n        return x + 1") |> expectApplied
+        let suspended = invoke running.Assembly "compute" :?> Task<int>
+        Assert.False suspended.IsCompleted
+
+        match edit running (firstAwaitSource "        do! Task.Yield()\n        let! x = gate.Task\n        return x + 1") with
+        | Restart messages ->
+            Assert.Contains(messages, fun message -> message.Contains("state machine", StringComparison.Ordinal))
+        | Applied -> failwith "Expected a restart."
+
+        edit running (firstAwaitSource "        let! x = gate.Task\n        return x + 100") |> expectApplied
+
+        invoke running.Assembly "release" |> ignore
+        Assert.True(suspended.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
+        Assert.Equal(105, suspended.Result)
+        // The suspended run went on from its await; a run that started over would count 3.
+        Assert.Equal(2, invoke running.Assembly "startCount" :?> int)
+
+    let private customMachineSource (body: string) =
+        $"""
+module Sample
+
+#nowarn "57"
+
+open System.Runtime.CompilerServices
+open FSharp.Core.CompilerServices
+open FSharp.Core.CompilerServices.StateMachineHelpers
+
+let mutable calls = 0
+
+let inline notify (machine: byref<'T> when 'T :> IAsyncStateMachine) = machine.SetStateMachine(null)
+let inline step (machine: byref<'T> when 'T :> IAsyncStateMachine) = machine.MoveNext()
+
+let run (offset: int) =
+    __stateMachine<int, int>
+        (MoveNextMethodImpl<_>(fun machine -> if __useResumableCode then machine.Data <- {body}))
+        (SetStateMachineMethodImpl<_>(fun _ _ -> calls <- calls + 1))
+        (AfterCode<_, _>(fun machine ->
+            notify &machine
+            step &machine
+            machine.Data))
+
+let callCount () = calls
+"""
+
+    /// With class state machines, a state machine whose SetStateMachine is not the forward of the
+    /// FSharp.Core task builders stays a struct, so its own SetStateMachine still runs. An update that
+    /// would give it a new field asks for a restart.
+    [<Fact>]
+    let ``A custom state machine stays a struct with class state machines and keeps its SetStateMachine`` () =
+        requireRuntimeUpdates ()
+
+        use running =
+            startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (customMachineSource "1")
+
+        let run () =
+            running.Assembly.GetType("Sample").GetMethod("run").Invoke(null, [| box 10 |]) :?> int
+
+        let machine =
+            running.Assembly.GetTypes()
+            |> Array.filter typeof<System.Runtime.CompilerServices.IAsyncStateMachine>.IsAssignableFrom
+            |> Array.exactlyOne
+
+        Assert.True(machine.IsValueType, $"{machine.Name} is not a struct.")
+        Assert.Equal(1, run ())
+        Assert.Equal(1, invoke running.Assembly "callCount" :?> int)
+
+        edit running (customMachineSource "2") |> expectApplied
+        Assert.Equal(2, run ())
+        Assert.Equal(2, invoke running.Assembly "callCount" :?> int)
+
+        // Reading offset makes it a field of the machine, which a struct cannot take.
+        match edit running (customMachineSource "offset + 2") with
+        | Restart messages ->
+            Assert.Contains(messages, fun message -> message.Contains("changed the shape of its compiler-generated class", StringComparison.Ordinal))
+        | Applied -> failwith "Expected a restart."
+
+        Assert.Equal(2, run ())
+
+        edit running (customMachineSource "3") |> expectApplied
+        Assert.Equal(3, run ())
+        Assert.Equal(4, invoke running.Assembly "callCount" :?> int)
+
     let private orderedAwaits (first: string) (second: string) (separator: string) =
         $"""
 module Sample
@@ -528,7 +640,8 @@ let releaseSecond () = second.SetResult 2
         (hotReloadDeltas: bool)
         =
         requireRuntimeUpdates ()
-        use running = startWith hotReloadDeltas (orderedAwaits awaitFirst awaitSecond ",")
+        use running =
+            startWith [ if hotReloadDeltas then "HotReloadDeltas" ] (orderedAwaits awaitFirst awaitSecond ",")
         let suspended = invoke running.Assembly "compute" :?> Task<string>
 
         match edit running (orderedAwaits awaitSecond awaitFirst ",") with

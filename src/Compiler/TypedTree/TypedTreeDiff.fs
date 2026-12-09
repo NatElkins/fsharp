@@ -100,6 +100,10 @@ type SemanticEdit =
         UpdatedHash: int option
         IsSynthesized: bool
         ContainingEntity: string option
+        /// With --test:HotReloadClassStateMachines, true when no resumable code of the baseline can
+        /// suspend, so no run of it waits at a resume point. The update can then change its steps,
+        /// and its state machine classes can take new fields.
+        BaselineCannotSuspend: bool
     }
 
 /// Associates a restart reason and message with an optional declaration.
@@ -930,8 +934,39 @@ type private ResumableStep =
         Identity: string
     }
 
-let private resumableSteps g denv (expr: Expr) =
+/// The steps of resumable code, and whether it can suspend.
+[<NoEquality; NoComparison>]
+type private ResumableCode =
+    {
+        Steps: ResumableStep[]
+        /// False when every step is a task builder step without a resume point. Only a class state
+        /// machine build computes it; otherwise it is true.
+        CanSuspend: bool
+    }
+
+/// True for an intrinsic member of the task builder of FSharp.Core that reaches no resume point.
+/// Bind and the other extension members can suspend, as can Using of an IAsyncDisposable. The
+/// member must come from FSharp.Core by assembly identity, because the trees of the two generations
+/// come from different imports, and a builder of the same names elsewhere can suspend anywhere.
+let private isTaskStepWithoutResumePoint (g: TcGlobals) (vref: ValRef) =
+    match vref.MemberInfo, vref.LogicalName with
+    | Some memberInfo, ("Delay" | "Zero" | "Return" | "Combine" | "While" | "TryWith" | "TryFinally" | "For") when
+        not vref.IsExtensionMember && not vref.IsLocalRef
+        ->
+        try
+            vref.nlr.Ccu.ILScopeRef = g.fslibCcu.ILScopeRef
+            && memberInfo.ApparentEnclosingEntity.CompiledRepresentationForNamedType.FullName.Equals(
+                "Microsoft.FSharp.Control.TaskBuilderBase",
+                StringComparison.Ordinal
+            )
+        with RecoverableException _ ->
+            false
+    | _ -> false
+
+let private resumableSteps (g: TcGlobals) denv (expr: Expr) =
     let steps = ResizeArray<ResumableStep>()
+    let classStateMachines = g.emitHotReloadClassStateMachines
+    let mutable canSuspend = not classStateMachines
 
     let add call (args: Expr list) =
         // A tupled argument group holds the operand and the continuation side by side.
@@ -959,18 +994,29 @@ let private resumableSteps g denv (expr: Expr) =
                         | Expr.Val(vref, _, _) when returnsResumableCode g vref.TauType ->
                             let types = typeArgs |> Seq.map (tyToString denv) |> identityNode "types"
                             add (identityNode "call" [ vref.LogicalName; types ]) args
+
+                            if classStateMachines && not (isTaskStepWithoutResumePoint g vref) then
+                                canSuspend <- true
                         | _ -> ()
                     | Expr.Op(TOp.TraitCall traitInfo, _, args, _) when
                         traitInfo.CompiledReturnType |> Option.exists (returnsResumableCode g)
                         ->
                         add (traitIdentity denv traitInfo) args
+                        canSuspend <- true
+                    // Resumable code written by hand: a ResumableCode delegate or a resume point.
+                    | Expr.Obj(objTy = objTy) when isResumableCodeTy g objTy -> canSuspend <- true
+                    | Expr.Val(vref, _, _) when vref.LogicalName.Equals("__resumableEntry", StringComparison.Ordinal) -> canSuspend <- true
                     | _ -> ()
 
                     noIntercept () expr
         }
 
     FoldExpr folder () expr
-    steps.ToArray()
+
+    {
+        Steps = steps.ToArray()
+        CanSuspend = canSuspend
+    }
 
 /// Why a suspended run of the updated body could resume at another step, if it could: the calls
 /// must stay in place, and a step whose operands change must not take those of another step.
@@ -1009,7 +1055,7 @@ type private BindingSnapshot =
         AttributesText: string
         BodyIdentity: string
         /// Read only when the body changes.
-        ResumableSteps: Lazy<ResumableStep[]>
+        ResumableCode: Lazy<ResumableCode>
         IsSynthesized: bool
         IsOneTimeInitializer: bool
         /// A module value, which compiles to a static property. Its initializer runs once, in the
@@ -1344,7 +1390,7 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
                     tryExtensionReceiverName var expr |> ValueOption.defaultValue "none"
                 ]
         BodyIdentity = bodyIdentity
-        ResumableSteps = lazy resumableSteps g denv expr
+        ResumableCode = lazy resumableSteps g denv expr
         IsSynthesized = var.IsCompilerGenerated
         AttributesText = rowAttributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
         IsOneTimeInitializer = isOneTimeInitializer
@@ -1597,7 +1643,7 @@ let private collectSnapshots g denv (CheckedImplFile(qualifiedNameOfFile = qual;
         }
         contents
 
-let private semanticEdit (snapshot: BindingSnapshot) kind baselineHash updatedHash : SemanticEdit =
+let private semanticEdit (snapshot: BindingSnapshot) kind baselineHash updatedHash baselineCannotSuspend : SemanticEdit =
     {
         Symbol = snapshot.Symbol
         Kind = kind
@@ -1605,6 +1651,7 @@ let private semanticEdit (snapshot: BindingSnapshot) kind baselineHash updatedHa
         UpdatedHash = updatedHash
         IsSynthesized = snapshot.IsSynthesized
         ContainingEntity = ValueOption.toOption snapshot.ContainingEntity
+        BaselineCannotSuspend = baselineCannotSuspend
     }
 
 let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingSnapshot) : Choice<SemanticEdit voption, RudeEdit> =
@@ -1649,11 +1696,15 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Message = "An initializer that already ran cannot be reapplied."
             }
     else
-        let stepsChange =
+        // Resumable code that cannot suspend has no waiting run that a change of its steps could
+        // send to another continuation.
+        let baselineCannotSuspend, stepsChange =
             if baseline.BodyIdentity = updated.BodyIdentity then
-                ValueNone
+                false, ValueNone
+            elif not baseline.ResumableCode.Value.CanSuspend then
+                true, ValueNone
             else
-                resumableStepsChange baseline.ResumableSteps.Value updated.ResumableSteps.Value
+                false, resumableStepsChange baseline.ResumableCode.Value.Steps updated.ResumableCode.Value.Steps
 
         match stepsChange with
         | ValueSome reason ->
@@ -1668,7 +1719,10 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
             // emitter writes its attribute rows. Only accepted edits need hashes.
             let baselineHash = stableHash baseline.BodyIdentity
             let updatedHash = stableHash updated.BodyIdentity
-            Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))
+
+            Choice1Of2(
+                ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash) baselineCannotSuspend)
+            )
 
 /// Pairs one matched declaration with the remaining overload candidates.
 [<Struct>]

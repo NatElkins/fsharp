@@ -275,20 +275,51 @@ let compare (committed: ClosureOccurrences) (committedTypes: Map<string, int>) (
             ]
     }
 
+/// What the resume points of a fresh build allow.
+type ResumePointChanges =
+    {
+        /// Why a run that the running application suspended could resume at another continuation.
+        Refusals: string list
+        /// The fresh state map of each method whose state machine gets its first resume points, by
+        /// running MethodDef token. No run of it waits: the running module holds no state map for
+        /// the method, and TypedTreeDiff proved that its resumable code could not suspend. The fresh
+        /// build writes the state map of its one state machine.
+        FirstResumePoints: Map<int, EncStateMachineStateInfo list>
+    }
+
 /// The reasons that a fresh state machine cannot resume one that the running application suspended:
-/// a state machine of a method changes its resume points. The maps are keyed by running-module
-/// method token; the method names are for the messages.
+/// a state machine of a method changes its resume points. A method of cannotSuspend can get its
+/// first resume points. The maps and the set are keyed by running-module method token; the method
+/// names are for the messages.
 let changedResumePoints
     (committed: Map<int, EncMethodDebugInformation>)
     (fresh: Map<int, EncMethodDebugInformation>)
     (methodNames: Map<int, string>)
+    (cannotSuspend: Set<int>)
     =
     let statesOf (infos: Map<int, EncMethodDebugInformation>) token =
         infos.TryFind token |> Option.map _.StateMachineStates |> Option.defaultValue []
 
-    [
-        for token in Set.union (Set.ofSeq committed.Keys) (Set.ofSeq fresh.Keys) do
-            if statesOf committed token <> statesOf fresh token then
-                let name = methodNames.TryFind token |> Option.defaultValue $"0x{token:X8}"
-                yield restart $"The edit changes the resume points of the state machine that '{name}' starts."
-    ]
+    let firstResumePoints =
+        Map.ofList
+            [
+                for token in cannotSuspend do
+                    match statesOf fresh token with
+                    | [] -> ()
+                    | states when (statesOf committed token).IsEmpty -> token, states
+                    | _ -> ()
+            ]
+
+    {
+        Refusals =
+            [
+                for token in Set.union (Set.ofSeq committed.Keys) (Set.ofSeq fresh.Keys) do
+                    if
+                        statesOf committed token <> statesOf fresh token
+                        && not (firstResumePoints.ContainsKey token)
+                    then
+                        let name = methodNames.TryFind token |> Option.defaultValue $"0x{token:X8}"
+                        yield restart $"The edit changes the resume points of the state machine that '{name}' starts."
+            ]
+        FirstResumePoints = firstResumePoints
+    }
