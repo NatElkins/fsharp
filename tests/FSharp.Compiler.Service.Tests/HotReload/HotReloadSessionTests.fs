@@ -846,6 +846,108 @@ let keep () = {keep}
 
             expectNoChanges (source "let added () =  43" 2))
 
+    /// A module whose only declaration is a literal has a portable PDB without sequence points. The
+    /// session still tracks lines: the first function an edit adds gives the debugger its first
+    /// points, and a later edit that only moves its code recompiles it. Without a portable PDB the
+    /// session tracks no lines.
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``A PDB without sequence points tracks the lines of the first function an edit adds`` (portablePdb: bool) =
+        withProjectDir "fcs-hotreload-session-first-points" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+
+            let source (added: string) =
+                $"""module Sample.Lib
+
+[<Literal>]
+let Version = 1
+{added}
+"""
+
+            File.WriteAllText(fsPath, source "")
+            let checker = createChecker ()
+
+            let options =
+                prepareProjectOptions checker fsPath dllPath (source "") [ if not portablePdb then "--debug-" ]
+
+            checker.InvalidateAll()
+            compileProject checker options
+            use session = checker.CreateHotReloadSession([ "Baseline"; "AddMethodToExistingType" ])
+            addProjectOrFail session (createProjectSnapshot options)
+            let committed () = (projectViewOrFail session (createProjectSnapshot options)).Project.Committed
+
+            Assert.Equal(portablePdb, committed().Baseline.PortablePdb.IsSome)
+            Assert.Empty(committed().SequencePoints)
+
+            let emit source =
+                writeAndCompile checker fsPath options source
+                session.EmitDelta(createProjectSnapshot options) |> Async.RunSynchronouslyImmediate
+
+            let deltaOf source =
+                match emit source with
+                | Ok delta -> delta
+                | Error error -> failwithf "Expected a delta, got %A" error
+
+            let updates source = (deltaOf source).UpdatedMethods
+
+            let expectNoChanges source =
+                match emit source with
+                | Error FSharpHotReloadError.NoChanges -> ()
+                | other -> failwithf "Expected NoChanges, got %A" other
+
+            let pdbColumns (pdb: byte[]) =
+                use provider = MetadataReaderProvider.FromPortablePdbImage(ImmutableArray.CreateRange pdb)
+                let reader = provider.GetMetadataReader()
+
+                [
+                    for handle in reader.MethodDebugInformation do
+                        for point in reader.GetMethodDebugInformation(handle).GetSequencePoints() do
+                            if not point.IsHidden then
+                                point.StartLine, point.StartColumn, point.EndColumn
+                ]
+
+            let columns token =
+                committed().SequencePoints[token].Points
+                |> List.choose (function
+                    | SequencePoints.PdbSequencePoint.Visible point -> Some(point.StartLine, point.StartColumn, point.EndColumn)
+                    | SequencePoints.PdbSequencePoint.Hidden _ -> None)
+
+            let first = "let added (x: int) = x + 1"
+            let moved = "let added (x: int) =         x + 1"
+            let changed = "let added (x: int) =         x + 2"
+
+            let added = updates (source first)
+            session.Commit()
+
+            let addedToken =
+                committed().Baseline.Definitions.Methods
+                |> Seq.pick (fun (KeyValue(key, token)) -> if key.Name = "added" then Some token else None)
+
+            Assert.Equal<int list>([ addedToken ], added)
+            expectNoChanges (source first)
+
+            if portablePdb then
+                Assert.Equal<(int * int * int) list>([ 5, 22, 27 ], columns addedToken)
+
+                // The move changes no IL, so only the sequence points recompile the function. A
+                // discarded update keeps the committed points, so the same build emits it again.
+                Assert.Equal<int list>([ addedToken ], updates (source moved))
+                session.Discard()
+                let movedDelta = deltaOf (source moved)
+                Assert.Equal<int list>([ addedToken ], movedDelta.UpdatedMethods)
+                Assert.Equal<(int * int * int) list>([ 5, 30, 35 ], pdbColumns (Option.get movedDelta.Pdb))
+                session.Commit()
+                Assert.Equal<(int * int * int) list>([ 5, 30, 35 ], columns addedToken)
+            else
+                Assert.Empty(committed().SequencePoints)
+
+            expectNoChanges (source moved)
+            Assert.Equal<int list>([ addedToken ], updates (source changed))
+            session.Commit()
+            expectNoChanges (source changed))
+
     [<Fact>]
     let ``Capabilities are session-wide across projects`` () =
         withProjectDir "fcs-hotreload-session-capabilities" (fun projectDir ->

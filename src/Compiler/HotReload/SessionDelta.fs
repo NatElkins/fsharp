@@ -317,23 +317,24 @@ type private LineAnalysis =
         /// Running-module tokens of the methods the edit does not update but whose sequence points
         /// changed. The delta recompiles them, so the debugger takes their new lines from its PDB.
         Recompile: int list
-        /// The sequence points of the fresh PDB by fresh MethodDef token, or None without a usable
-        /// fresh PDB or without sequence points of the running module to compare with.
+        /// The sequence points of the fresh PDB by fresh MethodDef token, or None when the running
+        /// module or the fresh build has no portable PDB.
         FreshPoints: Map<int, MethodSequencePoints> option
     }
 
 /// Compares the sequence points of every method the edit does not update with the ones the
-/// debugger holds.
-let private analyzeLines (committed: Map<int, MethodSequencePoints>) (freshPdb: byte[] option) pairs (updatedTokens: Set<int>) =
-    match freshPdb with
-    | Some pdb when not committed.IsEmpty ->
+/// debugger holds. A running module without a portable PDB gives the debugger no lines, so its
+/// fresh PDB is not read. A PDB without sequence points still counts: a delta can add the first.
+let private analyzeLines (committed: HotReloadProjectGeneration) (freshPdb: byte[] option) pairs (updatedTokens: Set<int>) =
+    match committed.Baseline.PortablePdb, freshPdb with
+    | Some _, Some pdb ->
         let freshPoints = decodeMethodSequencePoints pdb
 
         let recompile =
             pairs
             |> List.filter (fun (freshToken, token) ->
                 not (updatedTokens.Contains token)
-                && Map.tryFind token committed <> Map.tryFind freshToken freshPoints)
+                && Map.tryFind token committed.SequencePoints <> Map.tryFind freshToken freshPoints)
             |> List.map snd
 
         {
@@ -573,7 +574,7 @@ let emit
                         |> List.choose committed.Baseline.Definitions.Methods.TryFind
                         |> Set.ofList
 
-                    let lines = analyzeLines committed.SequencePoints pdb pairs updatedTokens
+                    let lines = analyzeLines committed pdb pairs updatedTokens
 
                     let keyOfToken =
                         committed.Baseline.Definitions.Methods

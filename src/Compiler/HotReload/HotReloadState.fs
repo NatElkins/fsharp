@@ -29,7 +29,8 @@ type ObservedOutput =
 type HotReloadProjectGeneration =
     {
         Baseline: FSharpEmitBaseline
-        /// Sequence points of the running module, by MethodDef token.
+        /// Sequence points of the running module, by MethodDef token. Empty when the module has no
+        /// portable PDB (Baseline.PortablePdb is None), or when its PDB has no sequence points.
         SequencePoints: Map<int, MethodSequencePoints>
         ImplementationFiles: CheckedAssemblyAfterOptimization
         Output: ObservedOutput
