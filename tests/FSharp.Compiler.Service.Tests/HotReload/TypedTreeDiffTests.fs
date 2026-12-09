@@ -1072,7 +1072,9 @@ type LambdaOccurrenceTests() =
 
     /// The session approves an existing class only by the TypeDef tokens of its full name in each
     /// image, from fresh to running. A type ahead of the closures shifts their fresh rows, so the
-    /// direction shows. A class that the running module lacks is not proved.
+    /// direction shows. A class that the running module lacks is not proved. A class that the build
+    /// generated under a name the trees do not give is refused, and a type of the source with that
+    /// name is not a class of a lambda.
     [<Fact>]
     member _.``a session proves anchored closure classes by full name`` () =
         use harness = new DiffTestHarness()
@@ -1100,20 +1102,40 @@ type LambdaOccurrenceTests() =
                     closureType 2, 0x02000006
                 ]
 
-        let proof = ClosureIdentity.compare committed committedTypes fresh freshTypes
+        let generated = Set.ofList [ closureType 0; closureType 1; closureType 2 ]
+        let proof = ClosureIdentity.compare committed committedTypes fresh freshTypes generated
 
         Assert.Empty proof.Refusals
         Assert.Equal<Map<int, int>>(Map.ofList [ 0x02000004, 0x02000003; 0x02000005, 0x02000004 ], proof.ProvenClosureClasses)
 
         // Lambdas that all stay in place still prove their classes, for an edit elsewhere in the member.
         let unchanged =
-            ClosureIdentity.compare committed committedTypes committed (freshTypes.Remove(closureType 2))
+            ClosureIdentity.compare committed committedTypes committed (freshTypes.Remove(closureType 2)) (generated.Remove(closureType 2))
 
         Assert.Empty unchanged.Refusals
         Assert.Equal<Map<int, int>>(Map.ofList [ 0x02000004, 0x02000003; 0x02000005, 0x02000004 ], unchanged.ProvenClosureClasses)
 
-        let unknown = ClosureIdentity.compare committed committedTypes fresh (freshTypes.Add("Elsewhere.register@hotreload#g0_o9", 0x02000007))
-        Assert.Contains(unknown.Refusals, fun refusal -> refusal.IndexOf("Elsewhere.register@hotreload#g0_o9", StringComparison.Ordinal) >= 0)
+        let declared =
+            ClosureIdentity.compare committed committedTypes fresh (freshTypes.Add(closureType 9, 0x02000007)) generated
+
+        Assert.Empty declared.Refusals
+        Assert.Equal<Map<int, int>>(proof.ProvenClosureClasses, declared.ProvenClosureClasses)
+
+        let unknownClass = "Elsewhere.register@hotreload#g0_o9"
+
+        let unknown =
+            ClosureIdentity.compare committed committedTypes fresh (freshTypes.Add(unknownClass, 0x02000007)) (generated.Add unknownClass)
+
+        Assert.Contains(unknown.Refusals, fun refusal -> refusal.IndexOf(unknownClass, StringComparison.Ordinal) >= 0)
+
+    [<Theory>]
+    [<InlineData("register@hotreload#g0_o0", true)>]
+    [<InlineData("x@hotreload#g0_o0@hotreload#g0_o1_2", true)>]
+    [<InlineData("Customer@hotreload#guide", false)>]
+    [<InlineData("register@hotreload#g0_o0@12", false)>]
+    [<InlineData("@hotreload#g0_o0", false)>]
+    member _.``an occurrence closure name ends in the generation and ordinal chain`` (name: string, expected: bool) =
+        Assert.Equal(expected, FSharp.Compiler.HotReloadBaseline.isOccurrenceClosureName name)
 
     /// A pattern can rebind tuple elements to any names, and the targets of a match share their
     /// receiver, so neither identifies one lambda.

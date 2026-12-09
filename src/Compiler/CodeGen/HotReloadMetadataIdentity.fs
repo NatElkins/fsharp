@@ -194,6 +194,105 @@ let fieldDefinitionKey (reader: MetadataReader) (handle: FieldDefinitionHandle) 
         FieldType = fieldDef.DecodeSignature(scopelessTypes, typeArity reader declaringType)
     }
 
+/// The kind that CompilationMappingAttribute gives a type definition, when its constructor takes the
+/// SourceConstructFlags first.
+let private compilationMappingKind (reader: MetadataReader) (attribute: CustomAttribute) =
+    let typeAndSignature =
+        match attribute.Constructor.Kind with
+        | HandleKind.MemberReference ->
+            let constructor =
+                reader.GetMemberReference(MemberReferenceHandle.op_Explicit attribute.Constructor)
+
+            match constructor.Parent.Kind with
+            | HandleKind.TypeReference ->
+                let typeRef =
+                    reader.GetTypeReference(TypeReferenceHandle.op_Explicit constructor.Parent)
+
+                ValueSome(struct (qualifiedName reader typeRef.Namespace typeRef.Name, constructor.Signature))
+            | _ -> ValueNone
+        | HandleKind.MethodDefinition ->
+            // FSharp.Core marks its own types with its own attribute.
+            let constructor =
+                reader.GetMethodDefinition(MethodDefinitionHandle.op_Explicit attribute.Constructor)
+
+            let typeDef = reader.GetTypeDefinition(constructor.GetDeclaringType())
+            ValueSome(struct (qualifiedName reader typeDef.Namespace typeDef.Name, constructor.Signature))
+        | _ -> ValueNone
+
+    match typeAndSignature with
+    | ValueSome(struct ("Microsoft.FSharp.Core.CompilationMappingAttribute", signature)) ->
+        let mutable signatureReader = reader.GetBlobReader signature
+        signatureReader.ReadSignatureHeader() |> ignore
+        let parameterCount = signatureReader.ReadCompressedInteger()
+        signatureReader.ReadSignatureTypeCode() |> ignore
+
+        // The SourceConstructFlags parameter is an enum, so a value type, and its argument an int32.
+        if
+            parameterCount > 0
+            && signatureReader.ReadSignatureTypeCode() = SignatureTypeCode.TypeHandle
+        then
+            let mutable valueReader = reader.GetBlobReader attribute.Value
+
+            if valueReader.Length >= 6 && valueReader.ReadUInt16() = 1us then
+                ValueSome(
+                    enum<SourceConstructFlags> (valueReader.ReadInt32())
+                    &&& SourceConstructFlags.KindMask
+                )
+            else
+                ValueNone
+        else
+            ValueNone
+    | _ -> ValueNone
+
+let private isDeclaredKind (kind: SourceConstructFlags) =
+    kind = SourceConstructFlags.SumType
+    || kind = SourceConstructFlags.RecordType
+    || kind = SourceConstructFlags.ObjectType
+    || kind = SourceConstructFlags.Exception
+    || kind = SourceConstructFlags.Module
+
+let private hasDeclaredKind (reader: MetadataReader) (handle: TypeDefinitionHandle) =
+    reader.GetTypeDefinition(handle).GetCustomAttributes()
+    |> Seq.exists (fun attribute ->
+        match compilationMappingKind reader (reader.GetCustomAttribute attribute) with
+        | ValueSome kind -> isDeclaredKind kind
+        | ValueNone -> false)
+
+/// The type definition that a type derives from, also through a generic instantiation.
+let private baseTypeDefinition (reader: MetadataReader) (handle: TypeDefinitionHandle) =
+    let baseType = reader.GetTypeDefinition(handle).BaseType
+
+    match baseType.Kind with
+    | HandleKind.TypeDefinition -> ValueSome(TypeDefinitionHandle.op_Explicit baseType)
+    | HandleKind.TypeSpecification ->
+        let mutable blob =
+            reader.GetBlobReader(reader.GetTypeSpecification(TypeSpecificationHandle.op_Explicit baseType).Signature)
+
+        if blob.ReadSignatureTypeCode() = SignatureTypeCode.GenericTypeInstance then
+            blob.ReadSignatureTypeCode() |> ignore
+
+            match blob.ReadTypeHandle() with
+            | generic when generic.Kind = HandleKind.TypeDefinition -> ValueSome(TypeDefinitionHandle.op_Explicit generic)
+            | _ -> ValueNone
+        else
+            ValueNone
+    | _ -> ValueNone
+
+/// Whether the source declares the type definition, whatever its name spells. F# code generation
+/// marks each type, exception and module of the source with CompilationMappingAttribute of its
+/// kind, and nests the class of a union case in its union, which the class derives from. The
+/// classes that it makes for lambdas, object expressions and state machines have no such
+/// attribute, or SourceConstructFlags.Closure, and derive from no type that holds them.
+let isDeclaredBySource (reader: MetadataReader) (handle: TypeDefinitionHandle) =
+    hasDeclaredKind reader handle
+    || (let enclosing = reader.GetTypeDefinition(handle).GetDeclaringType()
+
+        not enclosing.IsNil
+        && baseTypeDefinition reader handle = ValueSome enclosing
+        && reader.GetTypeDefinition(enclosing).GetCustomAttributes()
+           |> Seq.exists (fun attribute ->
+               compilationMappingKind reader (reader.GetCustomAttribute attribute) = ValueSome SourceConstructFlags.SumType))
+
 /// The tokens of the definitions a module holds, by structural key. A key that names more than one
 /// definition is left out, so it never matches.
 type DefinitionTokens =

@@ -102,8 +102,10 @@ let private currentHeapOffsets (baseline: HotReloadBaseline.FSharpEmitBaseline) 
         UserStringHeapStart = original.UserStringHeapSize + chain.UserStringStreamLengthAdded
     }
 
-/// Closures, object expressions and state machines. A name with '@' that starts with '<'
-/// (startup code, private implementation details) is module infrastructure instead.
+/// The names of closures, object expressions and state machines, and of methods that code
+/// generation lifts out of them. A name with '@' that starts with '<' (startup code, private
+/// implementation details) is module infrastructure instead. The source can declare a type with such
+/// a name, so a type is a closure only when the source does not declare it.
 let private isClosureLikeName (name: string) =
     name.IndexOf('@') >= 0 && not (name.StartsWith("<", StringComparison.Ordinal))
 
@@ -1036,6 +1038,9 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
             let originalHandle =
                 MetadataTokens.TypeDefinitionHandle(originalRow TableNames.TypeDef name token)
 
+            if isDeclaredBySource originalReader originalHandle then
+                refuse (BodyEditRefusal.MetadataChanged(name, "from a declared type to a compiler-generated class"))
+
             if typeShape freshReader handle <> typeShape originalReader originalHandle then
                 refuse (BodyEditRefusal.MetadataChanged(name, "the shape of its compiler-generated class"))
 
@@ -1045,6 +1050,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
     let isClosureLikeType (handle: TypeDefinitionHandle) =
         isClosureLikeName (freshReader.GetString(freshReader.GetTypeDefinition(handle).Name))
+        && not (isDeclaredBySource freshReader handle)
 
     let pairStaticData (handle: FieldDefinitionHandle) =
         let field = freshReader.GetFieldDefinition handle

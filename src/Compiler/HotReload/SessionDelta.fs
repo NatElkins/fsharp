@@ -73,9 +73,13 @@ let private moduleLevelAttributes (image: byte[]) =
 
     struct (ilModule.CustomAttrs.AsList(), assemblyAttributes)
 
+/// The definitions of an image, and the full names of the classes that code generation made under
+/// occurrence names.
 let private readImageDefinitions (image: byte[]) =
     use pe = new PEReader(ImmutableArray.Create<byte>(image))
-    readDefinitionTokens (pe.GetMetadataReader())
+    let reader = pe.GetMetadataReader()
+
+    struct (readDefinitionTokens reader, ClosureIdentity.generatedOccurrenceClasses reader)
 
 /// A build without hot reload names puts the source line of a closure or state machine class after
 /// the '@' of its name: `f@12`, `f@12-1`, or `Pipe #1 stage #2 at line 7@7` for a pipeline stage.
@@ -144,6 +148,7 @@ let private proveClosures
     (committed: HotReloadProjectGeneration)
     (freshClosures: ClosureIdentity.ClosureOccurrences voption)
     (fresh: DefinitionTokens)
+    freshOccurrenceClasses
     pairs
     (pdb: byte[] option)
     =
@@ -171,7 +176,12 @@ let private proveClosures
                 |> Map.ofSeq
 
             let proof =
-                ClosureIdentity.compare committedClosures committed.Baseline.Definitions.Types freshClosures fresh.Types
+                ClosureIdentity.compare
+                    committedClosures
+                    committed.Baseline.Definitions.Types
+                    freshClosures
+                    fresh.Types
+                    freshOccurrenceClasses
 
             let reasons =
                 [
@@ -351,10 +361,10 @@ let emit
                     RudeEditDiagnostics.unsupported "Adding, removing or changing an assembly or module attribute requires a rebuild."
                 ]
         | Ok updatedMethods ->
-            let freshDefinitions = readImageDefinitions image
+            let struct (freshDefinitions, freshOccurrenceClasses) = readImageDefinitions image
             let pairs = methodTokenPairs committed freshDefinitions
 
-            match proveClosures committed freshClosures freshDefinitions pairs pdb with
+            match proveClosures committed freshClosures freshDefinitions freshOccurrenceClasses pairs pdb with
             | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
             | Ok provenClosureClasses ->
                 let updatedTokens =

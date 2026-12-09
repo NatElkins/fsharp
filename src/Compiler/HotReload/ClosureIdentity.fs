@@ -4,10 +4,12 @@
 module internal FSharp.Compiler.HotReload.ClosureIdentity
 
 open System
+open System.Reflection.Metadata
 
 open FSharp.Compiler
 open FSharp.Compiler.AbstractIL.EncMethodDebugInformation
 open FSharp.Compiler.HotReloadClosureNames
+open FSharp.Compiler.HotReloadMetadataIdentity
 open FSharp.Compiler.LambdaOccurrences
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
@@ -70,14 +72,22 @@ let private schemeChanges (committed: ClosureOccurrences) (fresh: ClosureOccurre
     |> List.distinct
     |> List.map (fun (_, memberName) -> restart $"The closures of '{memberName}' change between occurrence names and replay names.")
 
+/// The IL full names of the classes of an image that code generation made under occurrence names.
+/// The source can declare a type with such a name, so a class counts only when the source does
+/// not declare it.
+let generatedOccurrenceClasses (reader: MetadataReader) =
+    reader.TypeDefinitions
+    |> Seq.filter (fun handle ->
+        HotReloadBaseline.isOccurrenceClosureName (reader.GetString(reader.GetTypeDefinition(handle).Name))
+        && not (isDeclaredBySource reader handle))
+    |> Seq.map (typeDefinitionName reader)
+    |> Set.ofSeq
+
 /// The IL full name of the closure class of an occurrence, which nests in the type of its member.
 let private closureName ((declaringType, memberName): MemberKey) (occurrence: LambdaOccurrence) =
     declaringType
     + "."
     + HotReloadBaseline.occurrenceClosureName memberName (occurrenceChain occurrence)
-
-let private isOccurrenceNamed (simpleName: string) =
-    simpleName.IndexOf("@hotreload#g", StringComparison.Ordinal) >= 0
 
 // The same lambda in the same place, received by the same receiver.
 let private unchangedInPlace (committed: LambdaOccurrence) (fresh: LambdaOccurrence) =
@@ -224,9 +234,16 @@ type ClosureProof =
     }
 
 /// Compares the closures of the running module with those of a fresh build, given the TypeDef
-/// tokens of each image by IL full name. A class is proven only under the full name that nests it
-/// in the type of its member, so one TypeDef of each image.
-let compare (committed: ClosureOccurrences) (committedTypes: Map<string, int>) (fresh: ClosureOccurrences) (freshTypes: Map<string, int>) =
+/// tokens of each image by IL full name, and the full names of the classes that the build generated
+/// under occurrence names. A class is proven only under the full name that nests it in the type of
+/// its member, so one TypeDef of each image, and only when the build generated it.
+let compare
+    (committed: ClosureOccurrences)
+    (committedTypes: Map<string, int>)
+    (fresh: ClosureOccurrences)
+    (freshTypes: Map<string, int>)
+    (freshOccurrenceClasses: Set<string>)
+    =
     let freshNamed =
         fresh.Named
         |> Seq.collect (fun (KeyValue(key, items)) -> items |> Seq.map (closureName key))
@@ -237,15 +254,15 @@ let compare (committed: ClosureOccurrences) (committedTypes: Map<string, int>) (
             for KeyValue(key, freshOccurrences) in fresh.Named do
                 let committedOccurrences = committed.Named.TryFind key |> Option.defaultValue [||]
 
-                compareMember key committedOccurrences committedTypes.ContainsKey freshOccurrences freshTypes.ContainsKey
+                compareMember key committedOccurrences committedTypes.ContainsKey freshOccurrences freshOccurrenceClasses.Contains
         ]
 
-    // The build names classes from its own optimized trees. A class that the session's trees do
-    // not name, or nest elsewhere, belongs to no lambda the session knows.
+    // The build names classes from its own optimized trees. A class that it generated under a name
+    // that the session's trees do not give, or nest elsewhere, belongs to no lambda the session knows.
     let unnamedClasses =
         [
-            for fullName in freshTypes.Keys do
-                if isOccurrenceNamed fullName && not (freshNamed.Contains fullName) then
+            for fullName in freshOccurrenceClasses do
+                if not (freshNamed.Contains fullName) then
                     yield restart $"The session cannot match the closure class '{fullName}' of the build to a lambda of the source."
         ]
 

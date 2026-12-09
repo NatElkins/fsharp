@@ -370,6 +370,21 @@ let cleanUpGeneratedTypeName (name: string) =
 let occurrenceClosureName (methodName: string) (ordinalChain: int list) =
     formatGenerationSuffixedClosureName (cleanUpGeneratedTypeName methodName) 0 ordinalChain
 
+/// Whether a type name has the form of occurrenceClosureName: a method name, then
+/// '@hotreload#g', the generation, '_o' and the ordinal chain. A type of the source can have the
+/// same name, so the form alone does not show that code generation made the type.
+let isOccurrenceClosureName (name: string) =
+    let isNumber (text: string) =
+        text.Length > 0 && text |> Seq.forall (fun c -> c >= '0' && c <= '9')
+
+    let marker = "@hotreload#g"
+    let start = name.LastIndexOf(marker, StringComparison.Ordinal)
+
+    start > 0
+    && match name.Substring(start + marker.Length).Split([| "_o" |], 2, StringSplitOptions.None) with
+       | [| generation; chain |] -> isNumber generation && chain.Split('_') |> Array.forall isNumber
+       | _ -> false
+
 let private typeDefSimpleNames (tokenMaps: BaselineTokenMaps) =
     tokenMaps.TypeTokens
     |> Map.toSeq

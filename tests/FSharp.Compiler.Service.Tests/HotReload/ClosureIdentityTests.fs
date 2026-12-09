@@ -487,6 +487,62 @@ let run () =
         Assert.Equal("A=7,B=500", runHandlers running.Assembly)
         expectFullBuild running generation2
 
+    let private declaredSource (value: int) (radius: int) =
+        $"""
+module Sample
+
+type ``Customer@hotreload#g0_o0``() =
+    member _.Value = {value}
+
+module Inner =
+    type ``Order@hotreload#guide``() =
+        member _.Value = {value}
+
+type Shape =
+    | ``Circle@hotreload#g0_o0`` of int
+    | Square
+
+let make () =
+    ``Customer@hotreload#g0_o0``(), Inner.``Order@hotreload#guide``(), ``Circle@hotreload#g0_o0`` {radius}
+
+let mutable kept = make ()
+
+let keep () = kept <- make ()
+
+let run () =
+    let customer, order, shape = kept
+
+    let radius =
+        match shape with
+        | ``Circle@hotreload#g0_o0`` radius -> radius
+        | Square -> 0
+
+    string (customer.Value + order.Value) + "," + string radius
+"""
+
+    /// The source can name a type, a type in a nested module and a union case like a closure class.
+    /// They are not closures, so an edit of the code that creates them applies, and so does an edit
+    /// of their members with that code, to the instances that exist.
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Types that the source names like closures take edits like other types`` (hotReloadDeltas: bool) =
+        requireRuntimeUpdates ()
+        use running = startWith hotReloadDeltas (declaredSource 10 1)
+        let run () = invoke running.Assembly "run" :?> string
+
+        let keepAndRun () =
+            invoke running.Assembly "keep" |> ignore
+            run ()
+
+        Assert.Equal("20,1", run ())
+        edit running (declaredSource 10 2) |> expectApplied
+        Assert.Equal("20,1", run ())
+        Assert.Equal("20,2", keepAndRun ())
+        edit running (declaredSource 20 3) |> expectApplied
+        Assert.Equal("40,2", run ())
+        Assert.Equal("40,3", keepAndRun ())
+
     let private taskSource (body: string) =
         $"""
 module Sample
