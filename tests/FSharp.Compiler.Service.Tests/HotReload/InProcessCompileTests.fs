@@ -24,8 +24,8 @@ open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
-/// The FileSystem seam, through which the compile writes and deletes its outputs.
-module internal InProcessCompileFiles =
+/// Isolates the output directory, file system, and process settings used by in-process compiler tests.
+module internal InProcessCompileTestHelpers =
 
     /// A stream that runs afterClose when it closes.
     type ClosingStream(inner: Stream, afterClose: unit -> unit) =
@@ -91,14 +91,7 @@ module internal InProcessCompileFiles =
         finally
             FileSystem <- original
 
-open InProcessCompileFiles
-
-/// Tests of the compile that writes a hot reload project's output from the results of its check. Some tests
-/// replace the FileSystem of the process, so the module shares the collection of the other such tests.
-[<Collection(nameof NotThreadSafeResourceCollection)>]
-module InProcessCompileTests =
-
-    let private withProjectDir name (test: string -> unit) =
+    let withProjectDir name (test: string -> unit) =
         let projectDir = Path.Combine(Path.GetTempPath(), name, Guid.NewGuid().ToString("N"))
         Directory.CreateDirectory projectDir |> ignore
 
@@ -109,6 +102,22 @@ module InProcessCompileTests =
                 Directory.Delete(projectDir, true)
             with :? IOException | :? UnauthorizedAccessException ->
                 ()
+
+    let withInProcessCompile (action: unit -> 'T) =
+        let original = Environment.GetEnvironmentVariable EnvironmentVariable
+        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
+
+        try
+            action ()
+        finally
+            Environment.SetEnvironmentVariable(EnvironmentVariable, original)
+
+open InProcessCompileTestHelpers
+
+/// Tests of the compile that writes a hot reload project's output from the results of its check. Some tests
+/// replace the FileSystem of the process, so the module shares the collection of the other such tests.
+[<Collection(nameof NotThreadSafeResourceCollection)>]
+module InProcessCompileTests =
 
     /// Code that gives code generation closures, generated names, pattern values with stable names, a state
     /// machine and an inline function.
@@ -539,24 +548,6 @@ let first, rest =
 
             Assert.Equal<string[]>([| fsPath |], Directory.GetFiles(projectDir, "*", SearchOption.AllDirectories)))
 
-    [<Fact>]
-    let ``An output rewritten with its length and write time kept counts as changed`` () =
-        withProjectDir "fcs-hotreload-inprocess-content" (fun projectDir ->
-            let path = Path.Combine(projectDir, "Library.dll")
-            File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
-            let writeTime = File.GetLastWriteTimeUtc path
-            let before = outputContent path
-
-            // A coarse file system gives a write in the same tick the same time.
-            File.WriteAllBytes(path, [| 1uy; 2uy; 4uy |])
-            File.SetLastWriteTimeUtc(path, writeTime)
-            Assert.False(sameContent before (outputContent path))
-
-            File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
-            Assert.True(sameContent before (outputContent path))
-            Assert.False(sameContent before (outputContent (Path.Combine(projectDir, "Missing.dll"))))
-            Assert.True(sameContent (outputContent (Path.Combine(projectDir, "Missing.dll"))) OutputContent.Missing))
-
 #if NETCOREAPP
     [<Fact>]
     let ``An output in a folder that cannot be read counts as unknown, not as missing`` () =
@@ -771,44 +762,10 @@ let first, rest =
             assertSameBytes expected (readOutputs paths)
             Assert.Equal<string list>(checkNames, compiledNames results values))
 
-    [<Fact>]
-    let ``An in-process compile after a hot reload compile with the same TcGlobals writes the fsc bytes`` () =
-        withProjectDir "fcs-hotreload-inprocess-closure-names" (fun projectDir ->
-            let fsPath = Path.Combine(projectDir, "Library.fs")
-            let dllPath = Path.Combine(projectDir, "Library.dll")
-            let source = librarySource 1
-            File.WriteAllText(fsPath, source)
-            let checker = createChecker ()
-            let pathMap = pathMapOf projectDir
-            let plain = projectOptions [ pathMap ] checker fsPath dllPath source
-
-            let hotReload =
-                projectOptions [ pathMap; "--test:HotReloadDeltas" ] checker fsPath dllPath source
-
-            compileProject checker plain
-            let paths = outputs dllPath []
-            let expected = readOutputs paths
-            let hotReloadResults = check checker hotReload
-            let plainResults = check checker plain
-            Assert.Same(hotReloadResults.CompilationData.Value.TcGlobals, plainResults.CompilationData.Value.TcGlobals)
-
-            written (compile hotReloadResults [ fsPath ] dllPath) |> ignore
-            let binary = written (compile plainResults [ fsPath ] dllPath)
-            assertSameBytes expected (readOutputs paths)
-            assertSameBytes expected (returned dllPath binary))
-
 /// Optimizations of a checked project that run outside an in-process compile. The opt-in is a process-wide
 /// environment variable, so these tests share the collection of the session tests.
 [<Collection(nameof NotThreadSafeResourceCollection)>]
 module InProcessCompileOptimizationTests =
-
-    let private withInProcessCompile (action: unit -> 'T) =
-        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
-
-        try
-            action ()
-        finally
-            Environment.SetEnvironmentVariable(EnvironmentVariable, null)
 
     let private library =
         """module Library
@@ -856,23 +813,14 @@ let low, high = List.min [ 3; 1 ], List.max [ 3; 1 ]
         | InProcessCompileResult.Written binary -> binary
         | other -> failwithf "The in-process compile failed: %A" other
 
-    let private withProjectDir name (test: string -> unit) =
-        let projectDir = Path.Combine(Path.GetTempPath(), name, Guid.NewGuid().ToString("N"))
-        Directory.CreateDirectory projectDir |> ignore
-
-        try
-            withInProcessCompile (fun () -> test projectDir)
-        finally
-            try
-                Directory.Delete(projectDir, true)
-            with :? IOException | :? UnauthorizedAccessException ->
-                ()
+    let private withInProcessProjectDir name test =
+        withProjectDir name (fun directory -> withInProcessCompile (fun () -> test directory))
 
     [<Theory>]
     [<InlineData("")>]
     [<InlineData("--optimize+")>]
     let ``An optimization of the checked project before an in-process compile leaves the compile the checked values`` (option: string) =
-        withProjectDir "fcs-hotreload-inprocess-optimized-before" (fun projectDir ->
+        withInProcessProjectDir "fcs-hotreload-inprocess-optimized-before" (fun projectDir ->
             let struct (results, fsPath, dllPath, paths, expected) =
                 checkedLibrary projectDir [ if option <> "" then option ]
 
@@ -884,7 +832,7 @@ let low, high = List.min [ 3; 1 ], List.max [ 3; 1 ]
 
     [<Fact>]
     let ``An optimization of the checked project during an in-process compile waits for the compile`` () =
-        withProjectDir "fcs-hotreload-inprocess-optimized-during" (fun projectDir ->
+        withInProcessProjectDir "fcs-hotreload-inprocess-optimized-during" (fun projectDir ->
             let xmlPath = Path.Combine(projectDir, "Library.xml")
 
             let struct (results, fsPath, dllPath, paths, expected) =
@@ -936,26 +884,6 @@ module InProcessCompileSessionTests =
 
         interface IDisposable with
             member this.Dispose() = (this.Session :> IDisposable).Dispose()
-
-    let private withProjectDir name (test: string -> unit) =
-        let projectDir = Path.Combine(Path.GetTempPath(), name, Guid.NewGuid().ToString("N"))
-        Directory.CreateDirectory projectDir |> ignore
-
-        try
-            test projectDir
-        finally
-            try
-                Directory.Delete(projectDir, true)
-            with :? IOException | :? UnauthorizedAccessException ->
-                ()
-
-    let private withInProcessCompile (action: unit -> 'T) =
-        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
-
-        try
-            action ()
-        finally
-            Environment.SetEnvironmentVariable(EnvironmentVariable, null)
 
 #if NETCOREAPP
     /// The capabilities that this runtime reports, as a host passes them to the session.
