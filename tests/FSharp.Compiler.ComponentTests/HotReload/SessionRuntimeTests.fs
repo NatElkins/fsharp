@@ -448,6 +448,10 @@ let ``An added module value waits for the static field capability and then reads
     let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
     Assert.Equal(0, read ())
 
+    // The startup class of the file has no type initializer, so the runtime counts it as initialized
+    // once anything in the process loads it. Load it here, so the outcome does not depend on that.
+    assembly.GetType("<StartupCode$AddedModuleValue>.$Sample.Counter", true) |> ignore
+
     let total = "[<System.ComponentModel.Description(\"running total\")>]\nlet mutable total = 41"
     project.Edit(session, moduleValueSource total "0") |> expectCapabilityRefusal "AddStaticFieldToExistingType"
 
@@ -465,9 +469,10 @@ let ``An added module value waits for the static field capability and then reads
     apply assembly delta
     session.Commit()
 
-    // The file had no static state, so its added initializer runs on first access.
+    // The class has initialized, so the new type initializer does not run and the value starts
+    // at its default value.
     let property = counter.GetProperty("total")
-    Assert.Equal(41, property.GetValue(null) :?> int)
+    Assert.Equal(0, property.GetValue(null) :?> int)
     property.SetValue(null, 7)
     Assert.Equal(7, property.GetValue(null) :?> int)
 
@@ -511,24 +516,44 @@ let ``An added module value waits for the static field capability and then reads
     property.SetValue(null, 9)
     Assert.Equal(22, read ())
 
-[<FactForNETCOREAPP>]
-let ``An added module puts its value on the startup class and the value updates through the runtime`` () =
+/// The startup class of a file has a type initializer only if the file has static state. A class
+/// without one counts as initialized once anything loads it, which a test cannot rule out, so each
+/// row loads the class before the update.
+[<TheoryForNETCOREAPP>]
+[<InlineData("let mutable seed = 1", "the startup class", 5)>]
+[<InlineData("let mutable seed = 1", "every type", 5)>]
+[<InlineData("", "the startup class", 0)>]
+[<InlineData("", "every type", 0)>]
+let ``An added module puts its value on the startup class, which runs its initializer unless the class has initialized``
+    (state: string, loaded: string, initialValue: int)
+    =
     requireRuntimeUpdates ()
     let checker = createChecker ()
-    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource "" "0")
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource state "0")
     project.Build()
 
     use session =
         startSessionWith checker project [ "Baseline"; "NewTypeDefinition"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
 
     let assembly = project.LoadRunningCopy()
-    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
-    let tools = "module Tools =\n    let mutable counter = 5"
 
-    for body, expected in [ "Tools.counter", 5; "Tools.counter * 2", 10 ] do
-        apply assembly (project.Edit(session, moduleValueSource tools body) |> expectDelta)
-        session.Commit()
-        Assert.Equal(expected, read ())
+    match loaded with
+    | "the startup class" -> assembly.GetType("<StartupCode$AddedModule>.$Sample.Counter", true) |> ignore
+    | _ -> assembly.GetTypes() |> ignore
+
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    let tools = $"{state}\nmodule Tools =\n    let mutable counter = 5"
+
+    // A loaded class whose type initializer has not run still runs it, so the updated initializer
+    // sets the value. A loaded class without one has initialized, so the value starts at 0.
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter") |> expectDelta)
+    session.Commit()
+    Assert.Equal(initialValue, read ())
+
+    assembly.GetType("Sample.Counter+Tools").GetProperty("counter").SetValue(null, 6)
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter * 2") |> expectDelta)
+    session.Commit()
+    Assert.Equal(12, read ())
 
 let private counterClassSource (field: string) (snapshotBody: string) =
     $"\nmodule Sample.Fields\n\ntype Counter() =\n{field}\n    member _.Snapshot() = {snapshotBody}\n"

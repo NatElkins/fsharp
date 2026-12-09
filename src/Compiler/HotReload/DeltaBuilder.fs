@@ -257,7 +257,8 @@ let private int32Type = RuntimeTypeIdentity.NamedType("System.Int32", [])
 /// The type initializer of the field's class must set the field. A new initializer comes with the
 /// value, with the 'init@' field that triggers it. An initializer of the running module is updated
 /// instead. The runtime does not run it again, so in a class that has initialized, the value
-/// starts with its default value.
+/// starts with its default value. A class without a type initializer counts as initialized once
+/// anything in the process loads it, so a new initializer runs only if nothing has loaded the class.
 let private resolveModuleValue
     (running: DefinitionTokens)
     (fresh: DefinitionTokens)

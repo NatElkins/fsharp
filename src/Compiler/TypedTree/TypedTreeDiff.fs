@@ -1911,8 +1911,9 @@ let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Ma
 
 /// True when the actions of the updated file are those of the baseline, in the same order, and the
 /// initializers of module values that the edit adds. The type initializer of the file gets the added
-/// initializers. The runtime runs it only if the file has not initialized yet, so nothing runs again,
-/// and the values of a file that has initialized start with their default values.
+/// initializers. The runtime runs it only if the class has not initialized yet, so nothing runs again,
+/// and the values of a class that has initialized start with their default values. A class without a
+/// type initializer counts as initialized once anything in the process loads it.
 let private initializesOnlyAddedValues (baseline: FileSnapshot) (updated: FileSnapshot) =
     let addedInitializers =
         updated.Bindings
