@@ -126,7 +126,7 @@ let ``A compile without the flag keeps line names and writes no lambda maps`` ()
     let names = typeNames output.Image
 
     Assert.True(hasLineNumberedName names, $"%A{names}")
-    Assert.DoesNotContain(names, (fun name -> name.Contains("@hotreload", StringComparison.Ordinal)))
+    Assert.DoesNotContain(names, (fun name -> name.IndexOf("@hotreload", StringComparison.Ordinal) >= 0))
     Assert.Equal(0, lambdaMapCount output.Pdb)
     Assert.Equal(0, stateMapCount output.Pdb)
 
@@ -146,7 +146,7 @@ let ``The PDB maps every occurrence-named closure of the image`` () =
 
     let occurrenceNamed =
         typeNames output.Image
-        |> List.filter (fun name -> name.Contains("@hotreload#", StringComparison.Ordinal))
+        |> List.filter (fun name -> name.IndexOf("@hotreload#", StringComparison.Ordinal) >= 0)
         |> Set.ofList
 
     Assert.Contains(mapped["transform"].Keys, (fun chain -> chain.Length = 2))

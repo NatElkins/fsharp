@@ -7,7 +7,6 @@ module HotReload.SessionRuntimeTests
 open System
 open System.IO
 open System.Reflection
-open System.Runtime.Loader
 open Xunit
 
 open FSharp.Compiler.CodeAnalysis
@@ -17,8 +16,11 @@ open FSharp.Compiler.Text
 open FSharp.Test
 open FSharp.Test.Compiler
 
+#nowarn "57" // FSharpHotReloadSession and FSharpProjectSnapshot are experimental
+
 #if NETCOREAPP
 open System.Reflection.Metadata
+open System.Runtime.Loader
 
 let private requireRuntimeUpdates () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
@@ -92,6 +94,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
         this.Build()
         session.EmitDelta(this.Snapshot) |> Async.RunSynchronously
 
+#if NETCOREAPP
     /// Copies the build output to a path that later builds do not replace, and loads it in its own
     /// context, so builds of one assembly name can run side by side.
     member _.LoadRunningCopy() =
@@ -100,6 +103,7 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
         File.Copy(outputPath, runningPath, true)
         File.Copy(Path.ChangeExtension(outputPath, ".pdb"), Path.ChangeExtension(runningPath, ".pdb"), true)
         AssemblyLoadContext($"hot-reload-{Guid.NewGuid():N}").LoadFromAssemblyPath runningPath
+#endif
 
 let private createChecker () =
     FSharpChecker.Create(keepAssemblyContents = true)
@@ -121,6 +125,7 @@ let private expectRestart (result: Result<FSharpHotReloadDelta, FSharpHotReloadE
     | Result.Error(FSharpHotReloadError.UnsupportedEdit edits) -> edits |> List.map _.Message |> String.concat Environment.NewLine
     | other -> failwithf "Expected a restart, got %A" other
 
+#if NETCOREAPP
 let private messageSource (generation: int) =
     $"""
 namespace Sample
@@ -131,7 +136,6 @@ type Type =
 
 [<FactForNETCOREAPP>]
 let ``Multi-generation user string literals resolve correctly`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "StringLiteralMultiGen", messageSource 0)
@@ -202,6 +206,7 @@ let probe () = List.sum (transform [ 1; 2; 3 ])
     let delta = project.Edit(session, source "r + 3" "") |> expectDelta
     Assert.NotEmpty(delta.UpdatedMethods)
 
+#if NETCOREAPP
 /// Handlers whose results show which closure body runs. A `handler2Body` with a new line moves
 /// the closures below it. `probeBody` is the body of the closure in `probe`.
 let private orderedHandlersSource (handler2Body: string) (probeBody: string) =
@@ -233,7 +238,6 @@ let run () =
 
 [<FactForNETCOREAPP>]
 let ``A baseline without hot reload names requires a restart when closures move and then applies body edits`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let probeBody = "endpoint input |> String.length"
@@ -320,6 +324,7 @@ let ``An edit that uses a definition whose type moved to another assembly is ref
     Assert.Equal(1, delta.UpdatedMethods.Length)
     session.Commit()
 
+#if NETCOREAPP
 let private greetingSource (added: string option) =
     match added with
     | None -> "\nmodule Sample.Greeting\n\nlet greet () = \"plain\"\n"
@@ -327,7 +332,6 @@ let private greetingSource (added: string option) =
 
 [<FactForNETCOREAPP>]
 let ``An added function applies through the runtime and its body updates in the next generation`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedFunction", greetingSource None)
@@ -350,7 +354,6 @@ let ``An added function applies through the runtime and its body updates in the 
         apply assembly delta
         session.Commit()
         Assert.Equal(expected, greet ())
-#endif
 
 let private tallySource (step: string option) =
     match step with
@@ -360,7 +363,6 @@ let private tallySource (step: string option) =
 
 [<FactForNETCOREAPP>]
 let ``An added class applies through the runtime with its members and its method updates in the next generation`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedClass", tallySource None)
@@ -398,12 +400,14 @@ let private startSessionWith (checker: FSharpChecker) (project: Project) (capabi
     | Ok() -> session
     | Result.Error error -> failwithf "AddProject failed: %A" error
 
+#if NETCOREAPP
 let private expectCapabilityRefusal (capability: string) (result: Result<FSharpHotReloadDelta, FSharpHotReloadError>) =
     match result with
     | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
         Assert.Equal("FSHRDL016", edit.Id)
         Assert.Contains(capability, edit.Message)
     | other -> failwithf "Expected a refusal for the missing %s capability, got %A" capability other
+#endif
 
 // The declaration line stays empty in the baseline, so no existing method moves.
 let private moduleValueSource (declaration: string) (readBody: string) =
@@ -431,11 +435,9 @@ let private attributeParents (delta: FSharpHotReloadDelta) =
             let parent = reader.GetCustomAttribute(handle).Parent
             (Ecma335.MetadataTokens.GetRowNumber parent <<< 5) ||| tag parent.Kind
     ]
-#endif
 
 [<FactForNETCOREAPP>]
 let ``An added module value waits for the static field capability and then reads and writes its field`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModuleValue", moduleValueSource "" "0")
@@ -445,6 +447,10 @@ let ``An added module value waits for the static field capability and then reads
     let counter = assembly.GetType("Sample.Counter")
     let read () = counter.GetMethod("read").Invoke(null, [||]) :?> int
     Assert.Equal(0, read ())
+
+    // The startup class of the file has no type initializer, so the runtime counts it as initialized
+    // once anything in the process loads it. Load it here, so the outcome does not depend on that.
+    assembly.GetType("<StartupCode$AddedModuleValue>.$Sample.Counter", true) |> ignore
 
     let total = "[<System.ComponentModel.Description(\"running total\")>]\nlet mutable total = 41"
     project.Edit(session, moduleValueSource total "0") |> expectCapabilityRefusal "AddStaticFieldToExistingType"
@@ -463,9 +469,10 @@ let ``An added module value waits for the static field capability and then reads
     apply assembly delta
     session.Commit()
 
-    // The file had no static state, so its added initializer runs on first access.
+    // The class has initialized, so the new type initializer does not run and the value starts
+    // at its default value.
     let property = counter.GetProperty("total")
-    Assert.Equal(41, property.GetValue(null) :?> int)
+    Assert.Equal(0, property.GetValue(null) :?> int)
     property.SetValue(null, 7)
     Assert.Equal(7, property.GetValue(null) :?> int)
 
@@ -508,35 +515,51 @@ let ``An added module value waits for the static field capability and then reads
     Assert.Equal(7, property.GetValue(null) :?> int)
     property.SetValue(null, 9)
     Assert.Equal(22, read ())
-#endif
 
-[<FactForNETCOREAPP>]
-let ``An added module puts its value on the startup class and the value updates through the runtime`` () =
-#if NETCOREAPP
+/// The startup class of a file has a type initializer only if the file has static state. A class
+/// without one counts as initialized once anything loads it, which a test cannot rule out, so each
+/// row loads the class before the update.
+[<TheoryForNETCOREAPP>]
+[<InlineData("let mutable seed = 1", "the startup class", 5)>]
+[<InlineData("let mutable seed = 1", "every type", 5)>]
+[<InlineData("", "the startup class", 0)>]
+[<InlineData("", "every type", 0)>]
+let ``An added module puts its value on the startup class, which runs its initializer unless the class has initialized``
+    (state: string, loaded: string, initialValue: int)
+    =
     requireRuntimeUpdates ()
     let checker = createChecker ()
-    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource "" "0")
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedModule", moduleValueSource state "0")
     project.Build()
 
     use session =
         startSessionWith checker project [ "Baseline"; "NewTypeDefinition"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
 
     let assembly = project.LoadRunningCopy()
-    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
-    let tools = "module Tools =\n    let mutable counter = 5"
 
-    for body, expected in [ "Tools.counter", 5; "Tools.counter * 2", 10 ] do
-        apply assembly (project.Edit(session, moduleValueSource tools body) |> expectDelta)
-        session.Commit()
-        Assert.Equal(expected, read ())
-#endif
+    match loaded with
+    | "the startup class" -> assembly.GetType("<StartupCode$AddedModule>.$Sample.Counter", true) |> ignore
+    | _ -> assembly.GetTypes() |> ignore
+
+    let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
+    let tools = $"{state}\nmodule Tools =\n    let mutable counter = 5"
+
+    // A loaded class whose type initializer has not run still runs it, so the updated initializer
+    // sets the value. A loaded class without one has initialized, so the value starts at 0.
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter") |> expectDelta)
+    session.Commit()
+    Assert.Equal(initialValue, read ())
+
+    assembly.GetType("Sample.Counter+Tools").GetProperty("counter").SetValue(null, 6)
+    apply assembly (project.Edit(session, moduleValueSource tools "Tools.counter * 2") |> expectDelta)
+    session.Commit()
+    Assert.Equal(12, read ())
 
 let private counterClassSource (field: string) (snapshotBody: string) =
     $"\nmodule Sample.Fields\n\ntype Counter() =\n{field}\n    member _.Snapshot() = {snapshotBody}\n"
 
 [<FactForNETCOREAPP>]
 let ``An added instance field waits for its capability and runs its initializer in instances that the update constructs`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedInstanceField", counterClassSource "" "-1")
@@ -568,11 +591,9 @@ let ``An added instance field waits for its capability and runs its initializer 
     session.Commit()
     Assert.Equal(6, snapshot created)
     Assert.Equal(1, snapshot existing)
-#endif
 
 [<FactForNETCOREAPP>]
 let ``An added auto property applies with its backing field and the attribute of its property`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedAutoProperty", counterClassSource "" "-1")
@@ -614,28 +635,36 @@ let private greeterSource (selfIdentifier: string) (greetBody: string) =
 let ``An edit that turns a value of a running instance into a field is refused, and a retry without it applies`` (selfIdentifier: string, greetBody: string) =
 #if NETCOREAPP
     requireRuntimeUpdates ()
+#endif
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "CapturedValue", greeterSource "" "\"Hi\"")
     project.Build()
     use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddInstanceFieldToExistingType" ]
+#if NETCOREAPP
     let assembly = project.LoadRunningCopy()
     let greeter = assembly.GetType("Sample.Capture+Greeter")
     let existing = Activator.CreateInstance(greeter, [| box "Ada" |])
     let greet () = greeter.GetMethod("Greet").Invoke(existing, [||]) :?> string
+#endif
 
     let refusal = project.Edit(session, greeterSource selfIdentifier greetBody) |> expectRestart
     Assert.Contains("Changing the representation of 'Sample.Capture.Greeter", refusal)
+
+    // The refusal staged nothing, so the retry is a delta from the baseline.
+    let retry = project.Edit(session, greeterSource "" "\"Hey\"") |> expectDelta
+    Assert.Equal(1, retry.UpdatedMethods.Length)
+#if NETCOREAPP
     Assert.Equal("Hi", greet ())
-    apply assembly (project.Edit(session, greeterSource "" "\"Hey\"") |> expectDelta)
+    apply assembly retry
     Assert.Equal("Hey", greet ())
 #endif
 
+#if NETCOREAPP
 let private holderSource (field: string) (readBody: string) =
     $"\nmodule Sample.Slots\n\ntype Holder() =\n{field}\n    member this.Read() = {readBody}\n"
 
 [<FactForNETCOREAPP>]
 let ``An added DefaultValue field applies without a method update and a later edit reads it`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedDefaultValueField", holderSource "" "-1")
@@ -656,7 +685,6 @@ let ``An added DefaultValue field applies without a method update and a later ed
     apply assembly (project.Edit(session, holderSource field "this.Slot") |> expectDelta)
     session.Commit()
     Assert.Equal(9, read ())
-#endif
 
 // The attribute line stays empty in the baseline, so the method does not move.
 let private describedSource (attribute: string) =
@@ -667,7 +695,6 @@ let private described (text: string) =
 
 [<FactForNETCOREAPP>]
 let ``An attribute edit of an existing method waits for its capability and then applies in each generation`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AttributeEdit", describedSource "")
@@ -694,14 +721,12 @@ let ``An attribute edit of an existing method waits for its capability and then 
         session.Commit()
         Assert.Equal<string list>(expected, descriptions ())
         Assert.Equal(1, existing.Invoke(null, [||]) :?> int)
-#endif
 
 let private scalerSource (defaultFactor: int) (body: string) =
     $"\nnamespace Sample\n\nopen System.Runtime.InteropServices\n\ntype Scaler =\n    static member Scale([<Optional; DefaultParameterValue({defaultFactor})>] factor: int) = {body}\n"
 
 [<FactForNETCOREAPP>]
 let ``An edit that changes only a parameter default is refused, and a retry that keeps the default applies`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "ParameterDefault", scalerSource 2 "factor * 10")
@@ -725,11 +750,9 @@ let ``An edit that changes only a parameter default is refused, and a retry that
     Assert.Equal(400, call 4)
     let factor = scale.GetParameters() |> Array.exactlyOne
     Assert.Equal(box 2, factor.DefaultValue)
-#endif
 
 [<FactForNETCOREAPP>]
 let ``A value added to the entry file of an executable after its entry point ran starts at its default value`` () =
-#if NETCOREAPP
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let source declarations readBody = moduleValueSource declarations readBody + "\n[<EntryPoint>]\nlet main _ = 0\n"
@@ -758,12 +781,14 @@ let ``A value added to the entry file of an executable after its entry point ran
 let ``A value whose field the type initializer does not set is refused and stages nothing`` (option: string, reason: string) =
 #if NETCOREAPP
     requireRuntimeUpdates ()
+#endif
     let checker = createChecker ()
     let total = "let mutable total = 41"
     let name = if option = "--realsig+" then "RealsigValue" else "MainValue"
     let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, moduleValueSource total "total", Options = [ option ])
     project.Build()
     use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddStaticFieldToExistingType" ]
+#if NETCOREAPP
     let assembly = project.LoadRunningCopy()
 
     match assembly.EntryPoint with
@@ -772,7 +797,13 @@ let ``A value whose field the type initializer does not set is refused and stage
 
     let read () = assembly.GetType("Sample.Counter").GetMethod("read").Invoke(null, [||]) :?> int
     Assert.Equal(41, read ())
+#endif
     Assert.Contains(reason, project.Edit(session, moduleValueSource $"{total}\nlet mutable extra = 7" "total + extra") |> expectRestart)
-    apply assembly (project.Edit(session, moduleValueSource total "total + 1") |> expectDelta)
+
+    // The refusal staged nothing, so the retry is a delta from the baseline.
+    let retry = project.Edit(session, moduleValueSource total "total + 1") |> expectDelta
+    Assert.Equal(1, retry.UpdatedMethods.Length)
+#if NETCOREAPP
+    apply assembly retry
     Assert.Equal(42, read ())
 #endif
