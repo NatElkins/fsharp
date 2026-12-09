@@ -5,7 +5,6 @@ module HotReload.MethodBodyDeltaTests
 open System
 open System.Buffers.Binary
 open System.Collections.Immutable
-open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
@@ -19,43 +18,7 @@ open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Test
 open FSharp.Test.Compiler
 
-type private Image = { Assembly: byte[]; Pdb: byte[] }
-
-let private compileImageWith (references: CompilationUnit list) (assemblyName: string) (source: string) =
-    let output =
-        FSharp source
-        |> withName assemblyName
-        |> withReferences references
-        |> asLibrary
-        |> withPortablePdb
-        |> withNoOptimize
-        |> withOutputDirectory (Some(TestFramework.createTemporaryDirectory ()))
-        |> compile
-        |> shouldSucceed
-
-    let assemblyPath = Option.get output.OutputPath
-
-    {
-        Assembly = File.ReadAllBytes assemblyPath
-        Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
-    }
-
-let private compileImage = compileImageWith []
-
-let private baselineOf (image: Image) =
-    HotReloadBaseline.readFromAssemblyAndPdbBytes image.Assembly (Some image.Pdb)
-
-let private withImageReader (assembly: byte[]) (read: MetadataReader -> 'T) =
-    use pe = new PEReader(ImmutableArray.Create<byte>(assembly))
-    read (pe.GetMetadataReader())
-
-let private findMethod (reader: MetadataReader) (name: string) =
-    reader.MethodDefinitions
-    |> Seq.filter (fun handle -> reader.GetString(reader.GetMethodDefinition(handle).Name) = name)
-    |> Seq.exactlyOne
-
-let private methodKey (image: Image) (name: string) =
-    withImageReader image.Assembly (fun reader -> HotReloadMetadataIdentity.methodDefinitionKey reader (findMethod reader name))
+open HotReload.CompiledImages
 
 let private baselineToken (baseline: HotReloadBaseline.FSharpEmitBaseline) image name =
     baseline.Definitions.Methods[methodKey image name]
@@ -65,6 +28,7 @@ let private emitWith pdb (baseline: HotReloadBaseline.FSharpEmitBaseline) (image
         {
             Baseline = baseline
             UpdatedMethods = methods |> List.map (methodKey image)
+            Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
             Image = image.Assembly
             Pdb = pdb
             ProvenClosureClasses = Map.empty
@@ -87,12 +51,6 @@ let private loggedRows (table: TableName) (delta: IlxDelta) =
     delta.EncLog
     |> Array.choose (fun (logged, row, _) -> if logged = table then Some row else None)
     |> Array.toList
-
-let private withDeltaReader (metadata: byte[]) (read: MetadataReader -> 'T) =
-    use provider =
-        MetadataReaderProvider.FromMetadataImage(ImmutableArray.Create<byte>(metadata))
-
-    read (provider.GetMetadataReader())
 
 type private DeltaBody =
     {
@@ -599,6 +557,7 @@ let ``A proof from the caller applies a closure edit whose creating method chang
                 {
                     Baseline = baseline
                     UpdatedMethods = [ methodKey image "register" ]
+                    Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
                     Image = image.Assembly
                     Pdb = Some image.Pdb
                     ProvenClosureClasses = proven
@@ -792,6 +751,7 @@ let ``An empty edit produces no generation`` () =
             {
                 Baseline = baselineOf image
                 UpdatedMethods = []
+                Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
                 Image = image.Assembly
                 Pdb = Some image.Pdb
                 ProvenClosureClasses = Map.empty

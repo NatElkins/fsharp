@@ -76,6 +76,33 @@ type MemberReferenceIdentity =
         Signature: byte[]
     }
 
+/// A method that a delta added. The original image does not hold it, so a later delta that
+/// updates its body writes its row from this record.
+type AddedMethodDefinition =
+    {
+        Attributes: System.Reflection.MethodAttributes
+        ImplAttributes: System.Reflection.MethodImplAttributes
+        Name: string
+        /// The signature in the running module's token space.
+        Signature: byte[]
+        /// The sequence number, attributes and name of each parameter.
+        Parameters: (int * System.Reflection.ParameterAttributes * string) list
+        /// The attributes, name and constraint tokens, in the running module's token space, of each
+        /// generic parameter.
+        GenericParameters: (System.Reflection.GenericParameterAttributes * string * int list) list
+        /// The code that the delta added, as IlxDeltaEmitter compares bodies. A later delta that
+        /// changes the method compares with it until DeltaChain.ChangedCode holds the method.
+        Code: byte[]
+    }
+
+/// A CustomAttribute row that the running module holds: its constructor token and value blob.
+type HeldCustomAttribute =
+    {
+        Row: int
+        Constructor: int
+        Value: byte[]
+    }
+
 /// The deltas applied on top of the original image. The names follow Roslyn's EmitBaseline:
 /// each count or length covers every applied delta, so the next delta's rows and heap offsets
 /// start where they end.
@@ -96,6 +123,28 @@ type DeltaChain =
         TypeReferences: Map<ILTypeRef, int>
         MemberReferences: Map<MemberReferenceIdentity, int>
         TypeSpecifications: Map<byte[], int>
+        /// The methods that deltas added, by MethodDef row.
+        AddedMethods: Map<int, AddedMethodDefinition>
+        /// The signatures of the fields that deltas added, in the running module's token space, by
+        /// Field row.
+        AddedFields: Map<int, byte[]>
+        /// The PropertyMap and EventMap rows that deltas added, by TypeDef row.
+        PropertyMaps: Map<int, int>
+        EventMaps: Map<int, int>
+        /// The declaring type, name and index parameter types of each property that deltas added,
+        /// which tell two properties apart.
+        AddedProperties: Set<string * string * ILType list>
+        /// The declaring type and name of each event that deltas added.
+        AddedEvents: Set<string * string>
+        /// The shape of each type that deltas added, by TypeDef row. A later delta checks a
+        /// compiler-generated class against it, as it checks an original class against its image.
+        AddedTypes: Map<int, HotReloadMetadataIdentity.TypeShape>
+        /// The names that deltas gave parameters of methods that the original image holds, by
+        /// Param row.
+        ParameterNames: Map<int, string>
+        /// The CustomAttribute rows of each method whose attributes a delta wrote, by MethodDef
+        /// row, in row order.
+        MethodAttributes: Map<int, HeldCustomAttribute list>
         /// The last code of each method whose code a delta changed, by method token, as
         /// IlxDeltaEmitter compares bodies.
         ChangedCode: Map<int, byte[]>
@@ -117,6 +166,15 @@ let emptyDeltaChain =
         TypeReferences = Map.empty
         MemberReferences = Map.empty
         TypeSpecifications = Map.empty
+        AddedMethods = Map.empty
+        AddedFields = Map.empty
+        PropertyMaps = Map.empty
+        EventMaps = Map.empty
+        AddedProperties = Set.empty
+        AddedEvents = Set.empty
+        AddedTypes = Map.empty
+        ParameterNames = Map.empty
+        MethodAttributes = Map.empty
         ChangedCode = Map.empty
         UnprovenClasses = Set.empty
     }

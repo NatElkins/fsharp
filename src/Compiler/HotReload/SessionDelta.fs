@@ -15,6 +15,7 @@ open FSharp.Compiler.HotReload.MemberSignatures
 open FSharp.Compiler.HotReload.SequencePoints
 open FSharp.Compiler.HotReloadMetadataIdentity
 open FSharp.Compiler.HotReloadState
+open FSharp.Compiler.IlxDeltaAddedDefinitions
 open FSharp.Compiler.IlxDeltaEmitter
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
@@ -212,6 +213,7 @@ let private emitBodies (session: HotReloadSession) methods image pdb =
             {
                 Baseline = session.Project.Committed.Baseline
                 UpdatedMethods = methods
+                Additions = DefinitionAdditions.None
                 Image = image
                 Pdb = pdb
                 ProvenClosureClasses = Map.empty

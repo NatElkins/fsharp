@@ -250,6 +250,42 @@ let private decodeTypeDefOrSpec (reader: MetadataReader) arity (handle: EntityHa
         reader.GetTypeSpecification(TypeSpecificationHandle.op_Explicit handle).DecodeSignature(scopelessTypes, arity)
     | kind -> failMalformed $"Unexpected base type handle kind {kind}."
 
+/// The key of a property. A PropertyDefinition does not name its type, so the caller gives it.
+let propertyDefinitionKey
+    (reader: MetadataReader)
+    (declaringType: TypeDefinitionHandle)
+    (handle: PropertyDefinitionHandle)
+    : PropertyDefinitionKey =
+    let property = reader.GetPropertyDefinition handle
+
+    let signature =
+        property.DecodeSignature(scopelessTypes, typeArity reader declaringType)
+
+    {
+        DeclaringType = typeDefinitionName reader declaringType
+        Name = reader.GetString property.Name
+        PropertyType = signature.ReturnType
+        IndexParameterTypes = List.ofSeq signature.ParameterTypes
+    }
+
+/// The key of an event. An EventDefinition does not name its type, so the caller gives it.
+let eventDefinitionKey (reader: MetadataReader) (declaringType: TypeDefinitionHandle) (handle: EventDefinitionHandle) : EventDefinitionKey =
+    let event = reader.GetEventDefinition handle
+
+    {
+        DeclaringType = typeDefinitionName reader declaringType
+        Name = reader.GetString event.Name
+        EventType = Some(decodeTypeDefOrSpec reader (typeArity reader declaringType) event.Type)
+    }
+
+/// The sequence number, attributes and name of each Param row of a method, in row order.
+let parameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
+    methodDef.GetParameters()
+    |> Seq.map (fun handle ->
+        let parameter = reader.GetParameter handle
+        parameter.SequenceNumber, parameter.Attributes, reader.GetString parameter.Name)
+    |> Seq.toList
+
 let typeShape (reader: MetadataReader) (handle: TypeDefinitionHandle) =
     let typeDef = reader.GetTypeDefinition handle
     let arity = typeDef.GetGenericParameters().Count

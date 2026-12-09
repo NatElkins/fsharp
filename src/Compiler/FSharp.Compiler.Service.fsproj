@@ -494,6 +494,8 @@
     <Compile Include="CodeGen\ILBaselineReader.fs" />
     <Compile Include="CodeGen\HotReloadMetadataIdentity.fs" />
     <Compile Include="CodeGen\HotReloadBaseline.fs" />
+    <Compile Include="CodeGen\IlxDeltaAddedDefinitions.fs" />
+    <Compile Include="CodeGen\IlxDeltaMethodMetadata.fs" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fsi" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fs" />
     <Compile Include="HotReload\BuildOutput.fs" />
