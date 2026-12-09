@@ -19,9 +19,15 @@ open FSharp.Test.Compiler
 
 type Image = { Assembly: byte[]; Pdb: byte[] }
 
-let compileImageWith (references: CompilationUnit list) (assemblyName: string) (source: string) =
+let private compileImageFor
+    (target: CompilationUnit -> CompilationUnit)
+    (references: CompilationUnit list)
+    (assemblyName: string)
+    (source: string)
+    =
     let output =
         FSharp source
+        |> target
         |> withName assemblyName
         |> withReferences references
         |> asLibrary
@@ -38,7 +44,15 @@ let compileImageWith (references: CompilationUnit list) (assemblyName: string) (
         Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
     }
 
+let compileImageWith references assemblyName source =
+    compileImageFor id references assemblyName source
+
 let compileImage = compileImageWith []
+
+/// Compiles against the netstandard2.0 reference assemblies, which lack DynamicDependencyAttribute,
+/// so the compiler embeds it in a module that needs it.
+let compileNetStandard20Image assemblyName source =
+    compileImageFor asNetStandard20 [] assemblyName source
 
 let baselineOf (image: Image) =
     HotReloadBaseline.readFromAssemblyAndPdbBytes image.Assembly (Some image.Pdb)

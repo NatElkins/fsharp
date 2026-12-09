@@ -41,7 +41,8 @@ type MethodBodyDeltaRequest =
         /// The methods whose bodies the edit changed, keyed as HotReloadMetadataIdentity reads them.
         UpdatedMethods: MethodDefinitionKey list
         /// The types, compiler-generated classes, methods and fields that the edit adds. An added type
-        /// comes with its members.
+        /// comes with its members. The emitter adds by itself the framework types that the compiler
+        /// embedded for the edit, such as DynamicDependencyAttribute on a framework that lacks it.
         /// Each accessor of a new property or event on a type that the running module holds is
         /// among the methods.
         Additions: DefinitionAdditions
