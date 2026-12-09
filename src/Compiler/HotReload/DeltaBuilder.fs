@@ -96,12 +96,10 @@ let private resolveTypeName (definitions: DefinitionTokens) (name: string) =
     | [ resolved ] -> TypeResolution.Resolved resolved
     | ambiguous -> TypeResolution.Ambiguous ambiguous
 
-/// The declaring type of a changed member: its containing entity when the classifier names one,
-/// otherwise the one suffix of its path that names a type of the running module.
-let private resolveDeclaringType (definitions: DefinitionTokens) (edit: SemanticEdit) =
-    let symbol = edit.Symbol
-
-    match edit.ContainingEntity with
+/// The declaring type of a member: its containing entity when the classifier names one, otherwise
+/// the one suffix of its path that names a type of the module.
+let private resolveDeclaringType (definitions: DefinitionTokens) (symbol: SymbolId) (containingEntity: string option) =
+    match containingEntity with
     | Some entity ->
         match resolveTypeName definitions entity with
         | TypeResolution.Resolved name -> Ok name
@@ -143,10 +141,14 @@ let private matchesSignature (symbol: SymbolId) (signature: MemberSignature) (ke
     && (key.ParameterTypes |> List.map ilTypeIdentity) = parameterTypes
     && ilTypeIdentity key.ReturnType = signature.ReturnType
 
-let private resolveMethod (definitions: DefinitionTokens) (signatureOf: Stamp -> MemberSignature voption) (edit: SemanticEdit) =
-    let symbol = edit.Symbol
-
-    match resolveDeclaringType definitions edit, signatureOf symbol.Stamp with
+let private resolveMethod
+    (definitions: DefinitionTokens)
+    (moduleName: string)
+    (signatureOf: Stamp -> MemberSignature voption)
+    (symbol: SymbolId)
+    (containingEntity: string option)
+    =
+    match resolveDeclaringType definitions symbol containingEntity, signatureOf symbol.Stamp with
     | Error message, _ -> Error message
     | Ok _, ValueNone ->
         Error $"Unable to resolve '{describeSymbol symbol}' because its runtime signature is unknown; full rebuild required."
@@ -164,7 +166,7 @@ let private resolveMethod (definitions: DefinitionTokens) (signatureOf: Stamp ->
         | [ key ] -> Ok key
         | [] ->
             Error
-                $"Unable to resolve '{describeSymbol symbol}' to a unique method of the running module (type={declaringType}); full rebuild required."
+                $"Unable to resolve '{describeSymbol symbol}' to a unique method of {moduleName} (type={declaringType}); full rebuild required."
         | ambiguous ->
             let matches = ambiguous |> List.map describeMethod |> String.concat "; "
 
@@ -178,7 +180,8 @@ let resolveUpdatedMethods (definitions: DefinitionTokens) (signatureOf: Stamp ->
         edits
         |> List.map (fun edit ->
             match edit.Kind, edit.Symbol.Kind with
-            | SemanticEditKind.MethodBody, SymbolKind.Value -> resolveMethod definitions signatureOf edit
+            | SemanticEditKind.MethodBody, SymbolKind.Value ->
+                resolveMethod definitions "the running module" signatureOf edit.Symbol edit.ContainingEntity
             | kind, _ -> Error $"The {kind} edit of '{describeSymbol edit.Symbol}' needs a rebuild.")
 
     let errors =
@@ -190,3 +193,92 @@ let resolveUpdatedMethods (definitions: DefinitionTokens) (signatureOf: Stamp ->
     match errors with
     | [] -> resolved |> List.choose Result.toOption |> List.distinct |> Ok
     | errors -> Error(List.distinct errors)
+
+/// True for a value that the edit adds. Its methods can go into a delta; an added type cannot.
+let isAddedValue (edit: RudeEdit) =
+    edit.Kind = RudeEditKind.DeclarationAdded
+    && edit.Symbol |> Option.exists (fun symbol -> symbol.Kind = SymbolKind.Value)
+
+/// The methods of the fresh image that added values compile to, resolved by runtime signature like
+/// updated members, so each accessor of an overloaded indexer gets its own key. A rude edit does
+/// not carry the containing entity, so the caller reads it from the added value. A value that does
+/// not resolve to exactly one fresh method comes back as its rude edit with the reason.
+let resolveAddedMethods
+    (fresh: DefinitionTokens)
+    (signatureOf: Stamp -> MemberSignature voption)
+    (containingTypeOf: Stamp -> string option)
+    (added: RudeEdit list)
+    =
+    let resolved =
+        added
+        |> List.map (fun edit ->
+            match edit.Symbol with
+            | Some symbol when isAddedValue edit ->
+                resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
+                |> Result.mapError (fun reason -> { edit with Message = reason })
+            | _ -> Error edit)
+
+    match
+        resolved
+        |> List.choose (fun result ->
+            match result with
+            | Error edit -> Some edit
+            | Ok _ -> None)
+    with
+    | [] -> resolved |> List.choose Result.toOption |> List.distinct |> Ok
+    | refused -> Error refused
+
+/// True for a type or module that the edit adds.
+let isAddedEntity (edit: RudeEdit) =
+    edit.Kind = RudeEditKind.DeclarationAdded
+    && edit.Symbol |> Option.exists (fun symbol -> symbol.Kind = SymbolKind.Entity)
+
+/// The fresh types that added entities compile to, by typeDefinitionName. An added type comes with
+/// its nested types, so a type nested in another added type is left out. An entity that does not
+/// compile to one fresh type that the running module lacks, such as an abbreviation, comes back as
+/// its rude edit with the reason.
+let resolveAddedTypes (running: DefinitionTokens) (fresh: DefinitionTokens) (typeNameOf: Stamp -> string option) (added: RudeEdit list) =
+    let resolved =
+        added
+        |> List.map (fun edit ->
+            match edit.Symbol |> Option.bind (fun symbol -> typeNameOf symbol.Stamp) with
+            | None ->
+                Error
+                    { edit with
+                        Message = "The added declaration compiles to no type that a delta can add."
+                    }
+            | Some name ->
+                match resolveTypeName fresh name with
+                | TypeResolution.Resolved resolved when not (running.Types.ContainsKey resolved) -> Ok resolved
+                | TypeResolution.Resolved resolved ->
+                    Error
+                        { edit with
+                            Message = $"The added declaration compiles to '{resolved}', which the running module holds."
+                        }
+                | TypeResolution.Missing ->
+                    Error
+                        { edit with
+                            Message = $"The fresh image has no type '{name}'."
+                        }
+                | TypeResolution.Ambiguous names ->
+                    Error
+                        { edit with
+                            Message = $"""The added declaration '{name}' matches the types {String.concat ", " names}."""
+                        })
+
+    match
+        resolved
+        |> List.choose (fun result ->
+            match result with
+            | Error edit -> Some edit
+            | Ok _ -> None)
+    with
+    | [] ->
+        let names = resolved |> List.choose Result.toOption |> List.distinct
+
+        names
+        |> List.filter (fun name ->
+            names
+            |> List.forall (fun outer -> not (name.StartsWith(outer + ".", StringComparison.Ordinal))))
+        |> Ok
+    | refused -> Error refused

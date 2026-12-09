@@ -316,3 +316,155 @@ let ``An edit that uses a definition whose type moved to another assembly is ref
     let delta = project.Edit(session, source 2) |> expectDelta
     Assert.Equal(1, delta.UpdatedMethods.Length)
     session.Commit()
+
+#if NETCOREAPP
+let private greetingSource (added: string option) =
+    match added with
+    | None -> "\nmodule Sample.Greeting\n\nlet greet () = \"plain\"\n"
+    | Some body -> $"\nmodule Sample.Greeting\n\nlet added (name: string) = {body}\n\nlet greet () = added \"F#\"\n"
+
+[<FactForNETCOREAPP>]
+let ``An added function applies through the runtime and its body updates in the next generation`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedFunction", greetingSource None)
+    project.Build()
+    use session = checker.CreateHotReloadSession([ "Baseline"; "AddMethodToExistingType" ])
+
+    match session.AddProject(project.Snapshot) |> Async.RunSynchronously with
+    | Ok() -> ()
+    | Result.Error error -> failwithf "AddProject failed: %A" error
+
+    let assembly = project.LoadRunningCopy()
+
+    let greet () =
+        assembly.GetType("Sample.Greeting").GetMethod("greet").Invoke(null, [||]) :?> string
+
+    Assert.Equal("plain", greet ())
+
+    for body, expected in [ "\"hello \" + name", "hello F#"; "\"hi \" + name", "hi F#" ] do
+        let delta = project.Edit(session, greetingSource (Some body)) |> expectDelta
+        apply assembly delta
+        session.Commit()
+        Assert.Equal(expected, greet ())
+
+let private tallySource (step: string option) =
+    match step with
+    | None -> "\nmodule Sample.Counter\n\nlet count () = 1\n"
+    | Some step ->
+        $"\nmodule Sample.Counter\n\ntype Tally(start: int) =\n    member _.Next(by: int) = start + {step}\n\nlet count () = Tally(40).Next 2\n"
+
+[<FactForNETCOREAPP>]
+let ``An added class applies through the runtime with its members and its method updates in the next generation`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedClass", tallySource None)
+    project.Build()
+    use session = checker.CreateHotReloadSession([ "Baseline"; "NewTypeDefinition" ])
+
+    match session.AddProject(project.Snapshot) |> Async.RunSynchronously with
+    | Ok() -> ()
+    | Result.Error error -> failwithf "AddProject failed: %A" error
+
+    let assembly = project.LoadRunningCopy()
+
+    let count () =
+        assembly.GetType("Sample.Counter").GetMethod("count").Invoke(null, [||]) :?> int
+
+    Assert.Equal(1, count ())
+
+    // The class comes with its constructor and its method: the edit declares the class alone.
+    let added = project.Edit(session, tallySource (Some "by")) |> expectDelta
+    Assert.Contains("NewTypeDefinition", added.RequiredCapabilities)
+    apply assembly added
+    session.Commit()
+    Assert.Equal(42, count ())
+
+    let updated = project.Edit(session, tallySource (Some "by * 2")) |> expectDelta
+    apply assembly updated
+    session.Commit()
+    Assert.Equal(44, count ())
+#endif
+
+let private startSessionWith (checker: FSharpChecker) (project: Project) (capabilities: string list) =
+    let session = checker.CreateHotReloadSession(capabilities)
+
+    match session.AddProject(project.Snapshot) |> Async.RunSynchronously with
+    | Ok() -> session
+    | Result.Error error -> failwithf "AddProject failed: %A" error
+
+#if NETCOREAPP
+let private expectCapabilityRefusal (capability: string) (result: Result<FSharpHotReloadDelta, FSharpHotReloadError>) =
+    match result with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
+        Assert.Equal("FSHRDL016", edit.Id)
+        Assert.Contains(capability, edit.Message)
+    | other -> failwithf "Expected a refusal for the missing %s capability, got %A" capability other
+#endif
+
+#if NETCOREAPP
+// The attribute line stays empty in the baseline, so the method does not move.
+let private describedSource (attribute: string) =
+    $"\nmodule Sample.Described\n\n{attribute}\nlet existing () = 1\n"
+
+let private described (text: string) =
+    describedSource $"[<System.ComponentModel.Description(\"{text}\")>]"
+
+[<FactForNETCOREAPP>]
+let ``An attribute edit of an existing method waits for its capability and then applies in each generation`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AttributeEdit", describedSource "")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let existing = assembly.GetType("Sample.Described").GetMethod("existing")
+
+    let descriptions () =
+        existing.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.map (fun attribute -> (attribute :?> System.ComponentModel.DescriptionAttribute).Description)
+        |> Array.toList
+
+    project.Edit(session, described "a") |> expectCapabilityRefusal "ChangeCustomAttributes"
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "ChangeCustomAttributes" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+    Assert.Equal<string list>([ "a" ], descriptions ())
+
+    // The next generations change the argument and then remove the attribute.
+    for source, expected in [ described "b", [ "b" ]; describedSource "", [] ] do
+        apply assembly (project.Edit(session, source) |> expectDelta)
+        session.Commit()
+        Assert.Equal<string list>(expected, descriptions ())
+        Assert.Equal(1, existing.Invoke(null, [||]) :?> int)
+
+let private scalerSource (defaultFactor: int) (body: string) =
+    $"\nnamespace Sample\n\nopen System.Runtime.InteropServices\n\ntype Scaler =\n    static member Scale([<Optional; DefaultParameterValue({defaultFactor})>] factor: int) = {body}\n"
+
+[<FactForNETCOREAPP>]
+let ``An edit that changes only a parameter default is refused, and a retry that keeps the default applies`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "ParameterDefault", scalerSource 2 "factor * 10")
+    project.Build()
+    use session = startSession checker project
+    let assembly = project.LoadRunningCopy()
+    let scale = assembly.GetType("Sample.Scaler").GetMethod("Scale")
+    let call (factor: int) = scale.Invoke(null, [| box factor |]) :?> int
+
+    // Callers compile the default into their own code, so a running caller would keep 2. The
+    // classifier refuses the edit as a signature change, before the emitter sees it.
+    match project.Edit(session, scalerSource 3 "factor * 10") with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
+        Assert.Equal("FSHRDL001", edit.Id)
+        Assert.Equal(Some "ParameterDefault.Sample.Scale", edit.SymbolName)
+    | other -> failwithf "Expected the default change to be refused, got %A" other
+
+    session.Commit()
+    apply assembly (project.Edit(session, scalerSource 2 "factor * 100") |> expectDelta)
+    session.Commit()
+    Assert.Equal(400, call 4)
+    let factor = scale.GetParameters() |> Array.exactlyOne
+    Assert.Equal(box 2, factor.DefaultValue)
+#endif
