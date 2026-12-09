@@ -1450,16 +1450,11 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let refuseStateMachineFields handle =
             refuse (BodyEditRefusal.UnsupportedAddition(typeDefinitionName freshReader handle, "fields to the compiler-generated class"))
 
-        // A state machine class takes new fields only when methods of request.FirstResumePoints alone
-        // construct it. The class is sealed, so IL creates an instance only with a newobj of its constructor.
-        // Another method that names the class, with any other instruction, holds an instance that a
-        // constructor handed on, as backgroundTask hands its state machine to a closure that Task.Run
-        // starts. That closure must be
-        // one that the constructors alone create. It can start an instance after the update that a
-        // constructor made before it. New fields that MoveNext sets before it reads them are safe for that
-        // instance. A new captured value is not, because only a constructor sets it. The closure proof does
-        // not prove a state machine whose captured values change, so the check of unknown classes below
-        // refuses that edit.
+        // IlxGen uses newobj to construct a sealed class state machine. Only a method that gains its
+        // first resume point can construct a machine with new fields. For backgroundTask, that method
+        // also creates the closure that passes the machine to Task.Run. A queued instance can start
+        // after the edit. MoveNext initializes its new awaiter fields, but cannot recover a new capture.
+        // The closure identity check below rejects edits that change those captures.
         let admitsStateMachineFields handle (users: EmittedMethod list) =
             // Only the methods that name a class with new fields are read again, so other edits skip this.
             let constructs (user: EmittedMethod) =
