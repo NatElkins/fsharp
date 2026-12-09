@@ -568,6 +568,7 @@ type TcConfigBuilder =
         mutable parallelParsing: bool
         mutable parallelIlxGen: bool
         mutable hotReloadDeltas: bool
+        mutable emitHotReloadClassStateMachines: bool
         mutable emitMetadataAssembly: MetadataAssemblyGeneration
         mutable preferredUiLang: string option
         mutable lcid: int option
@@ -812,6 +813,7 @@ type TcConfigBuilder =
             parallelParsing = true
             parallelIlxGen = true
             hotReloadDeltas = false
+            emitHotReloadClassStateMachines = false
             emitMetadataAssembly = MetadataAssemblyGeneration.None
             preferredUiLang = None
             lcid = None
@@ -1385,6 +1387,7 @@ type TcConfig private (data: TcConfigBuilder, validate: bool) =
     member _.parallelParsing = data.parallelParsing
     member _.parallelIlxGen = data.parallelIlxGen
     member _.hotReloadDeltas = data.hotReloadDeltas
+    member _.emitHotReloadClassStateMachines = data.emitHotReloadClassStateMachines
     member _.emitMetadataAssembly = data.emitMetadataAssembly
     member _.pathMap = data.pathMap
     member _.langVersion = data.langVersion

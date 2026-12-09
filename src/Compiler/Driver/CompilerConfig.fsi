@@ -443,6 +443,11 @@ type TcConfigBuilder =
         /// information that a hot reload session needs.
         mutable hotReloadDeltas: bool
 
+        /// Set by --test:HotReloadClassStateMachines. The state machines of task and backgroundTask
+        /// compile to classes, which an update can give new fields. Other resumable code keeps struct
+        /// state machines. The baseline and every update set it.
+        mutable emitHotReloadClassStateMachines: bool
+
         mutable emitMetadataAssembly: MetadataAssemblyGeneration
 
         mutable preferredUiLang: string option
@@ -780,6 +785,8 @@ type TcConfig =
     member parallelIlxGen: bool
 
     member hotReloadDeltas: bool
+
+    member emitHotReloadClassStateMachines: bool
 
     member emitMetadataAssembly: MetadataAssemblyGeneration
 

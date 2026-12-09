@@ -1458,6 +1458,7 @@ let testFlag tcConfigB =
                         processingMode = OptimizationProcessingMode.Parallel
                     }
             | "HotReloadDeltas" -> tcConfigB.hotReloadDeltas <- true
+            | "HotReloadClassStateMachines" -> tcConfigB.emitHotReloadClassStateMachines <- true
 #if DEBUG
             | "ShowParserStackOnParseError" -> showParserStackOnParseError <- true
 #endif
