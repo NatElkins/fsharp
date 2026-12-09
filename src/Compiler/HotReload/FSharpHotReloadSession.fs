@@ -194,6 +194,17 @@ type FSharpHotReloadSession
 
         g, CheckedAssemblyAfterOptimization files
 
+    // A hot reload compile names closures from the optimized trees, so their identities come from those trees.
+    let closureOccurrences (projectSnapshot: FSharpProjectSnapshot) (projectResults: FSharpCheckProjectResults) =
+        if
+            projectSnapshot.ProjectConfig.OtherOptions
+            |> List.contains "--test:HotReloadDeltas"
+        then
+            let g, _, _, _, files = projectResults.OptimizedImplementationFiles
+            ValueSome(ClosureIdentity.collect g files)
+        else
+            ValueNone
+
     let observe (image: byte[]) trackedInputs =
         use sha = SHA256.Create()
 
@@ -227,7 +238,8 @@ type FSharpHotReloadSession
                         return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to read the output assembly '{outputPath}'.")
                     | Ok output ->
                         let g, files = implementationFiles projectResults
-                        return Ok(outputPath, g, files, output.Image, output.Pdb)
+                        let closures = closureOccurrences projectSnapshot projectResults
+                        return Ok(outputPath, g, files, closures, output.Image, output.Pdb)
         }
 
     /// <summary>
@@ -263,7 +275,7 @@ type FSharpHotReloadSession
 
             match! readBuild projectSnapshot opName resolvedOutputPath "Build the project before starting a hot reload session." with
             | Error error -> return Error error
-            | Ok(path, _, files, image, pdb) ->
+            | Ok(path, _, files, closures, image, pdb) ->
                 match tryReadFromAssemblyAndPdbBytes image pdb with
                 | None ->
                     return
@@ -277,6 +289,7 @@ type FSharpHotReloadSession
                             Baseline = baseline
                             SequencePoints = baseline.PortablePdb |> Option.bind (fun _ -> pdb) |> readSequencePoints
                             ImplementationFiles = files
+                            Closures = closures
                             Output = observe image trackedInputs
                         }
 
@@ -327,7 +340,7 @@ type FSharpHotReloadSession
                     "Build the project before emitting a hot reload delta."
             with
             | Error error -> return Error error
-            | Ok(path, g, files, image, pdb) ->
+            | Ok(path, g, files, closures, image, pdb) ->
                 match store.TryGetSession key with
                 | ValueNone -> return Error FSharpHotReloadError.NoActiveSession
                 | ValueSome session ->
@@ -335,7 +348,7 @@ type FSharpHotReloadSession
 
                     let result =
                         try
-                            Ok(emit g session files image pdb observed)
+                            Ok(emit g session files closures image pdb observed)
                         with RecoverableException ex ->
                             Error ex.Message
 

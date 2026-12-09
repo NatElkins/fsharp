@@ -1,6 +1,7 @@
 module internal FSharp.Compiler.HotReloadState
 
 open FSharp.Compiler.EditAndContinue
+open FSharp.Compiler.HotReload
 open FSharp.Compiler.HotReload.SequencePoints
 open FSharp.Compiler.HotReload.TrackedInputs
 open FSharp.Compiler.HotReloadBaseline
@@ -32,6 +33,8 @@ type HotReloadProjectGeneration =
         /// Sequence points of the running module, by MethodDef token.
         SequencePoints: Map<int, MethodSequencePoints>
         ImplementationFiles: CheckedAssemblyAfterOptimization
+        /// The closures of a project built with --test:HotReloadDeltas, ValueNone otherwise.
+        Closures: ClosureIdentity.ClosureOccurrences voption
         Output: ObservedOutput
     }
 

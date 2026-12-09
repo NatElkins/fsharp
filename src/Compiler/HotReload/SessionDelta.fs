@@ -8,6 +8,7 @@ open System.Reflection.Metadata
 open System.Reflection.PortableExecutable
 
 open FSharp.Compiler.AbstractIL.BinaryConstants
+open FSharp.Compiler.AbstractIL.EncMethodDebugInformation
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.AbstractIL.ILBinaryReader
 open FSharp.Compiler.HotReload.DeltaBuilder
@@ -131,6 +132,67 @@ let private methodTokenPairs (committed: HotReloadProjectGeneration) (fresh: Def
             | None -> ()
     ]
 
+/// Proves the compiler-generated classes of a fresh image (its definitions and portable PDB), given
+/// the closures of its compile. Returns the fresh TypeDef token of each class proved to be a class
+/// that the running module holds, to the running TypeDef token, or the reasons the edit needs a
+/// restart. A build without hot reload names proves no class, and its closure names carry source
+/// lines, so it refuses an edit that moves them. A build with --test:HotReloadDeltas names its
+/// closures by lambda occurrence. Its classes are proved by full name from the trees of the two
+/// generations, and each paired method keeps its resume points. Turning the flag on or off needs
+/// a restart.
+let private proveClosures
+    (committed: HotReloadProjectGeneration)
+    (freshClosures: ClosureIdentity.ClosureOccurrences voption)
+    (fresh: DefinitionTokens)
+    pairs
+    (pdb: byte[] option)
+    =
+    match tryMovedFamily committed.Baseline.Definitions fresh with
+    | Some family -> Error [ movedFamilyMessage family ]
+    | None ->
+        match committed.Closures, freshClosures with
+        | ValueNone, ValueNone -> Ok Map.empty
+        | ValueSome committedClosures, ValueSome freshClosures ->
+            let freshDebugInfos =
+                match pdb with
+                | Some pdb ->
+                    let infos = readEncMethodDebugInfoFromPortablePdb pdb
+
+                    pairs
+                    |> List.choose (fun (freshToken, token) -> infos.TryFind freshToken |> Option.map (fun info -> token, info))
+                    |> Map.ofList
+                | None -> Map.empty
+
+            let pairedTokens = pairs |> List.map snd |> Set.ofList
+
+            let methodNames =
+                committed.Baseline.Definitions.Methods
+                |> Seq.map (fun (KeyValue(key, token)) -> token, key.Name)
+                |> Map.ofSeq
+
+            let proof =
+                ClosureIdentity.compare committedClosures committed.Baseline.Definitions.Types freshClosures fresh.Types
+
+            let reasons =
+                [
+                    yield! proof.Refusals
+                    yield!
+                        ClosureIdentity.changedResumePoints
+                            (committed.Baseline.EncMethodDebugInfos
+                             |> Map.filter (fun token _ -> pairedTokens.Contains token))
+                            freshDebugInfos
+                            methodNames
+                ]
+
+            match List.distinct reasons with
+            | [] -> Ok proof.ProvenClosureClasses
+            | reasons -> Error reasons
+        | _ ->
+            Error
+                [
+                    "Turning --test:HotReloadDeltas on or off requires restarting the application."
+                ]
+
 type private LineAnalysis =
     {
         /// Running-module tokens of the methods the edit does not update but whose sequence points
@@ -204,7 +266,7 @@ let private methodBodies (delta: IlxDelta) =
 let private refuse diagnostics =
     Error(HotReloadError.UnsupportedEdit diagnostics)
 
-let private emitBodies (session: HotReloadSession) methods image pdb =
+let private emitBodies (session: HotReloadSession) methods provenClosureClasses image pdb =
     match methods with
     | [] -> Ok ValueNone
     | methods ->
@@ -214,7 +276,7 @@ let private emitBodies (session: HotReloadSession) methods image pdb =
                 UpdatedMethods = methods
                 Image = image
                 Pdb = pdb
-                ProvenClosureClasses = Map.empty
+                ProvenClosureClasses = provenClosureClasses
             }
 
         match emitMethodBodyDelta request with
@@ -225,7 +287,7 @@ let private emitBodies (session: HotReloadSession) methods image pdb =
             | [] -> Ok(ValueSome delta)
             | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
 
-let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+let private finish (session: HotReloadSession) fresh freshClosures (lines: LineAnalysis) (delta: IlxDelta voption) observed =
     let committed = session.Project.Committed
 
     match delta with
@@ -240,6 +302,7 @@ let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delt
                         Baseline = delta.NextBaseline
                         SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                         ImplementationFiles = fresh
+                        Closures = freshClosures
                         Output = observed
                     }
             }
@@ -253,6 +316,7 @@ let emit
     (g: TcGlobals)
     (session: HotReloadSession)
     (fresh: CheckedAssemblyAfterOptimization)
+    (freshClosures: ClosureIdentity.ClosureOccurrences voption)
     (image: byte[])
     (pdb: byte[] option)
     (observed: ObservedOutput)
@@ -288,12 +352,11 @@ let emit
                 ]
         | Ok updatedMethods ->
             let freshDefinitions = readImageDefinitions image
+            let pairs = methodTokenPairs committed freshDefinitions
 
-            match tryMovedFamily committed.Baseline.Definitions freshDefinitions with
-            | Some family -> refuse [ RudeEditDiagnostics.unsupported (movedFamilyMessage family) ]
-            | None ->
-                let pairs = methodTokenPairs committed freshDefinitions
-
+            match proveClosures committed freshClosures freshDefinitions pairs pdb with
+            | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
+            | Ok provenClosureClasses ->
                 let updatedTokens =
                     updatedMethods
                     |> List.choose committed.Baseline.Definitions.Methods.TryFind
@@ -313,5 +376,5 @@ let emit
                     ]
                     |> List.distinct
 
-                emitBodies session methods image pdb
-                |> Result.bind (fun delta -> finish session fresh lines delta observed)
+                emitBodies session methods provenClosureClasses image pdb
+                |> Result.bind (fun delta -> finish session fresh freshClosures lines delta observed)
