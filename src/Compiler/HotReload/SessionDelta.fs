@@ -283,8 +283,9 @@ type private LineAnalysis =
         /// Running-module tokens of the methods the edit does not update but whose sequence points
         /// changed. The delta recompiles them, so the debugger takes their new lines from its PDB.
         Recompile: int list
-        /// The fresh sequence points by running-module token, or None without a usable fresh PDB.
-        Fresh: Map<int, MethodSequencePoints> option
+        /// The sequence points of the fresh PDB by fresh MethodDef token, or None without a usable
+        /// fresh PDB or without sequence points of the running module to compare with.
+        FreshPoints: Map<int, MethodSequencePoints> option
     }
 
 /// Compares the sequence points of every method the edit does not update with the ones the
@@ -303,13 +304,22 @@ let private analyzeLines (committed: Map<int, MethodSequencePoints>) (freshPdb: 
 
         {
             Recompile = recompile |> List.distinct |> List.sort
-            Fresh =
-                pairs
-                |> List.choose (fun (freshToken, token) -> Map.tryFind freshToken freshPoints |> Option.map (fun points -> token, points))
-                |> Map.ofList
-                |> Some
+            FreshPoints = Some freshPoints
         }
-    | _ -> { Recompile = []; Fresh = None }
+    | _ -> { Recompile = []; FreshPoints = None }
+
+/// The sequence points of the running module once the host applies a delta, by running-module token.
+/// The PDB of the delta carries the fresh points of each method that it updates or adds, and every
+/// other method already has its fresh points. The next baseline gives each method its running
+/// token: a method that the delta adds takes a row after the running rows, so its row in the fresh
+/// image, and the rows of the methods after it there, are no running tokens.
+let private pointsAfterDelta (freshDefinitions: DefinitionTokens) (next: DefinitionTokens) (freshPoints: Map<int, MethodSequencePoints>) =
+    freshDefinitions.Methods
+    |> Seq.choose (fun (KeyValue(key, freshToken)) ->
+        match next.Methods.TryFind key, freshPoints.TryFind freshToken with
+        | Some token, Some points -> Some(token, points)
+        | _ -> None)
+    |> Map.ofSeq
 
 /// The method bodies a delta carries, read back from its MethodDef rows and body headers.
 let private methodBodies (delta: IlxDelta) =
@@ -373,7 +383,7 @@ let private emitBodies (session: HotReloadSession) methods (additions: Definitio
             | [] -> Ok(ValueSome delta)
             | missing -> refuse [ RudeEditDiagnostics.notSupportedByRuntime missing ]
 
-let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delta: IlxDelta voption) observed =
+let private finish (session: HotReloadSession) fresh freshDefinitions (lines: LineAnalysis) (delta: IlxDelta voption) observed =
     let committed = session.Project.Committed
 
     match delta with
@@ -386,7 +396,10 @@ let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delt
                 Pending =
                     {
                         Baseline = delta.NextBaseline
-                        SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
+                        SequencePoints =
+                            match lines.FreshPoints with
+                            | Some freshPoints -> pointsAfterDelta freshDefinitions delta.NextBaseline.Definitions freshPoints
+                            | None -> committed.SequencePoints
                         ImplementationFiles = fresh
                         Output = observed
                     }
@@ -551,7 +564,7 @@ let emit
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb
-                    |> Result.bind (fun delta -> finish session fresh lines delta observed)
+                    |> Result.bind (fun delta -> finish session fresh freshDefinitions lines delta observed)
             | _ ->
                 let refusedBy result =
                     match result with
