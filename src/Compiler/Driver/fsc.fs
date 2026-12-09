@@ -1148,7 +1148,9 @@ let private writeBinaryFromMemory (options: ILBinaryWriter.options) ilModule nor
                 FileSystem.DirectoryCreateShim directory |> ignore
 
             FileSystem.OpenFileForWriteShim(options.outfile, FileMode.Create, FileAccess.Write, FileShare.Read)
-        with _ ->
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException ->
             failwith ("Could not open file for writing (binary mode): " + options.outfile)
 
     do
@@ -1159,7 +1161,9 @@ let private writeBinaryFromMemory (options: ILBinaryWriter.options) ilModule nor
     | Some pdbfile, Some pdb ->
         try
             FileSystem.FileDeleteShim pdbfile
-        with _ ->
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException ->
             ()
 
         use stream =

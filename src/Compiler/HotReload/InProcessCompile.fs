@@ -100,12 +100,25 @@ let private unsupportedOutput (outputs: CheckedProjectOutputs) =
         else
             ValueNone
 
+/// The host owns cancellation and fatal errors. Neither can trigger a retry from disk.
+let private canRecover (error: exn) =
+    match error with
+    | :? OperationCanceledException
+    | :? OutOfMemoryException
+    | :? StackOverflowException
+    | :? AccessViolationException -> false
+    | _ -> true
+
 let private capturingLogger flatErrors =
     let diagnostics = ResizeArray<FSharpDiagnostic>()
 
     let logger =
         { new DiagnosticsLogger("HotReloadInProcessCompile") with
             member _.DiagnosticSink(diagnostic) =
+                // Driver phases can route an exception through errorRecoveryNoRange.
+                if not (canRecover diagnostic.Exception) then
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(diagnostic.Exception).Throw()
+
                 diagnostics.Add(FSharpDiagnostic.CreateFromException(diagnostic, true, flatErrors, None))
 
             member _.ErrorCount =
@@ -177,7 +190,7 @@ let compile (results: FSharpCheckProjectResults) (sourceFiles: string list) (out
                                     StopProcessingExiter()
                                 )
                             )
-                        with RecoverableException e ->
+                        with e when canRecover e ->
                             Result.Error e.Message
                     finally
                         removeCompilerGeneratedNameScope owner scope

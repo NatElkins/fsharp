@@ -634,6 +634,32 @@ let first, rest =
             | InProcessCompileResult.PartlyWritten _ -> ()
             | other -> failwithf "Expected a compile that changed the output, got %A" other)
 
+    [<Theory>]
+    [<InlineData(".dll", true)>]
+    [<InlineData(".pdb", false)>]
+    let ``An interrupted output write propagates to the in-process caller`` (extension: string, cancelled: bool) =
+        withProjectDir "fcs-hotreload-interrupted-write" (fun directory ->
+            let checker = createChecker ()
+            let fsPath = Path.Combine(directory, "Library.fs")
+            let dllPath = Path.Combine(directory, "Library.dll")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let results = check checker (projectOptions [ "--test:HotReloadDeltas" ] checker fsPath dllPath source)
+            let output = Path.ChangeExtension(dllPath, extension)
+            let interruption: exn = if cancelled then OperationCanceledException() else OutOfMemoryException()
+            let mutable interrupted = false
+
+            let interrupt path =
+                if path = output && not interrupted then
+                    interrupted <- true
+                    raise interruption
+
+            let observed =
+                Record.Exception(fun () ->
+                    withFileSystem (WatchedWrites(directory, interrupt, ignore)) (fun () -> compile results [ fsPath ] dllPath |> ignore))
+
+            Assert.Same(interruption, observed))
+
     [<Fact>]
     let ``An in-process compile returns the bytes that it wrote, also when another writer replaces the files`` () =
         withProjectDir "fcs-hotreload-inprocess-other-writer" (fun projectDir ->
