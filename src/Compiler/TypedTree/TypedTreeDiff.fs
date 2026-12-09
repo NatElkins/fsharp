@@ -901,6 +901,8 @@ type private BindingSnapshot =
         SignatureText: string
         ConstraintsText: string
         MetadataText: string
+        /// The names of the emitted parameters. A rename updates their Param rows in place.
+        ParameterNamesText: string
         /// The attributes that an update of the method's CustomAttribute rows can change.
         AttributesText: string
         BodyIdentity: string
@@ -990,15 +992,51 @@ let private tryGetMethodGenericArity (var: Val) =
         else
             Some(max 0 (valReprInfo.NumTypars - numEnclosingTypars))
 
-/// Captures emitted argument names and attributes, including return-value attributes.
-let private parameterMetadataIdentity denv (var: Val) =
-    let argumentIdentity (argument: ArgReprInfo) =
+/// The parameters that the method of a value emits, by argument group, each with the name that
+/// IlxGen.GenParams gives it: the name of the argument, or else the name of the value that the
+/// implementation binds it to. The `this` of an instance member is no parameter. An extension
+/// receiver is a real parameter of a static method.
+let private emittedParameters g (var: Val) (implementation: Expr voption) =
+    let rec boundGroups expr =
+        match stripDebugPoints expr with
+        | Expr.TyLambda(_, _, body, _, _)
+        | Expr.TyChoose(_, body, _) -> boundGroups body
+        | Expr.Lambda(_, _, _, bound, body, _, _) -> bound :: boundGroups body
+        | _ -> []
+
+    match var.ValReprInfo with
+    | None -> []
+    | Some(ValReprInfo(_, arguments, _)) ->
+        let bound =
+            implementation |> ValueOption.map boundGroups |> ValueOption.defaultValue []
+
+        let parameters =
+            arguments
+            |> List.mapi (fun index (group: ArgReprInfo list) ->
+                let boundNames =
+                    match List.tryItem index bound with
+                    | Some(vals: Val list) when vals.Length = group.Length -> vals |> List.map (fun var -> ValueSome var.LogicalName)
+                    | _ -> group |> List.map (fun _ -> ValueNone)
+
+                (group, boundNames)
+                ||> List.map2 (fun argument boundName ->
+                    match argument.Name with
+                    | Some name -> struct (argument, ValueSome name.idText)
+                    | None -> struct (argument, boundName)))
+
+        match parameters with
+        | _ :: rest when ValSpecIsCompiledAsInstance g var -> rest
+        | _ -> parameters
+
+/// Captures the attributes of the emitted parameters and of the return value, and which parameters
+/// have a name: a parameter without a name or flags has no Param row. The names themselves are in
+/// parameterNamesIdentity.
+let private parameterMetadataIdentity denv (var: Val) (parameters: struct (ArgReprInfo * string voption) list list) =
+    let argumentIdentity (argument: ArgReprInfo) (isNamed: bool) =
         identityNode
             "argument"
             [
-                argument.Name
-                |> Option.map (fun name -> identityNode "name" [ name.idText ])
-                |> Option.defaultValue "unnamed"
+                if isNamed then "named" else "unnamed"
                 argument.Attribs.AsList()
                 |> Seq.map (attribIdentity denv)
                 |> identityNode "attributes"
@@ -1006,21 +1044,27 @@ let private parameterMetadataIdentity denv (var: Val) =
 
     match var.ValReprInfo with
     | None -> "none"
-    | Some(ValReprInfo(_, arguments, result)) ->
-        // Extension receivers are real parameters of static methods and retain their metadata.
-        let emittedArguments =
-            match arguments with
-            | _ :: rest when ValSpecIsCompiledAsInstance denv.g var -> rest
-            | _ -> arguments
-
+    | Some(ValReprInfo(_, _, result)) ->
         identityNode
             "parameters"
             [
-                emittedArguments
-                |> Seq.map (Seq.map argumentIdentity >> identityNode "group")
+                parameters
+                |> Seq.map (
+                    Seq.map (fun struct (argument, name) -> argumentIdentity argument name.IsSome)
+                    >> identityNode "group"
+                )
                 |> identityNode "arguments"
-                argumentIdentity result
+                argumentIdentity result result.Name.IsSome
             ]
+
+/// The names of the emitted parameters.
+let private parameterNamesIdentity (parameters: struct (ArgReprInfo * string voption) list list) =
+    parameters
+    |> Seq.map (
+        Seq.map (fun struct (_, name) -> ValueOption.defaultValue "" name)
+        >> identityNode "group"
+    )
+    |> identityNode "parameter-names"
 
 /// True for an attribute that the compiler reads, so that an edit of it changes more than a
 /// CustomAttribute row: FSharp.Core attributes such as CompiledName, ReflectedDefinition or
@@ -1036,7 +1080,7 @@ let private isCompilerReadAttribute (Attrib(typeRef, _, _, _, _, _, _)) =
     || name = "System.Runtime.CompilerServices.MethodImplAttribute"
     || name = "System.Runtime.CompilerServices.SpecialNameAttribute"
 
-let private bindingMetadataIdentity denv (var: Val) (attributes: Attribs) =
+let private bindingMetadataIdentity denv (var: Val) (attributes: Attribs) parameters =
     let memberFlags =
         match var.MemberInfo with
         | None -> "none"
@@ -1070,24 +1114,9 @@ let private bindingMetadataIdentity denv (var: Val) (attributes: Attribs) =
             string var.IsCompiledAsTopLevel
             var.LiteralValue |> Option.map constDigest |> Option.defaultValue "none"
             attributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
-            parameterMetadataIdentity denv var
+            parameterMetadataIdentity denv var parameters
             typarMetadataIdentity denv methodTypars
         ]
-
-/// Gets the emitted receiver name when an extension method lacks a signature argument name.
-let private tryExtensionReceiverName (var: Val) expr =
-    match var.MemberInfo with
-    | Some memberInfo when var.IsExtensionMember && memberInfo.MemberFlags.IsInstance ->
-        // IlxGen.GenParams falls back to the implementation binder for unnamed signature arguments.
-        let rec receiverName expr =
-            match stripDebugPoints expr with
-            | Expr.TyLambda(_, _, body, _, _)
-            | Expr.TyChoose(_, body, _) -> receiverName body
-            | Expr.Lambda(_, _, _, receiver :: _, _, _, _) -> ValueSome receiver.LogicalName
-            | _ -> ValueNone
-
-        receiverName expr
-    | _ -> ValueNone
 
 /// The names that the primary constructor of each class binds, by the stamp of the class: the
 /// parameters of its lambdas, and the values in its body.
@@ -1215,6 +1244,11 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
         else
             [], var.Attribs
 
+    // A rename of a parameter updates its Param row in place. The parameters of a constructor can
+    // name the fields of its class, so their names stay part of its metadata.
+    let parameters = emittedParameters g var (ValueSome expr)
+    let parameterNames = parameterNamesIdentity parameters
+
     {
         Symbol =
             symbolId
@@ -1234,9 +1268,11 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
             identityNode
                 "binding-metadata"
                 [
-                    bindingMetadataIdentity denv var readAttributes
-                    tryExtensionReceiverName var expr |> ValueOption.defaultValue "none"
+                    bindingMetadataIdentity denv var readAttributes parameters
+                    if var.IsConstructor then
+                        parameterNames
                 ]
+        ParameterNamesText = if var.IsConstructor then "" else parameterNames
         BodyIdentity = bodyIdentity
         IsSynthesized = var.IsCompilerGenerated
         AttributesText = rowAttributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
@@ -1314,7 +1350,9 @@ and private snapshotTycon denv path (constructorValues: Set<string>) (tycon: Tyc
                     memberRef.CompiledName None
                     tyToString denv memberRef.Type
                     typarConstraintsDigest denv memberRef.Typars
-                    bindingMetadataIdentity denv memberRef.Deref memberRef.Attribs
+                    let parameters = emittedParameters denv.g memberRef.Deref ValueNone
+                    bindingMetadataIdentity denv memberRef.Deref memberRef.Attribs parameters
+                    parameterNamesIdentity parameters
                 ])
         |> Seq.sort
         |> identityNode "slots"
@@ -1532,6 +1570,7 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
     elif
         baseline.BodyIdentity = updated.BodyIdentity
         && baseline.AttributesText = updated.AttributesText
+        && baseline.ParameterNamesText = updated.ParameterNamesText
     then
         Choice1Of2 ValueNone
     elif baseline.IsOneTimeInitializer then
@@ -1542,8 +1581,9 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Message = "An initializer that already ran cannot be reapplied."
             }
     else
-        // An edit of the body or of the plain attributes of a method updates the method, and the
-        // emitter writes its attribute rows. Only accepted edits need hashes.
+        // An edit of the body, of the plain attributes or of the parameter names of a method updates
+        // the method, and the emitter writes its attribute and Param rows. Only accepted edits need
+        // hashes.
         let baselineHash = stableHash baseline.BodyIdentity
         let updatedHash = stableHash updated.BodyIdentity
         Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))
