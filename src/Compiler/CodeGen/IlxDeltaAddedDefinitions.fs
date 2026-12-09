@@ -112,11 +112,12 @@ let private embeddedTypeAttributes =
             "System.FlagsAttribute"
         ]
 
-/// A type that the compiler embeds in the module because the referenced framework lacks it, such as
-/// DynamicDependencyAttribute and its DynamicallyAccessedMemberTypes enum. TcGlobals names these types,
-/// and IlxGenSupport builds each as an internal top-level class: an attribute marked CompilerGenerated,
-/// or a sealed Flags enum. CreateILModule leaves a type out when the source declares one of that name.
-let private isEmbeddedFrameworkType (reader: MetadataReader) (handle: TypeDefinitionHandle) =
+/// Whether a type that TcGlobals names as embeddable has the shape of one that the compiler embeds in
+/// the module because the referenced framework lacks it, such as DynamicDependencyAttribute and its
+/// DynamicallyAccessedMemberTypes enum. IlxGenSupport builds each as an internal top-level class: an
+/// attribute marked CompilerGenerated, or a sealed Flags enum. CreateILModule leaves a type out when the
+/// source declares one of that name.
+let private hasEmbeddedFrameworkShape (reader: MetadataReader) (handle: TypeDefinitionHandle) =
     let typeDef = reader.GetTypeDefinition handle
 
     let attributes =
@@ -133,8 +134,7 @@ let private isEmbeddedFrameworkType (reader: MetadataReader) (handle: TypeDefini
     let marked name =
         List.contains (ValueSome name) attributes
 
-    TcGlobals.IsInEmbeddableKnownSet(typeDefinitionName reader handle)
-    && typeDef.GetDeclaringType().IsNil
+    typeDef.GetDeclaringType().IsNil
     && typeDef.Attributes &&& TypeAttributes.VisibilityMask = TypeAttributes.NotPublic
     && typeDef.GetGenericParameters().Count = 0
     && typeDef.GetNestedTypes().IsEmpty
@@ -417,20 +417,22 @@ type AddedDefinitions
                 refuse (AdditionRefusal.Unsupported(name, "the compiler-generated class"))
 
         // The framework types that the compiler embedded for this edit and the running module lacks.
-        // No source declares them, so no caller can.
+        // No source declares them, so no caller can. The name comes first, so the metadata of other
+        // types is never read.
         let declared = listed |> List.map fst |> set
 
         let embedded =
             [
                 for KeyValue(name, token) in freshDefinitions.Types do
-                    let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
-
                     if
-                        not (baseline.Definitions.Types.ContainsKey name)
+                        TcGlobals.IsInEmbeddableKnownSet name
+                        && not (baseline.Definitions.Types.ContainsKey name)
                         && not (declared.Contains name)
-                        && isEmbeddedFrameworkType fresh handle
                     then
-                        name, handle
+                        let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
+
+                        if hasEmbeddedFrameworkShape fresh handle then
+                            name, handle
             ]
 
         let rec withNested (handle: TypeDefinitionHandle) =
