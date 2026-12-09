@@ -6,8 +6,10 @@ open System
 open System.IO
 open System.Reflection
 open System.Reflection.Metadata
+open System.Threading
 open Xunit
 
+open FSharp.Compiler
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.CodeAnalysis.ProjectSnapshot
 open FSharp.Compiler.CompilerGeneratedNameMapState
@@ -15,6 +17,7 @@ open FSharp.Compiler.Diagnostics
 open FSharp.Compiler.DiagnosticsLogger
 open FSharp.Compiler.HotReload.InProcessCompile
 open FSharp.Compiler.IO
+open FSharp.Compiler.Symbols
 open FSharp.Test
 open FSharp.Test.Utilities
 
@@ -106,7 +109,8 @@ module InProcessCompileTests =
             with :? IOException | :? UnauthorizedAccessException ->
                 ()
 
-    /// Code that gives code generation closures, generated names, a state machine and an inline function.
+    /// Code that gives code generation closures, generated names, pattern values with stable names, a state
+    /// machine and an inline function.
     let private librarySource (offset: int) =
         $"""module Library
 
@@ -137,6 +141,13 @@ let sumAsync (values: int list) =
     }}
 
 let point = {{| X = {offset}; Y = 2 |}}
+
+let low, high = List.min [ 3; {offset} ], List.max [ 3; {offset} ]
+
+let first, rest =
+    match [ {offset}; 4 ] with
+    | head :: tail -> head, tail
+    | [] -> 0, []
 """
 
     /// fsc compiles with project rules, so an in-process compile needs a check with them too.
@@ -187,6 +198,55 @@ let point = {{| X = {offset}; Y = 2 |}}
 
     let private pathMapOf projectDir =
         $"--pathmap:{projectDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+
+    /// The values of the project that take stable names (Val.CompiledName), such as patternInput.
+    let private stableNamed (results: FSharpCheckProjectResults) =
+        let values = ResizeArray<TypedTree.Val>()
+
+        let folder =
+            { TypedTreeOps.ExprFolding.ExprFolder0 with
+                valBindingSiteIntercept =
+                    fun () (_, value) ->
+                        if
+                            value.IsCompiledAsTopLevel
+                            && not value.IsMember
+                            && (value.IsCompilerGenerated || not value.IsMemberOrModuleBinding)
+                        then
+                            values.Add value
+            }
+
+        for file in results.CompilationData.Value.ImplementationFiles do
+            TypedTreeOps.ExprFolding.FoldImplFile folder () file
+
+        List.ofSeq values
+
+    let private compiledNames (results: FSharpCheckProjectResults) values =
+        let state = results.CompilationData.Value.TcGlobals.CompilerGlobalState
+        values |> List.map (fun (value: TypedTree.Val) -> value.CompiledName state)
+
+    /// Runs action on a thread that does not take the calling flow, as a check of another caller runs, and waits
+    /// for it. A task could run inline on the waiting thread, in the flow of the compile.
+    let private onAnotherFlow (action: unit -> 'T) =
+        let result =
+            ref (Result.Error(InvalidOperationException "The action did not run.") : Result<'T, exn>)
+
+        let thread =
+            Thread(fun () ->
+                result.Value <-
+                    try
+                        Ok(action ())
+                    with e ->
+                        Result.Error e)
+
+        do
+            use _ = ExecutionContext.SuppressFlow()
+            thread.Start()
+
+        thread.Join()
+
+        match result.Value with
+        | Ok value -> value
+        | Result.Error e -> raise (AggregateException(e))
 
     let private signingKey name =
         Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "fsharp", "core", "signedtests", name)
@@ -355,7 +415,7 @@ let point = {{| X = {offset}; Y = 2 |}}
             assertSameBytes committed (readOutputs (outputs dllPath [])))
 
     [<Fact>]
-    let ``A hot reload compile in process leaves no generated-name map for later checks`` () =
+    let ``A hot reload compile in process leaves no generated-name map or closure names for later checks`` () =
         withProjectDir "fcs-hotreload-inprocess-names" (fun projectDir ->
             let fsPath = Path.Combine(projectDir, "Library.fs")
             let dllPath = Path.Combine(projectDir, "Library.dll")
@@ -372,7 +432,8 @@ let point = {{| X = {offset}; Y = 2 |}}
             let compilerGlobalState =
                 results.CompilationData.Value.TcGlobals.CompilerGlobalState.Value
 
-            Assert.True((tryGetCompilerGeneratedNameMap (compilerGlobalState :> obj)).IsNone))
+            Assert.True((tryGetCompilerGeneratedNameMap (compilerGlobalState :> obj)).IsNone)
+            Assert.True((ClosureNameAllocationState.tryGetClosureNameState (compilerGlobalState :> obj)).IsNone))
 
     [<Fact>]
     let ``An in-process compile that stops before code generation leaves the output to the build`` () =
@@ -603,6 +664,111 @@ let point = {{| X = {offset}; Y = 2 |}}
 
             for path in paths do
                 Assert.True(([| 1uy; 2uy; 3uy |] = File.ReadAllBytes path), $"{Path.GetFileName path} has the bytes of the other writer."))
+
+    [<Theory>]
+    [<InlineData("")>]
+    [<InlineData("--test:HotReloadDeltas")>]
+    let ``Another check of the project during an in-process compile changes neither the compile's names nor the check's`` (option: string) =
+        withProjectDir "fcs-hotreload-inprocess-background-check" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            let xmlPath = Path.Combine(projectDir, "Library.xml")
+            let checker = createChecker ()
+
+            let extraOptions =
+                [
+                    pathMapOf projectDir
+                    $"--doc:{xmlPath}"
+                    if option <> "" then
+                        option
+                ]
+
+            let recheck offset =
+                let source = librarySource offset
+                File.WriteAllText(fsPath, source)
+                let options = projectOptions extraOptions checker fsPath dllPath source
+
+                checker.NotifyFileChanged(fsPath, options)
+                |> Async.RunSynchronouslyImmediate
+
+                struct (options, check checker options)
+
+            // The check's names of its patternInput values come from counters that every check of the TcGlobals
+            // shares. The names of an earlier version of the file move them past the names that fsc gives.
+            let struct (_, earlier) = recheck 0
+            compiledNames earlier (stableNamed earlier) |> ignore
+            let struct (options, results) = recheck 1
+            compileProject checker options
+            let paths = outputs dllPath extraOptions
+            let expected = readOutputs paths
+            let values = stableNamed results
+            Assert.NotEmpty(values)
+            let checkNames = compiledNames results values
+            Assert.All(checkNames, fun name -> Assert.Contains("-", name))
+
+            // An editor checks the project again and asks for the compiled names of its symbols. The checker
+            // gives it the checked trees that the compile uses.
+            let checkWithSymbols () =
+                let other = check checker options
+
+                let rec names declaration =
+                    match declaration with
+                    | FSharpImplementationFileDeclaration.Entity(_, declarations) -> List.collect names declarations
+                    | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(value, _, _) -> [ value.CompiledName ]
+                    | FSharpImplementationFileDeclaration.InitAction _ -> []
+
+                let symbolNames =
+                    other.AssemblyContents.ImplementationFiles
+                    |> List.collect (_.Declarations >> List.collect names)
+
+                struct (other, symbolNames, compiledNames other values)
+
+            let mutable checkedDuringCompile = false
+
+            // The compile writes the XML doc before it optimizes and generates code, which name the values.
+            let checkDuringCompile (path: string) =
+                if String.Equals(path, xmlPath, StringComparison.Ordinal) then
+                    let struct (other, symbolNames, otherNames) = onAnotherFlow checkWithSymbols
+                    Assert.Same(results.CompilationData.Value.TcGlobals, other.CompilationData.Value.TcGlobals)
+                    Assert.Equal<string list>(checkNames, otherNames)
+
+                    for name in checkNames do
+                        Assert.Contains(name, symbolNames)
+
+                    checkedDuringCompile <- true
+
+            withFileSystem (WatchedWrites(projectDir, checkDuringCompile, ignore)) (fun () ->
+                written (compile results [ fsPath ] dllPath) |> ignore)
+
+            Assert.True(checkedDuringCompile)
+            assertSameBytes expected (readOutputs paths)
+            Assert.Equal<string list>(checkNames, compiledNames results values))
+
+    [<Fact>]
+    let ``An in-process compile after a hot reload compile with the same TcGlobals writes the fsc bytes`` () =
+        withProjectDir "fcs-hotreload-inprocess-closure-names" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let checker = createChecker ()
+            let pathMap = pathMapOf projectDir
+            let plain = projectOptions [ pathMap ] checker fsPath dllPath source
+
+            let hotReload =
+                projectOptions [ pathMap; "--test:HotReloadDeltas" ] checker fsPath dllPath source
+
+            compileProject checker plain
+            let paths = outputs dllPath []
+            let expected = readOutputs paths
+            let hotReloadResults = check checker hotReload
+            let plainResults = check checker plain
+            Assert.Same(hotReloadResults.CompilationData.Value.TcGlobals, plainResults.CompilationData.Value.TcGlobals)
+
+            written (compile hotReloadResults [ fsPath ] dllPath) |> ignore
+            let binary = written (compile plainResults [ fsPath ] dllPath)
+            assertSameBytes expected (readOutputs paths)
+            assertSameBytes expected (returned dllPath binary))
 
 /// Hot reload sessions that write each edit's output in process. The opt-in is a process-wide
 /// environment variable, so these tests share the collection of the other session tests.

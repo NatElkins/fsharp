@@ -9,6 +9,7 @@ open System.IO
 open System.Security.Cryptography
 
 open Internal.Utilities.Library
+open FSharp.Compiler
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.CompilerConfig
@@ -215,20 +216,22 @@ let compile (results: FSharpCheckProjectResults) (sourceFiles: string list) (out
                 Construct.NewCcuContents ILScopeRef.Local range0 data.ThisCcu.AssemblyName data.Signature
                 |> data.ThisCcu.CloneWithFinalizedContents
 
-            let compilerGlobalState = data.TcGlobals.CompilerGlobalState.Value
+            let owner = data.TcGlobals.CompilerGlobalState.Value :> obj
 
             let struct (before, compiled) =
                 withCheckedValues data (fun () ->
                     let before = files |> List.map outputContent
 
-                    // Code generation keeps its naming state in the TcGlobals of the check, which each compile of
-                    // the project shares. fsc creates them for each compile.
-                    compilerGlobalState.ResetCompilerGeneratedNameState()
-                    use _ = UseBuildPhase BuildPhase.CodeGen
-                    use _ = UseDiagnosticsLogger logger
+                    // The checks of these TcGlobals share its naming state, so the compile's flow takes fresh state,
+                    // as a compile in fsc does, while the checks keep theirs.
+                    let scope = installCompilerGeneratedNameScope owner
 
                     let compiled =
                         try
+                            use _ = scope.EnterCompileFlow()
+                            use _ = UseBuildPhase BuildPhase.CodeGen
+                            use _ = UseDiagnosticsLogger logger
+
                             try
                                 Ok(
                                     CompileFromCheckedProject(
@@ -247,8 +250,9 @@ let compile (results: FSharpCheckProjectResults) (sourceFiles: string list) (out
                             with RecoverableException e ->
                                 Result.Error e.Message
                         finally
-                            // A hot reload compile installs names that later checks with these TcGlobals must not take.
-                            clearCompilerGeneratedNameMap (compilerGlobalState :> obj)
+                            removeCompilerGeneratedNameScope owner scope
+                            // A hot reload compile installs closure names that a later compile must not take.
+                            ClosureNameAllocationState.removeClosureNameState owner
 
                     struct (before, compiled))
 

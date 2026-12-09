@@ -1,6 +1,9 @@
 module internal FSharp.Compiler.CompilerGeneratedNameMapState
 
+open System
+open System.Collections.Concurrent
 open System.Runtime.CompilerServices
+open System.Threading
 
 /// Minimal abstraction for compiler-generated name replay/state.
 /// Implementations can be hot-reload aware without coupling core compiler paths
@@ -19,6 +22,71 @@ type ICompilerGeneratedNameMap =
 
     /// Replaces the current replay state with a previously captured allocation-order snapshot.
     abstract LoadSnapshot: snapshot: seq<struct (string * string[])> -> unit
+
+/// The occurrence counters of a name generator, by basic name and file index.
+type NameCounters = ConcurrentDictionary<struct (string * int), int ref>
+
+/// The names of a stable name generator, by basic name and value stamp.
+type StableNames = ConcurrentDictionary<string * int64, Lazy<string>>
+
+/// The name state of one compile that runs in a process that checks with the same CompilerGlobalState.
+/// The compile's flow gets its own occurrence counters, stable names and map, so it gives the names that a
+/// fresh compile gives. Every other flow, such as a check that runs at the same time, keeps the shared state
+/// and the map that was installed before, so it neither changes the compile's names nor sees them.
+[<Sealed>]
+type CompilerGeneratedNameScope(sharedMap: ICompilerGeneratedNameMap option) =
+    let onCompileFlow = AsyncLocal<bool>()
+    let counters = ConditionalWeakTable<NameCounters, NameCounters>()
+    let stableNames = ConditionalWeakTable<StableNames, StableNames>()
+
+    [<VolatileField>]
+    let mutable sharedMap = sharedMap
+
+    [<VolatileField>]
+    let mutable compileMap = None
+
+    /// The map that the calling flow sees.
+    member _.Map = if onCompileFlow.Value then compileMap else sharedMap
+
+    member _.SetMap(map: ICompilerGeneratedNameMap option) =
+        if onCompileFlow.Value then
+            compileMap <- map
+        else
+            sharedMap <- map
+
+    /// The map that flows other than the compile's see.
+    member _.SharedMap = sharedMap
+
+    /// The counters that the calling flow uses in place of a generator's shared counters.
+    member _.Counters(shared: NameCounters) =
+        if onCompileFlow.Value then
+            counters.GetValue(shared, fun _ -> NameCounters(max Environment.ProcessorCount 1, 127))
+        else
+            shared
+
+    /// The stable names that the calling flow uses in place of a generator's shared names. Another caller can ask
+    /// for the name of one of the compile's values while it runs, so the compile keeps its names apart.
+    member _.StableNames(shared: StableNames) =
+        if onCompileFlow.Value then
+            stableNames.GetValue(shared, fun _ -> StableNames(max Environment.ProcessorCount 1, 127))
+        else
+            shared
+
+    /// Makes the calling flow, and the tasks it starts, the compile's flow until the result is disposed.
+    member _.EnterCompileFlow() =
+        onCompileFlow.Value <- true
+
+        { new IDisposable with
+            member _.Dispose() = onCompileFlow.Value <- false
+        }
+
+    // A name generator asks the scope for the map of the calling flow first. Code that takes the map
+    // directly gets the map of its flow through tryGetCompilerGeneratedNameMap.
+    interface ICompilerGeneratedNameMap with
+        member this.BeginSession() = this.Map.Value.BeginSession()
+        member this.GetOrAddName(basicName) = this.Map.Value.GetOrAddName basicName
+        member this.Snapshot = this.Map.Value.Snapshot
+        member this.LoadSnapshot(snapshot) = this.Map.Value.LoadSnapshot snapshot
 
 // Keep optional name-map state external to CompilerGlobalState so core signatures can remain stable.
 type private NameMapHolder() =
@@ -46,7 +114,10 @@ let private tryGetHolder (owner: obj) =
 
 let tryGetCompilerGeneratedNameMap (owner: obj) =
     match tryGetHolder owner with
-    | Some holder -> holder.TryGet()
+    | Some holder ->
+        match holder.TryGet() with
+        | Some(:? CompilerGeneratedNameScope as scope) -> scope.Map
+        | map -> map
     | None -> None
 
 /// A reader for the owner's name-map slot. The holder is resolved exactly once here
@@ -61,8 +132,28 @@ let getCompilerGeneratedNameMapAccessor (owner: obj) : unit -> ICompilerGenerate
     let holder = getOrCreateHolder owner
     fun () -> holder.TryGet()
 
-let setCompilerGeneratedNameMap (owner: obj) (map: ICompilerGeneratedNameMap) = (getOrCreateHolder owner).Set(Some map)
+/// Sets the owner's map, or the map of the calling flow while a scope is installed.
+let setCompilerGeneratedNameMapOpt (owner: obj) (map: ICompilerGeneratedNameMap option) =
+    let holder = getOrCreateHolder owner
 
-let setCompilerGeneratedNameMapOpt (owner: obj) (map: ICompilerGeneratedNameMap option) = (getOrCreateHolder owner).Set(map)
+    match holder.TryGet() with
+    | Some(:? CompilerGeneratedNameScope as scope) -> scope.SetMap map
+    | _ -> holder.Set(map)
 
-let clearCompilerGeneratedNameMap (owner: obj) = (getOrCreateHolder owner).Set(None)
+let setCompilerGeneratedNameMap (owner: obj) (map: ICompilerGeneratedNameMap) =
+    setCompilerGeneratedNameMapOpt owner (Some map)
+
+let clearCompilerGeneratedNameMap (owner: obj) =
+    setCompilerGeneratedNameMapOpt owner None
+
+/// Installs a name scope for one compile on the owner. The caller runs one compile at a time on the owner
+/// and removes the scope with removeCompilerGeneratedNameScope.
+let installCompilerGeneratedNameScope (owner: obj) =
+    let holder = getOrCreateHolder owner
+    let scope = CompilerGeneratedNameScope(holder.TryGet())
+    holder.Set(Some(scope :> ICompilerGeneratedNameMap))
+    scope
+
+/// Removes the scope, and gives the owner back the map that the other flows saw.
+let removeCompilerGeneratedNameScope (owner: obj) (scope: CompilerGeneratedNameScope) =
+    (getOrCreateHolder owner).Set(scope.SharedMap)

@@ -20,26 +20,29 @@ open FSharp.Compiler.Text
 /// policy to make all globally-allocated objects concurrency safe in case future versions of the compiler
 /// are used to host multiple concurrent instances of compilation.
 type NiceNameGenerator(getCompilerGeneratedNameMap: unit -> ICompilerGeneratedNameMap option) =
-    let basicNameCounts = ConcurrentDictionary<struct (string * int), int ref>(max Environment.ProcessorCount 1, 127)
+    let basicNameCounts = NameCounters(max Environment.ProcessorCount 1, 127)
     // Cache this as a delegate.
     let basicNameCountsAddDelegate = Func<struct (string * int), int ref>(fun _ -> ref 0)
 
-    let incrementBucket basicName (fileIndex: int) =
+    let incrementBucket (counts: NameCounters) basicName (fileIndex: int) =
         let key = struct (basicName, fileIndex)
-        let countCell = basicNameCounts.GetOrAdd(key, basicNameCountsAddDelegate)
+        let countCell = counts.GetOrAdd(key, basicNameCountsAddDelegate)
         Interlocked.Increment(countCell)
-
-    let increment basicName (m: range) = incrementBucket basicName m.FileIndex
 
     let mkName basicName (m: range) count =
         CompilerGeneratedNameSuffix basicName (string m.StartLine + (match (count - 1) with 0 -> "" | n -> "-" + string n))
 
+    // A compile that shares this generator with checks installs a scope, which gives its flow other counters.
+    let freshInScope (scope: CompilerGeneratedNameScope) basicName (m: range) scopeFileIndex =
+        match scope.Map with
+        | Some map -> map.GetOrAddName basicName
+        | None -> mkName basicName m (incrementBucket (scope.Counters basicNameCounts) basicName scopeFileIndex)
+
     member _.FreshCompilerGeneratedNameOfBasicName (basicName, m: range) =
         match getCompilerGeneratedNameMap() with
+        | None -> mkName basicName m (incrementBucket basicNameCounts basicName m.FileIndex)
+        | Some(:? CompilerGeneratedNameScope as scope) -> freshInScope scope basicName m m.FileIndex
         | Some map -> map.GetOrAddName basicName
-        | None ->
-            let count = increment basicName m
-            mkName basicName m count
 
     member this.FreshCompilerGeneratedName (name, m: range) =
         this.FreshCompilerGeneratedNameOfBasicName (GetBasicNameOfPossibleCompilerGeneratedName name, m)
@@ -55,10 +58,9 @@ type NiceNameGenerator(getCompilerGeneratedNameMap: unit -> ICompilerGeneratedNa
         // deterministic per-file bucketing from https://github.com/dotnet/fsharp/issues/19732
         // is untouched in normal compilation.
         match getCompilerGeneratedNameMap() with
+        | None -> mkName basicName m (incrementBucket basicNameCounts basicName scopeFileIndex)
+        | Some(:? CompilerGeneratedNameScope as scope) -> freshInScope scope basicName m scopeFileIndex
         | Some map -> map.GetOrAddName basicName
-        | None ->
-            let count = incrementBucket basicName scopeFileIndex
-            mkName basicName m count
 
     new () = NiceNameGenerator(fun () -> None)
 
@@ -75,13 +77,20 @@ type NiceNameGenerator(getCompilerGeneratedNameMap: unit -> ICompilerGeneratedNa
 /// It is made concurrency-safe since a global instance of the type is allocated in tast.fs.
 type StableNiceNameGenerator(getCompilerGeneratedNameMap: unit -> ICompilerGeneratedNameMap option) =
 
-    let niceNames = ConcurrentDictionary<string * int64, Lazy<string>>(max Environment.ProcessorCount 1, 127)
+    let niceNames = StableNames(max Environment.ProcessorCount 1, 127)
     let innerGenerator = NiceNameGenerator(getCompilerGeneratedNameMap)
 
     member x.GetUniqueCompilerGeneratedName (name, m: range, uniq) =
         let basicName = GetBasicNameOfPossibleCompilerGeneratedName name
         let key = basicName, uniq
-        niceNames.GetOrAddLazy(key, fun (basicName, _) -> innerGenerator.FreshCompilerGeneratedNameOfBasicName(basicName, m))
+
+        // A compile that shares this generator with checks installs a scope, which gives its flow other names.
+        let names =
+            match getCompilerGeneratedNameMap() with
+            | Some(:? CompilerGeneratedNameScope as scope) -> scope.StableNames niceNames
+            | _ -> niceNames
+
+        names.GetOrAddLazy(key, fun (basicName, _) -> innerGenerator.FreshCompilerGeneratedNameOfBasicName(basicName, m))
 
     new () = StableNiceNameGenerator(fun () -> None)
 

@@ -55,6 +55,9 @@ let tryGetClosureNameState (owner: obj) =
     | true, holder -> ValueSome holder
     | _ -> ValueNone
 
+/// Removes the names that installClosureNameState installed, so a later run of the owner names its closures afresh.
+let removeClosureNameState (owner: obj) = holders.Remove owner |> ignore
+
 /// Installs the assigned names for the owner's next code generation run.
 let installClosureNameState (owner: obj) (assignedNamesByStamp: Map<int64, string>) =
     let holder = ClosureNameStateHolder(assignedNamesByStamp)
