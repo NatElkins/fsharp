@@ -1,0 +1,49 @@
+// Copyright (c) Microsoft Corporation. All Rights Reserved.
+
+/// The parts of a compile under --test:HotReloadDeltas that differ from an ordinary compile.
+module internal FSharp.Compiler.HotReloadCompile
+
+open FSharp.Compiler.AbstractIL.IL
+open FSharp.Compiler.CompilerGeneratedNameMapState
+open FSharp.Compiler.HotReloadClosureNames
+open FSharp.Compiler.SynthesizedTypeMaps
+open FSharp.Compiler.TcGlobals
+open FSharp.Compiler.TypedTree
+
+/// The naming state of a hot reload compile, from code generation to output.
+[<NoEquality; NoComparison>]
+type HotReloadCodegen =
+    {
+        Members: NamedMember list
+        Names: ClosureNameAllocationState.ClosureNameStateHolder
+    }
+
+/// Installs the names that code generation gives generated types: occurrence names for the
+/// closures of named members, and names without source lines for every other generated type.
+let prepareCodegen (g: TcGlobals) (CheckedAssemblyAfterOptimization implFiles) =
+    let compilerGlobalState = g.CompilerGlobalState.Value :> obj
+
+    let members =
+        implFiles
+        |> List.collect (_.ImplFile >> LambdaOccurrences.collectMemberLambdaOccurrences g false)
+        |> namedMembers
+
+    setCompilerGeneratedNameMap compilerGlobalState (FSharpSynthesizedTypeMaps())
+
+    {
+        Members = members
+        Names = ClosureNameAllocationState.installClosureNameState compilerGlobalState (assignedClosureNames members)
+    }
+
+/// The EnC lambda maps of the closures that took occurrence names and the EnC state maps of the
+/// state machines, by method name, for the portable PDB.
+let methodDebugInfoRows (codegen: HotReloadCodegen) (ilModule: ILModuleDef) =
+    let isUniqueMethodName = uniqueMethodNames ilModule
+
+    let lambdaMaps =
+        emittedClosures codegen.Members (codegen.Names.EmittedNames()) isUniqueMethodName
+        |> lambdaMapRows
+
+    (lambdaMaps, stateMapRows (codegen.Names.StateMachines()) isUniqueMethodName)
+    ||> Map.fold (fun rows methodName stateMap ->
+        Map.add methodName [ yield! Map.tryFind methodName rows |> Option.defaultValue []; stateMap ] rows)

@@ -14,7 +14,9 @@ type LoweredStateMachine =
         thisVars: ValRef list *
         moveNext: (Val * Expr) *
         setStateMachine: (Val * Val * Expr) *
-        afterCode: (Val * Expr)
+        afterCode: (Val * Expr) *
+        /// The resume points have the state numbers 1 to resumePointCount.
+        resumePointCount: int
 
 type LoweredStateMachineResult =
     /// A state machine was recognised and was compilable

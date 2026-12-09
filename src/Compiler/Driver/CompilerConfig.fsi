@@ -439,6 +439,10 @@ type TcConfigBuilder =
 
         mutable parallelIlxGen: bool
 
+        /// Set by --test:HotReloadDeltas. The output carries the closure names and EnC debug
+        /// information that a hot reload session needs.
+        mutable hotReloadDeltas: bool
+
         mutable emitMetadataAssembly: MetadataAssemblyGeneration
 
         mutable preferredUiLang: string option
@@ -774,6 +778,8 @@ type TcConfig =
     member parallelParsing: bool
 
     member parallelIlxGen: bool
+
+    member hotReloadDeltas: bool
 
     member emitMetadataAssembly: MetadataAssemblyGeneration
 

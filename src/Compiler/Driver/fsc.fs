@@ -427,6 +427,26 @@ let getParallelReferenceResolutionFromEnvironment () =
                 Some ParallelReferenceResolution.Off
         | false, _ -> None)
 
+/// A hot reload compile needs portable debug information and unoptimized code, and must give the
+/// same names and metadata layout each time it compiles the same source.
+let private applyHotReloadOptions (tcConfigB: TcConfigBuilder) =
+    if tcConfigB.hotReloadDeltas then
+        if not tcConfigB.debuginfo then
+            errorR (Error(FSComp.SR.fscHotReloadRequiresDebugInfo (), rangeStartup))
+        elif tcConfigB.embeddedPDB then
+            errorR (Error(FSComp.SR.fscHotReloadRequiresPortableDebugInfo (), rangeStartup))
+
+        if tcConfigB.optSettings.LocalOptimizationsEnabled then
+            errorR (Error(FSComp.SR.fscHotReloadIncompatibleWithOptimization (), rangeStartup))
+
+        tcConfigB.deterministic <- true
+        tcConfigB.parallelIlxGen <- false
+
+        tcConfigB.optSettings <-
+            { tcConfigB.optSettings with
+                processingMode = Optimizer.OptimizationProcessingMode.Sequential
+            }
+
 /// First phase of compilation.
 ///   - Set up console encoding and code page settings
 ///   - Process command line, flags and collect filenames
@@ -520,6 +540,8 @@ let main1
     match getParallelReferenceResolutionFromEnvironment () with
     | Some parallelReferenceResolution -> tcConfigB.parallelReferenceResolution <- parallelReferenceResolution
     | None -> ()
+
+    applyHotReloadOptions tcConfigB
 
     if tcConfigB.utf8output && Console.OutputEncoding <> Encoding.UTF8 then
         let previousEncoding = Console.OutputEncoding
@@ -960,6 +982,12 @@ let main4
     ReportTime tcConfig "TAST -> IL"
     use _ = UseBuildPhase BuildPhase.IlxGen
 
+    let hotReloadCodegen =
+        if tcConfig.hotReloadDeltas then
+            ValueSome(HotReloadCompile.prepareCodegen tcGlobals optimizedImpls)
+        else
+            ValueNone
+
     // traitCtxtNone: post-typecheck codegen — SRTP constraints already resolved, no TcEnv available (audited for RFC FS-1043)
     let ilxGenerator =
         CreateIlxAssemblyGenerator(
@@ -1032,6 +1060,7 @@ let main4
         outfile,
         pdbfile,
         ilxMainModule,
+        hotReloadCodegen,
         signingInfo,
         exiter,
         ilSourceDocs,
@@ -1050,6 +1079,7 @@ let main5
           outfile,
           pdbfile,
           ilxMainModule,
+          hotReloadCodegen,
           signingInfo,
           exiter: Exiter,
           ilSourceDocs,
@@ -1076,6 +1106,7 @@ let main5
         tcGlobals,
         diagnosticsLogger,
         ilxMainModule,
+        hotReloadCodegen,
         outfile,
         pdbfile,
         signingInfo,
@@ -1094,6 +1125,7 @@ let main6
           tcGlobals: TcGlobals,
           diagnosticsLogger: DiagnosticsLogger,
           ilxMainModule,
+          hotReloadCodegen,
           outfile,
           pdbfile,
           signingInfo,
@@ -1193,7 +1225,10 @@ let main6
                             referenceAssemblySignatureHash = None
                             pathMap = tcConfig.pathMap
                             moduleCustomDebugInfoRows = []
-                            methodCustomDebugInfoRows = Map.empty
+                            methodCustomDebugInfoRows =
+                                match hotReloadCodegen with
+                                | ValueSome codegen -> HotReloadCompile.methodDebugInfoRows codegen ilxMainModule
+                                | ValueNone -> Map.empty
                         },
                         ilxMainModule,
                         normalizeAssemblyRefs
