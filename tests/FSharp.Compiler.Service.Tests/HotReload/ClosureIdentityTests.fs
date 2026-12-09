@@ -523,3 +523,52 @@ let releaseSecond () = second.SetResult 1000
         invoke running.Assembly "release" |> ignore
         Assert.True(suspended.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
         Assert.Equal(105, suspended.Result)
+
+    let private orderedAwaits (first: string) (second: string) (separator: string) =
+        $"""
+module Sample
+
+open System.Threading.Tasks
+
+let seen = System.Collections.Generic.List<string>()
+let first = TaskCompletionSource<int>()
+let second = TaskCompletionSource<int>()
+
+let compute () =
+    task {{
+{first}
+{second}
+        return System.String.Join("{separator}", seen)
+    }}
+
+let releaseFirst () = first.SetResult 1
+let releaseSecond () = second.SetResult 2
+"""
+
+    let private awaitFirst = "        let! a = first.Task\n        seen.Add $\"a{a}\""
+    let private awaitSecond = "        let! b = second.Task\n        seen.Add $\"b{b}\""
+
+    /// A task numbers its resume points in the order of its awaits. If two awaits of one type
+    /// traded places, a run suspended at the first would resume into the continuation of the
+    /// other, with no change to the fields of the state machine to catch it.
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``A task suspended at one of two awaits keeps its code when they trade places, and a result edit applies``
+        (hotReloadDeltas: bool)
+        =
+        requireRuntimeUpdates ()
+        use running = startWith hotReloadDeltas (orderedAwaits awaitFirst awaitSecond ",")
+        let suspended = invoke running.Assembly "compute" :?> Task<string>
+
+        match edit running (orderedAwaits awaitSecond awaitFirst ",") with
+        | Restart messages -> Assert.Contains(messages, fun message -> message.Contains("state machine", StringComparison.Ordinal))
+        | Applied -> failwith "Expected a restart."
+
+        edit running (orderedAwaits awaitFirst awaitSecond "+") |> expectApplied
+
+        invoke running.Assembly "releaseFirst" |> ignore
+        Assert.False(suspended.Wait(TimeSpan.FromMilliseconds 500.0), "The task finished without its second await.")
+        invoke running.Assembly "releaseSecond" |> ignore
+        Assert.True(suspended.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
+        Assert.Equal("a1+b2", suspended.Result)

@@ -24,6 +24,8 @@ module internal RudeEditDiagnostics =
         | RudeEditKind.TypeLayoutChange -> $"Changing the representation of '{name}' requires a rebuild."
         | RudeEditKind.DeclarationAdded -> $"Adding a new declaration '{name}' requires a rebuild. {fallback}"
         | RudeEditKind.DeclarationRemoved -> $"Removing the declaration '{name}' requires a rebuild."
+        | RudeEditKind.StateMachineShapeChange ->
+            $"Adding, removing or reordering the awaits and other steps of the state machine in '{name}' requires a rebuild: a suspended run would resume at another step. {fallback}"
         | RudeEditKind.Unsupported -> fallback
 
     // FSHRDL identifiers belong to the F# host contract.
@@ -34,6 +36,7 @@ module internal RudeEditDiagnostics =
         | RudeEditKind.TypeLayoutChange -> "FSHRDL003"
         | RudeEditKind.DeclarationAdded -> "FSHRDL004"
         | RudeEditKind.DeclarationRemoved -> "FSHRDL005"
+        | RudeEditKind.StateMachineShapeChange -> "FSHRDL013"
         | RudeEditKind.Unsupported -> "FSHRDL099"
 
     let private error id message symbolName =

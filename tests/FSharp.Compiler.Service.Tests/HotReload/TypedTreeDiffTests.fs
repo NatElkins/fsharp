@@ -932,6 +932,43 @@ module Library =
         Assert.Empty(result.SemanticEdits)
         Assert.Empty(result.RudeEdits)
 
+    /// A task numbers its resume points in the order of its awaits, and a suspended run resumes at
+    /// its number. Steps keep their places, and an edited operand must not be another step's.
+    [<Theory>]
+    [<InlineData("let! first = Task.FromResult 1|let! second = Task.FromResult 2|return first - second", true)>]
+    [<InlineData("let! second = Task.FromResult 1|let! first = Task.FromResult 2|return first - second", true)>]
+    [<InlineData("let! second = Task.FromResult 2|let! first = Task.FromResult 1|let! third = Task.FromResult 3|return first - second", true)>]
+    [<InlineData("let! second = Task.FromResult 2|return second", true)>]
+    [<InlineData("let! second = Task.FromResult 2|let! first = Task.FromResult 1|return second * first", false)>]
+    [<InlineData("let! second = Task.FromResult 20|let! first = Task.FromResult 1|return first - second", false)>]
+    [<InlineData("let! first = Task.FromResult 2|let! second = Task.FromResult 1|return second - first", false)>]
+    member _.``the awaits of a task keep their places`` (updatedSteps: string, isShapeChange: bool) =
+        use harness = new DiffTestHarness()
+
+        let tasks (steps: string) =
+            Sources.moduleHeader
+            + "open System.Threading.Tasks\n"
+            + "let runTask () =\n"
+            + "    task {\n        "
+            + steps.Replace("|", "\n        ")
+            + "\n    }\n"
+
+        harness.Rewrite(tasks "let! second = Task.FromResult 2|let! first = Task.FromResult 1|return first - second")
+        let baseline = harness.Compile()
+        harness.Rewrite(tasks updatedSteps)
+        let updated = harness.Compile()
+
+        let result = harness.Diff baseline updated
+
+        if isShapeChange then
+            Assert.Empty(result.SemanticEdits)
+            let rudeEdit = Assert.Single(result.RudeEdits)
+            Assert.Equal(RudeEditKind.StateMachineShapeChange, rudeEdit.Kind)
+        else
+            Assert.Empty(result.RudeEdits)
+            let edit = Assert.Single(result.SemanticEdits)
+            Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
+
 type LambdaOccurrenceTests() =
 
     static let occurrencesOf (memberName: string) withBodies (tcGlobals, implFile) =

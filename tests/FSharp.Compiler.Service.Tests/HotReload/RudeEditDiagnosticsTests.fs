@@ -25,6 +25,7 @@ module RudeEditDiagnosticsTests =
                 RudeEditKind.TypeLayoutChange, "FSHRDL003", "Changing the representation"
                 RudeEditKind.DeclarationAdded, "FSHRDL004", "Adding a new declaration"
                 RudeEditKind.DeclarationRemoved, "FSHRDL005", "Removing the declaration"
+                RudeEditKind.StateMachineShapeChange, "FSHRDL013", "steps of the state machine"
                 RudeEditKind.Unsupported, "FSHRDL099", "the classifier's detail"
             ]
 

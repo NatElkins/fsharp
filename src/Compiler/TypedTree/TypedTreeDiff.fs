@@ -86,6 +86,7 @@ type RudeEditKind =
     | TypeLayoutChange
     | DeclarationAdded
     | DeclarationRemoved
+    | StateMachineShapeChange
     | Unsupported
 
 /// Describes an accepted edit and its diagnostic snapshot hashes.
@@ -900,6 +901,101 @@ let private typarMetadataIdentity denv (typars: Typar list) =
             ])
     |> identityNode "type-parameters"
 
+/// True when the type, past abbreviations such as TaskCode, is ResumableCode. Compiled names
+/// compare across the two compilations, whose entity references differ.
+let private isResumableCodeTy g ty =
+    match tryTcrefOfAppTy g ty with
+    | ValueSome tcref ->
+        (compiledTyconName tcref).Equals("Microsoft.FSharp.Core.CompilerServices.ResumableCode`2", StringComparison.Ordinal)
+    | ValueNone -> false
+
+let rec private returnsResumableCode g ty =
+    if isFunTy g ty then
+        returnsResumableCode g (rangeOfFunTy g ty)
+    else
+        isResumableCodeTy g ty
+
+/// A builder call that makes resumable code, such as the Bind of a let! in a task. The state
+/// machine lowering numbers resume points in the order of these calls, and a suspended run
+/// resumes at the number that it stored.
+[<Struct>]
+type private ResumableStep =
+    {
+        /// The member and its type arguments.
+        Call: string
+        /// The call with its operands: every argument except continuations and resumable code,
+        /// which are steps of their own. The operand of an await tells which await it is.
+        Identity: string
+    }
+
+let private resumableSteps g denv (expr: Expr) =
+    let steps = ResizeArray<ResumableStep>()
+
+    let add call (args: Expr list) =
+        // A tupled argument group holds the operand and the continuation side by side.
+        let rec operands (arg: Expr) =
+            match stripDebugPoints arg with
+            | Expr.Op(TOp.Tuple _, _, elements, _) -> List.collect operands elements
+            | _ when returnsResumableCode g (tyOfExpr g arg) -> []
+            | _ -> [ exprIdentity denv arg ]
+
+        let operands = List.collect operands args
+
+        steps.Add
+            {
+                Call = call
+                Identity = identityNode "step" (call :: operands)
+            }
+
+    let folder =
+        { ExprFolder0 with
+            exprIntercept =
+                fun _ noIntercept () expr ->
+                    match expr with
+                    | Expr.App(functionExpr, _, typeArgs, args, _) ->
+                        match stripDebugPoints functionExpr with
+                        | Expr.Val(vref, _, _) when returnsResumableCode g vref.TauType ->
+                            let types = typeArgs |> Seq.map (tyToString denv) |> identityNode "types"
+                            add (identityNode "call" [ vref.LogicalName; types ]) args
+                        | _ -> ()
+                    | Expr.Op(TOp.TraitCall traitInfo, _, args, _) when
+                        traitInfo.CompiledReturnType |> Option.exists (returnsResumableCode g)
+                        ->
+                        add (traitIdentity denv traitInfo) args
+                    | _ -> ()
+
+                    noIntercept () expr
+        }
+
+    FoldExpr folder () expr
+    steps.ToArray()
+
+/// Why a suspended run of the updated body could resume at another step, if it could: the calls
+/// must stay in place, and a step whose operands change must not take those of another step.
+let private resumableStepsChange (baseline: ResumableStep[]) (updated: ResumableStep[]) =
+    if baseline.Length <> updated.Length then
+        ValueSome $"Its resumable code has {updated.Length} steps instead of {baseline.Length}."
+    elif Array.exists2 (fun (b: ResumableStep) (u: ResumableStep) -> b.Call <> u.Call) baseline updated then
+        ValueSome "The calls of its resumable code changed order or kind."
+    else
+        let changed =
+            [
+                for i in 0 .. baseline.Length - 1 do
+                    if baseline[i].Identity <> updated[i].Identity then
+                        i
+            ]
+
+        // The identities that changed steps gave up. A changed step that takes one took another step's place.
+        let vacated =
+            HashSet<string>(changed |> Seq.map (fun i -> baseline[i].Identity), StringComparer.Ordinal)
+
+        let moved = changed |> List.exists (fun i -> vacated.Contains updated[i].Identity)
+
+        if moved then
+            ValueSome "Steps of its resumable code changed places."
+        else
+            ValueNone
+
 type private BindingSnapshot =
     {
         Symbol: SymbolId
@@ -908,6 +1004,8 @@ type private BindingSnapshot =
         ConstraintsText: string
         MetadataText: string
         BodyIdentity: string
+        /// Read only when the body changes.
+        ResumableSteps: Lazy<ResumableStep[]>
         IsSynthesized: bool
         IsOneTimeInitializer: bool
         ContainingEntity: string voption
@@ -1167,6 +1265,7 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
                     tryExtensionReceiverName var expr |> ValueOption.defaultValue "none"
                 ]
         BodyIdentity = bodyIdentity
+        ResumableSteps = lazy resumableSteps g denv expr
         IsSynthesized = var.IsCompilerGenerated
         IsOneTimeInitializer = IsCompiledAsStaticProperty g var || var.IsClassConstructor
         ContainingEntity = containingEntity
@@ -1423,10 +1522,19 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Message = "An initializer that already ran cannot be reapplied."
             }
     else
-        // Exact identities detect body changes. Only accepted body edits need hashes.
-        let baselineHash = stableHash baseline.BodyIdentity
-        let updatedHash = stableHash updated.BodyIdentity
-        Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))
+        match resumableStepsChange baseline.ResumableSteps.Value updated.ResumableSteps.Value with
+        | ValueSome reason ->
+            Choice2Of2
+                {
+                    Symbol = Some baseline.Symbol
+                    Kind = RudeEditKind.StateMachineShapeChange
+                    Message = reason
+                }
+        | ValueNone ->
+            // Exact identities detect body changes. Only accepted body edits need hashes.
+            let baselineHash = stableHash baseline.BodyIdentity
+            let updatedHash = stableHash updated.BodyIdentity
+            Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))
 
 /// Pairs one matched declaration with the remaining overload candidates.
 [<Struct>]
