@@ -25,6 +25,8 @@ type private DiffTestHarness(?otherOptions: string array) =
         dir
 
     let filePath = Path.Combine(projectDir, "Library.fs")
+    let signaturePath = Path.Combine(projectDir, "Library.fsi")
+    let mutable hasSignature = false
     let dllPath = Path.Combine(projectDir, "Test.dll")
     let projPath = Path.Combine(projectDir, "Test.fsproj")
 
@@ -65,11 +67,25 @@ type private DiffTestHarness(?otherOptions: string array) =
         File.WriteAllText(filePath, source)
         Range.setTestSource filePath source
 
+    /// Writes a signature file that the next compiles check the source against.
+    member _.RewriteSignature(signature: string) =
+        File.WriteAllText(signaturePath, signature)
+        Range.setTestSource signaturePath signature
+        hasSignature <- true
+
     member _.Compile() =
         checker.InvalidateAll()
 
+        let options =
+            if hasSignature then
+                { projectOptions with
+                    SourceFiles = [| signaturePath; filePath |]
+                }
+            else
+                projectOptions
+
         let projectResults =
-            checker.ParseAndCheckProject(projectOptions)
+            checker.ParseAndCheckProject(options)
             |> Async.RunSynchronouslyImmediate
 
         if projectResults.Diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error) then
@@ -130,6 +146,10 @@ type private DiffTestHarness(?otherOptions: string array) =
 
 module private Sources =
     let moduleHeader = "module Library\n"
+
+    /// Opens the namespaces of the parameter attributes.
+    let parameterHeader =
+        "module Library\nopen System.ComponentModel\nopen System.Runtime.InteropServices\n"
 
     let functionReturning value =
         $"{moduleHeader}let value () = {value}\n"
@@ -887,18 +907,80 @@ module Library =
 
     [<Theory>]
     [<InlineData("member _.M([<System.ParamArray>] xs: int[]) = xs.Length", "member _.M(xs: int[]) = xs.Length")>]
-    [<InlineData("member _.M(x: int) = x", "member _.M(y: int) = y")>]
+    [<InlineData("member _.M(x: int, y: string) = x", "member _.M(y: string, x: int) = x")>]
+    [<InlineData("member _.M(x: int) = x", "member _.M(x: string) = 1")>]
+    [<InlineData("member _.M([<Optional; DefaultParameterValue(1)>] x: int) = x", "member _.M([<Optional; DefaultParameterValue(2)>] x: int) = x")>]
+    [<InlineData("member _.M([<Optional; DefaultParameterValue(1)>] x: int) = x", "member _.M(x: int) = x")>]
+    [<InlineData("member _.M(x: byref<int>) = x <- 1", "member _.M([<Out>] x: byref<int>) = x <- 1")>]
+    [<InlineData("member _.M(x: inref<int>) = x", "member _.M(x: byref<int>) = x")>]
+    [<InlineData("member _.M([<Description(\"a\")>] x: int) = x", "member _.M([<Description(\"b\")>] x: int) = x")>]
+    [<InlineData("member _.M(x: int) = x", "member _.M([<Description(\"b\")>] x: int) = x")>]
+    [<InlineData("member _.M(x: int) : int = x", "member _.M(x: int) : [<return: Description(\"b\")>] int = x")>]
     member _.``parameter metadata change fails closed`` (before: string, after: string) =
         use harness = new DiffTestHarness()
-        harness.Rewrite(Sources.moduleHeader + "type C() = " + before)
+        harness.Rewrite(Sources.parameterHeader + "type C() = " + before)
         let baseline = harness.Compile()
-        harness.Rewrite(Sources.moduleHeader + "type C() = " + after)
+        harness.Rewrite(Sources.parameterHeader + "type C() = " + after)
         let updated = harness.Compile()
 
         let result = harness.Diff baseline updated
 
         Assert.Empty(result.SemanticEdits)
         Assert.Contains(result.RudeEdits, fun edit -> edit.Kind = RudeEditKind.SignatureChange)
+
+    /// The emitter updates the Param rows of a renamed parameter in place. A swap of two parameters
+    /// of the same type is a rename of both. The runtime needs UpdateParameters.
+    [<Theory>]
+    [<InlineData("type C() = member _.M(x: int) = x", "type C() = member _.M(y: int) = y", "M")>]
+    [<InlineData("type C() = member _.M(a: int, b: int) = a - b", "type C() = member _.M(b: int, a: int) = b - a", "M")>]
+    [<InlineData("type C() = member _.M([<Optional; DefaultParameterValue(1)>] x: int) = x", "type C() = member _.M([<Optional; DefaultParameterValue(1)>] y: int) = y", "M")>]
+    [<InlineData("type C() = member _.M([<Description(\"a\")>] x: int) = x", "type C() = member _.M([<Description(\"a\")>] y: int) = y", "M")>]
+    [<InlineData("type C() =\n    let mutable v = 0\n    member _.P with set x = v <- x", "type C() =\n    let mutable v = 0\n    member _.P with set value = v <- value", "set_P")>]
+    [<InlineData("type C() =\n    abstract M: int -> int\n    default _.M(x: int) = x", "type C() =\n    abstract M: int -> int\n    default _.M(y: int) = y", "M")>]
+    [<InlineData("let compute (x: int) = x + 1", "let compute (renamed: int) = renamed + 1", "compute")>]
+    [<InlineData("let compute (x: int) = 42", "let compute (value: int) = 42", "compute")>]
+    [<InlineData("let f (a: int) (b: int) = a - b", "let f (b: int) (a: int) = b - a", "f")>]
+    member _.``parameter rename updates the method`` (before: string, after: string, expectedMethod: string) =
+        use harness = new DiffTestHarness()
+        harness.Rewrite(Sources.parameterHeader + before)
+        let baseline = harness.Compile()
+        harness.Rewrite(Sources.parameterHeader + after)
+        let updated = harness.Compile()
+
+        let result = harness.Diff baseline updated
+
+        Assert.Empty(result.RudeEdits)
+        let edit = Assert.Single(result.SemanticEdits)
+        Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
+        Assert.Equal(expectedMethod, edit.Symbol.LogicalName)
+
+    /// A signature file names a parameter that the implementation leaves unnamed, so a rename there
+    /// changes no body. The method still updates for its Param row.
+    [<Fact>]
+    member _.``parameter rename in a signature file updates the method with an unchanged body`` () =
+        use harness = new DiffTestHarness()
+        harness.Rewrite("module Library\nlet compute (_: int) = 42\n")
+        harness.RewriteSignature("module Library\nval compute: x: int -> int\n")
+        let baseline = harness.Compile()
+        harness.RewriteSignature("module Library\nval compute: value: int -> int\n")
+        let updated = harness.Compile()
+
+        let result = harness.Diff baseline updated
+
+        Assert.Empty(result.RudeEdits)
+        let edit = Assert.Single(result.SemanticEdits)
+        Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
+        Assert.Equal("compute", edit.Symbol.LogicalName)
+        Assert.Equal(edit.BaselineHash, edit.UpdatedHash)
+
+        // A name in the implementation wins over the one in the signature, so a rename in the
+        // signature alone changes no Param row.
+        harness.Rewrite("module Library\nlet compute (n: int) = 42\n")
+        let named = harness.Compile()
+        harness.RewriteSignature("module Library\nval compute: x: int -> int\n")
+        let unchanged = harness.Diff named (harness.Compile())
+        Assert.Empty(unchanged.SemanticEdits)
+        Assert.Empty(unchanged.RudeEdits)
 
     [<Theory>]
     [<InlineData("type R = { [<field: System.Obsolete(\"before\")>] X: int }", "type R = { [<field: System.Obsolete(\"after\")>] X: int }")>]
@@ -931,7 +1013,7 @@ module Library =
 
 
     [<Fact>]
-    member _.``extension receiver rename requires a restart`` () =
+    member _.``extension receiver rename updates the method`` () =
         use harness = new DiffTestHarness()
         let source = "module Library\ntype C() = class end\nmodule Extensions =\n    type C with\n        member this.M(x: int) = x\n"
         harness.Rewrite(source)
@@ -941,20 +1023,30 @@ module Library =
 
         let result = harness.Diff baseline updated
 
-        Assert.Empty(result.SemanticEdits)
-        Assert.Contains(result.RudeEdits, fun edit -> edit.Kind = RudeEditKind.SignatureChange)
+        // The receiver is the first parameter of a static method.
+        Assert.Empty(result.RudeEdits)
+        let edit = Assert.Single(result.SemanticEdits)
+        Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
+        Assert.Equal("M", edit.Symbol.LogicalName)
 
     [<Fact>]
     member _.``constructor parameter rename requires a restart`` () =
         use harness = new DiffTestHarness()
-        harness.Rewrite(Sources.moduleHeader + "type C(before: int) = member _.Value = before")
-        let baseline = harness.Compile()
-        harness.Rewrite(Sources.moduleHeader + "type C(after: int) = member _.Value = after")
-        let updated = harness.Compile()
 
-        let result = harness.Diff baseline updated
+        for before, after in
+            [
+                "type C(before: int) = member _.Value = before", "type C(after: int) = member _.Value = after"
+                "type C(before: int) = member _.Value = 1", "type C(after: int) = member _.Value = 1"
+                "type C() =\n    new(before: int) = C()\n    member _.Value = 1", "type C() =\n    new(after: int) = C()\n    member _.Value = 1"
+            ] do
+            harness.Rewrite(Sources.moduleHeader + before)
+            let baseline = harness.Compile()
+            harness.Rewrite(Sources.moduleHeader + after)
+            let updated = harness.Compile()
 
-        Assert.Contains(result.RudeEdits, fun edit -> edit.Kind = RudeEditKind.SignatureChange)
+            let result = harness.Diff baseline updated
+
+            Assert.Contains(result.RudeEdits, fun edit -> edit.Kind = RudeEditKind.SignatureChange)
 
     [<Theory>]
     [<InlineData("type I<'T> = interface end", "type I<'U> = interface end", "TypeLayoutChange")>]
