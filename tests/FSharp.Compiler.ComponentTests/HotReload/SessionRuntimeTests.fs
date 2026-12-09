@@ -468,3 +468,54 @@ let ``An edit that changes only a parameter default is refused, and a retry that
     let factor = scale.GetParameters() |> Array.exactlyOne
     Assert.Equal(box 2, factor.DefaultValue)
 #endif
+
+#if NETCOREAPP
+// The property line stays empty in the baseline, so no existing method moves. The property comes
+// first, so the rows of the fresh image differ from the running rows.
+let private pointsSource (secondary: int option) (keep: int) =
+    let property =
+        secondary
+        |> Option.map (fun value -> $"    member _.Secondary = {value}")
+        |> Option.defaultValue ""
+
+    $"\nmodule Sample.Points\n\ntype SampleType() =\n{property}\n    member _.Keep() = {keep}\n"
+
+/// The commit keeps the sequence points of an added getter at its running token, so an idle
+/// rebuild emits nothing and an edit of another method leaves the getter alone.
+[<FactForNETCOREAPP>]
+let ``An added getter updates only when an edit changes it`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedPoints", pointsSource None 1)
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let sampleType = assembly.GetType("Sample.Points+SampleType")
+    let sample = Activator.CreateInstance sampleType
+    let keep = sampleType.GetMethod("Keep")
+
+    let applyAndCommit source =
+        let delta = project.Edit(session, source) |> expectDelta
+        apply assembly delta
+        session.Commit()
+        delta.UpdatedMethods
+
+    let expectNoChanges source =
+        match project.Edit(session, source) with
+        | Result.Error FSharpHotReloadError.NoChanges -> ()
+        | other -> failwithf "Expected no changes, got %A" other
+
+    let added = applyAndCommit (pointsSource (Some 42) 1)
+    let getter = sampleType.GetProperty("Secondary").GetMethod
+    Assert.Equal<int list>([ getter.MetadataToken ], added)
+    Assert.Equal(42, getter.Invoke(sample, [||]) :?> int)
+
+    expectNoChanges (pointsSource (Some 42) 1)
+    Assert.Equal<int list>([ keep.MetadataToken ], applyAndCommit (pointsSource (Some 42) 2))
+    Assert.Equal(2, keep.Invoke(sample, [||]) :?> int)
+
+    // An edit of the property updates the getter that the first delta added.
+    Assert.Equal<int list>([ getter.MetadataToken ], applyAndCommit (pointsSource (Some 43) 2))
+    Assert.Equal(43, getter.Invoke(sample, [||]) :?> int)
+    expectNoChanges (pointsSource (Some 43) 2)
+#endif

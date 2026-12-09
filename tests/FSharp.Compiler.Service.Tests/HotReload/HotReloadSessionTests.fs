@@ -757,6 +757,95 @@ let target () ={padding}41
             | Error other -> failwithf "Expected NoChanges after the commit, got %A" other
             | Ok _ -> failwith "The committed method was emitted a second time.")
 
+    /// A delta that adds a method gives the debugger the sequence points of the method. The commit
+    /// keeps them at its running token, so later builds compare the method like any other. Without a
+    /// portable PDB the session compares no sequence points.
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``A method that an edit adds updates only when a later edit changes it`` (portablePdb: bool) =
+        withProjectDir "fcs-hotreload-session-added-points" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+
+            // The added function comes first, so in the fresh image it takes the row that the
+            // running module gives to 'keep'. The running module gives it a row after its own.
+            let source (added: string) (keep: int) =
+                $"""module Sample.Lib
+
+{added}
+let keep () = {keep}
+"""
+
+            File.WriteAllText(fsPath, source "" 1)
+            let checker = createChecker ()
+
+            let options =
+                prepareProjectOptions checker fsPath dllPath (source "" 1) [ if not portablePdb then "--debug-" ]
+
+            checker.InvalidateAll()
+            compileProject checker options
+            use session = checker.CreateHotReloadSession([ "Baseline"; "AddMethodToExistingType" ])
+            addProjectOrFail session (createProjectSnapshot options)
+            let committed () = (projectViewOrFail session (createProjectSnapshot options)).Project.Committed
+
+            let tokenOf name =
+                committed().Baseline.Definitions.Methods
+                |> Seq.pick (fun (KeyValue(key, token)) -> if key.Name = name then Some token else None)
+
+            let emit source =
+                writeAndCompile checker fsPath options source
+                session.EmitDelta(createProjectSnapshot options) |> Async.RunSynchronouslyImmediate
+
+            let updates source =
+                match emit source with
+                | Ok delta -> delta.UpdatedMethods
+                | Error error -> failwithf "Expected a delta, got %A" error
+
+            let expectNoChanges source =
+                match emit source with
+                | Error FSharpHotReloadError.NoChanges -> ()
+                | other -> failwithf "Expected NoChanges, got %A" other
+
+            let keepToken = tokenOf "keep"
+            let first = updates (source "let added () = 42" 1)
+            session.Commit()
+            let addedToken = tokenOf "added"
+            Assert.Equal<int list>([ addedToken ], first)
+            Assert.True(addedToken > keepToken)
+
+            let firstLine token =
+                committed().SequencePoints[token].Points
+                |> List.pick (function
+                    | SequencePoints.PdbSequencePoint.Visible point -> Some point.StartLine
+                    | SequencePoints.PdbSequencePoint.Hidden _ -> None)
+
+            if portablePdb then
+                Assert.Equal(3, firstLine addedToken)
+                Assert.Equal(4, firstLine keepToken)
+            else
+                Assert.Empty(committed().SequencePoints)
+
+            // An idle rebuild has nothing to emit, and an edit of 'keep' updates 'keep' alone.
+            expectNoChanges (source "let added () = 42" 1)
+            Assert.Equal<int list>([ keepToken ], updates (source "let added () = 42" 2))
+            session.Commit()
+
+            // An edit of the added function updates it alone. A discarded update leaves the committed
+            // view, so the same build emits it again.
+            Assert.Equal<int list>([ addedToken ], updates (source "let added () = 43" 2))
+            session.Discard()
+            Assert.Equal<int list>([ addedToken ], updates (source "let added () = 43" 2))
+            session.Commit()
+            expectNoChanges (source "let added () = 43" 2)
+
+            // A body that moves a column recompiles the added function for its new sequence points.
+            if portablePdb then
+                Assert.Equal<int list>([ addedToken ], updates (source "let added () =  43" 2))
+                session.Commit()
+
+            expectNoChanges (source "let added () =  43" 2))
+
     [<Fact>]
     let ``Capabilities are session-wide across projects`` () =
         withProjectDir "fcs-hotreload-session-capabilities" (fun projectDir ->
