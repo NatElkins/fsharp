@@ -199,6 +199,22 @@ let isAddedValue (edit: RudeEdit) =
     edit.Kind = RudeEditKind.DeclarationAdded
     && edit.Symbol |> Option.exists (fun symbol -> symbol.Kind = SymbolKind.Value)
 
+/// True for an instance field that the edit adds to a class of the running module.
+let isAddedField (edit: RudeEdit) =
+    edit.Kind = RudeEditKind.DeclarationAdded
+    && edit.Symbol |> Option.exists (fun symbol -> symbol.Kind = SymbolKind.Field)
+
+let private collectResolved (resolved: Result<'T, RudeEdit> list) =
+    match
+        resolved
+        |> List.choose (fun result ->
+            match result with
+            | Error edit -> Some edit
+            | Ok _ -> None)
+    with
+    | [] -> resolved |> List.choose Result.toOption |> Ok
+    | refused -> Error refused
+
 /// The methods of the fresh image that added values compile to, resolved by runtime signature like
 /// updated members, so each accessor of an overloaded indexer gets its own key. A rude edit does
 /// not carry the containing entity, so the caller reads it from the added value. A value that does
@@ -209,24 +225,59 @@ let resolveAddedMethods
     (containingTypeOf: Stamp -> string option)
     (added: RudeEdit list)
     =
-    let resolved =
-        added
-        |> List.map (fun edit ->
-            match edit.Symbol with
-            | Some symbol when isAddedValue edit ->
-                resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
-                |> Result.mapError (fun reason -> { edit with Message = reason })
-            | _ -> Error edit)
+    added
+    |> List.map (fun edit ->
+        match edit.Symbol with
+        | Some symbol when isAddedValue edit ->
+            resolveMethod fresh "the fresh image" signatureOf symbol (containingTypeOf symbol.Stamp)
+            |> Result.mapError (fun reason -> { edit with Message = reason })
+        | _ -> Error edit)
+    |> collectResolved
+    |> Result.map List.distinct
 
-    match
-        resolved
-        |> List.choose (fun result ->
-            match result with
-            | Error edit -> Some edit
-            | Ok _ -> None)
-    with
-    | [] -> resolved |> List.choose Result.toOption |> List.distinct |> Ok
-    | refused -> Error refused
+/// The fields of the fresh image that instance fields added to classes of the running module
+/// compile to, by the declaring type, compiled name and runtime type of each field.
+let resolveAddedFields
+    (running: DefinitionTokens)
+    (fresh: DefinitionTokens)
+    (typeNameOf: Stamp -> string option)
+    (fieldTypeOf: Stamp -> string -> RuntimeTypeIdentity option)
+    (added: RudeEdit list)
+    =
+    added
+    |> List.map (fun edit ->
+        match edit.Symbol with
+        | Some({ CompiledName = Some name } as symbol) when isAddedField edit ->
+            let fieldType = fieldTypeOf symbol.Stamp symbol.LogicalName
+
+            match typeNameOf symbol.Stamp |> Option.map (resolveTypeName fresh) with
+            | Some(TypeResolution.Resolved declaringType) when running.Types.ContainsKey declaringType ->
+                let candidates =
+                    fresh.Fields.Keys
+                    |> Seq.filter (fun key ->
+                        key.DeclaringType = declaringType
+                        && String.Equals(key.Name, name, StringComparison.Ordinal))
+                    |> Seq.toList
+
+                match candidates with
+                | [ key ] when
+                    Some(ilTypeIdentity key.FieldType) = fieldType
+                    && not (running.Fields.ContainsKey key)
+                    ->
+                    Ok key
+                | _ ->
+                    Error
+                        { edit with
+                            Message = $"The fresh image has no single field '{name}' of '{declaringType}' that the edit adds."
+                        }
+            | _ ->
+                Error
+                    { edit with
+                        Message = $"The class of the added field '{symbol.QualifiedName}' is not a type of the running module."
+                    }
+        | _ -> Error edit)
+    |> collectResolved
+    |> Result.map List.distinct
 
 /// True for a type or module that the edit adds.
 let isAddedEntity (edit: RudeEdit) =
@@ -266,19 +317,12 @@ let resolveAddedTypes (running: DefinitionTokens) (fresh: DefinitionTokens) (typ
                             Message = $"""The added declaration '{name}' matches the types {String.concat ", " names}."""
                         })
 
-    match
-        resolved
-        |> List.choose (fun result ->
-            match result with
-            | Error edit -> Some edit
-            | Ok _ -> None)
-    with
-    | [] ->
-        let names = resolved |> List.choose Result.toOption |> List.distinct
+    resolved
+    |> collectResolved
+    |> Result.map (fun names ->
+        let names = List.distinct names
 
         names
         |> List.filter (fun name ->
             names
-            |> List.forall (fun outer -> not (name.StartsWith(outer + ".", StringComparison.Ordinal))))
-        |> Ok
-    | refused -> Error refused
+            |> List.forall (fun outer -> not (name.StartsWith(outer + ".", StringComparison.Ordinal)))))

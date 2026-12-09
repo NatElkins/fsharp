@@ -306,13 +306,18 @@ let emit
     let typeNameOf stamp =
         freshEntities.TryFind stamp |> Option.bind tryEntityTypeName
 
+    let fieldTypeOf stamp name =
+        freshEntities.TryFind stamp
+        |> Option.bind (fun entity -> tryFieldTypeIdentity g entity name)
+
     let diff = diffImplementations g committed.ImplementationFiles fresh
 
     let added, rudeEdits =
         diff.RudeEdits
-        |> List.partition (fun edit -> isAddedEntity edit || isAddedValue edit)
+        |> List.partition (fun edit -> isAddedEntity edit || isAddedValue edit || isAddedField edit)
 
-    let addedEntities, addedValues = added |> List.partition isAddedEntity
+    let addedEntities, addedMembers = added |> List.partition isAddedEntity
+    let addedFields, addedValues = addedMembers |> List.partition isAddedField
 
     // An added type comes with its members.
     let addedEntityStamps =
@@ -349,15 +354,18 @@ let emit
         | Ok updatedMethods ->
             let freshDefinitions = readImageDefinitions image
 
-            match
-                resolveAddedTypes committed.Baseline.Definitions freshDefinitions typeNameOf addedEntities,
+            let running = committed.Baseline.Definitions
+
+            let types = resolveAddedTypes running freshDefinitions typeNameOf addedEntities
+
+            let values =
                 resolveAddedMethods freshDefinitions signatureOf containingTypeOf addedValues
-            with
-            | Error refusedTypes, Error refusedValues ->
-                refuse (RudeEditDiagnostics.ofRudeEdits [ yield! refusedTypes; yield! refusedValues ])
-            | Error refused, Ok _
-            | Ok _, Error refused -> refuse (RudeEditDiagnostics.ofRudeEdits refused)
-            | Ok addedTypes, Ok addedMethods ->
+
+            let fields =
+                resolveAddedFields running freshDefinitions typeNameOf fieldTypeOf addedFields
+
+            match types, values, fields with
+            | Ok addedTypes, Ok addedValues, Ok addedFields ->
                 match proveClosures committed freshDefinitions image pdb with
                 | Error reasons -> refuse (reasons |> List.map RudeEditDiagnostics.unsupported)
                 | Ok evidence ->
@@ -386,9 +394,16 @@ let emit
                         {
                             Types = addedTypes
                             GeneratedTypes = evidence.GeneratedTypes
-                            Methods = addedMethods
-                            Fields = []
+                            Methods = addedValues
+                            Fields = addedFields
                         }
 
                     emitBodies session methods additions evidence.ProvenClosureClasses image pdb
                     |> Result.bind (fun delta -> finish session fresh lines delta observed)
+            | _ ->
+                let refusedBy result =
+                    match result with
+                    | Error refused -> refused
+                    | Ok _ -> []
+
+                refuse (RudeEditDiagnostics.ofRudeEdits [ yield! refusedBy types; yield! refusedBy values; yield! refusedBy fields ])

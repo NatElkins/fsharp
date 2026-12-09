@@ -403,6 +403,167 @@ let private expectCapabilityRefusal (capability: string) (result: Result<FSharpH
 #endif
 
 #if NETCOREAPP
+let private counterClassSource (field: string) (snapshotBody: string) =
+    $"\nmodule Sample.Fields\n\ntype Counter() =\n{field}\n    member _.Snapshot() = {snapshotBody}\n"
+
+[<FactForNETCOREAPP>]
+let ``An added instance field waits for its capability and runs its initializer in instances that the update constructs`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedInstanceField", counterClassSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let counterType = assembly.GetType("Sample.Fields+Counter")
+    let snapshot (instance: obj) = counterType.GetMethod("Snapshot").Invoke(instance, [||]) :?> int
+    let existing = Activator.CreateInstance counterType
+    Assert.Equal(-1, snapshot existing)
+
+    let field = "    let mutable total = 41"
+    project.Edit(session, counterClassSource field "total") |> expectCapabilityRefusal "AddInstanceFieldToExistingType"
+    session.Commit()
+    session.UpdateCapabilities([ "Baseline"; "AddInstanceFieldToExistingType" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+
+    // An instance that the update did not construct holds the default value, as in C#.
+    Assert.Equal(0, snapshot existing)
+    let created = Activator.CreateInstance counterType
+    Assert.Equal(41, snapshot created)
+
+    let total = counterType.GetField("total", BindingFlags.NonPublic ||| BindingFlags.Instance)
+    total.SetValue(created, 5)
+    Assert.Equal(5, snapshot created)
+
+    apply assembly (project.Edit(session, counterClassSource field "total + 1") |> expectDelta)
+    session.Commit()
+    Assert.Equal(6, snapshot created)
+    Assert.Equal(1, snapshot existing)
+
+[<FactForNETCOREAPP>]
+let ``An added auto property applies with its backing field and the attribute of its property`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedAutoProperty", counterClassSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddInstanceFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let counterType = assembly.GetType("Sample.Fields+Counter")
+
+    let property =
+        "    [<System.ComponentModel.Description(\"count\")>]\n    member val Count = 3 with get, set"
+
+    apply assembly (project.Edit(session, counterClassSource property "-1") |> expectDelta)
+    session.Commit()
+
+    let count = counterType.GetProperty("Count")
+    let created = Activator.CreateInstance counterType
+    Assert.Equal(3, count.GetValue(created) :?> int)
+    count.SetValue(created, 8)
+    Assert.Equal(8, count.GetValue(created) :?> int)
+
+    let description =
+        count.GetCustomAttributes(typeof<System.ComponentModel.DescriptionAttribute>, false)
+        |> Array.exactlyOne
+        :?> System.ComponentModel.DescriptionAttribute
+
+    Assert.Equal("count", description.Description)
+#endif
+
+let private greeterSource (selfIdentifier: string) (greetBody: string) =
+    $"\nmodule Sample.Capture\n\ntype Greeter(name: string){selfIdentifier} =\n    let greeting = \"Hello\"\n    member _.Greet() = {greetBody}\n"
+
+/// A member that starts to read a constructor parameter or a class let makes it a field, and a self
+/// identifier adds a field that every member checks. An instance built before the edit lacks the
+/// value of such a field. TypedTreeDiffTests checks the reason for each.
+[<Theory>]
+[<InlineData("", "\"Hi \" + name")>]
+[<InlineData("", "greeting + \"!\"")>]
+[<InlineData(" as this", "\"Hi\"")>]
+let ``An edit that turns a value of a running instance into a field is refused, and a retry without it applies`` (selfIdentifier: string, greetBody: string) =
+#if NETCOREAPP
+    requireRuntimeUpdates ()
+#endif
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "CapturedValue", greeterSource "" "\"Hi\"")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddMethodToExistingType"; "AddInstanceFieldToExistingType" ]
+#if NETCOREAPP
+    let assembly = project.LoadRunningCopy()
+    let greeter = assembly.GetType("Sample.Capture+Greeter")
+    let existing = Activator.CreateInstance(greeter, [| box "Ada" |])
+    let greet () = greeter.GetMethod("Greet").Invoke(existing, [||]) :?> string
+#endif
+
+    let refusal = project.Edit(session, greeterSource selfIdentifier greetBody) |> expectRestart
+    Assert.Contains("Changing the representation of 'Sample.Capture.Greeter", refusal)
+
+    // The refusal staged nothing, so the retry is a delta from the baseline.
+    let retry = project.Edit(session, greeterSource "" "\"Hey\"") |> expectDelta
+    Assert.Equal(1, retry.UpdatedMethods.Length)
+#if NETCOREAPP
+    Assert.Equal("Hi", greet ())
+    apply assembly retry
+    Assert.Equal("Hey", greet ())
+#endif
+
+#if NETCOREAPP
+let private holderSource (field: string) (readBody: string) =
+    $"\nmodule Sample.Slots\n\ntype Holder() =\n{field}\n    member this.Read() = {readBody}\n"
+
+[<FactForNETCOREAPP>]
+let ``An added DefaultValue field applies without a method update and a later edit reads it`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedDefaultValueField", holderSource "" "-1")
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline"; "AddInstanceFieldToExistingType" ]
+    let assembly = project.LoadRunningCopy()
+    let holderType = assembly.GetType("Sample.Slots+Holder")
+    let holder = Activator.CreateInstance holderType
+    let read () = holderType.GetMethod("Read").Invoke(holder, [||]) :?> int
+
+    let field = "    [<DefaultValue>] val mutable Slot: int"
+    let added = project.Edit(session, holderSource field "-1") |> expectDelta
+    Assert.Empty(added.UpdatedMethods)
+    apply assembly added
+    session.Commit()
+
+    holderType.GetField("Slot").SetValue(holder, 9)
+    apply assembly (project.Edit(session, holderSource field "this.Slot") |> expectDelta)
+    session.Commit()
+    Assert.Equal(9, read ())
+
+let private cellSource (field: string) (writeBody: string) (readBody: string) =
+    $"\nmodule Sample.Cells\n\ntype Cell<'T>() =\n{field}\n    member this.Write(value: 'T) : unit = {writeBody}\n    member this.Read() : 'T = {readBody}\n"
+
+/// Reflection on a generic instantiation that existed before an update does not list the fields
+/// that the update adds, so the test reads and writes the field through the methods of its class.
+[<FactForNETCOREAPP>]
+let ``A field of a type parameter added to a generic class waits for its generic capability`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "AddedGenericField", cellSource "" "()" "Unchecked.defaultof<'T>")
+    project.Build()
+    let capabilities = [ "Baseline"; "AddInstanceFieldToExistingType"; "GenericUpdateMethod" ]
+    use session = startSessionWith checker project capabilities
+    let assembly = project.LoadRunningCopy()
+    let cellType = assembly.GetType("Sample.Cells+Cell`1").MakeGenericType(typeof<string>)
+    let cell = Activator.CreateInstance cellType
+    let write (value: string) = cellType.GetMethod("Write").Invoke(cell, [| box value |]) |> ignore
+    let read () = cellType.GetMethod("Read").Invoke(cell, [||]) :?> string
+
+    let field = "    [<DefaultValue>] val mutable Slot: 'T"
+    project.Edit(session, cellSource field "this.Slot <- value" "this.Slot") |> expectCapabilityRefusal "GenericAddFieldToExistingType"
+    session.Commit()
+    session.UpdateCapabilities([ yield! capabilities; "GenericAddFieldToExistingType" ])
+    apply assembly (session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta)
+    session.Commit()
+
+    Assert.Null(read ())
+    write "a"
+    Assert.Equal("a", read ())
+
 // The attribute line stays empty in the baseline, so the method does not move.
 let private describedSource (attribute: string) =
     $"\nmodule Sample.Described\n\n{attribute}\nlet existing () = 1\n"

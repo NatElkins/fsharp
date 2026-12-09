@@ -132,3 +132,56 @@ module DeltaBuilderTests =
         match DeltaBuilder.resolveUpdatedMethods ambiguous signatureOf [ edit ] with
         | Error [ message ] -> Assert.Contains("Ambiguous", message)
         | result -> failwith $"Expected an ambiguity refusal, got %A{result}"
+
+    let private fieldKey declaringType name fieldType : FieldDefinitionKey =
+        {
+            DeclaringType = declaringType
+            Name = name
+            FieldType = ilType fieldType
+        }
+
+    let private added kind (path: string list) (name: string) =
+        {
+            Symbol =
+                Some
+                    {
+                        Path = path
+                        LogicalName = name
+                        Stamp = 7L
+                        Kind = kind
+                        MemberKind = None
+                        IsSynthesized = false
+                        CompiledName = Some name
+                        TotalArgCount = None
+                        GenericArity = None
+                    }
+            Kind = RudeEditKind.DeclarationAdded
+            Message = "added"
+        }
+
+    let private withFields (fields: FieldDefinitionKey list) (tokens: DefinitionTokens) =
+        { tokens with
+            Fields = fields |> List.mapi (fun index key -> key, 0x04000001 + index) |> Map.ofList
+        }
+
+    [<Fact>]
+    let ``An added class field declares only the field of its class with its name and runtime type`` () =
+        let total = fieldKey "Sample.Counter" "total" "System.Int32"
+
+        let fresh =
+            definitions [ "Sample.Counter"; "Sample.Other" ] []
+            |> withFields [ total; fieldKey "Sample.Counter" "extra" "System.Int32"; fieldKey "Sample.Other" "total" "System.Int32" ]
+
+        let resolve fieldType =
+            DeltaBuilder.resolveAddedFields
+                (definitions [ "Sample.Counter"; "Sample.Other" ] [])
+                fresh
+                (fun _ -> Some "Sample.Counter")
+                (fun _ _ -> Some(identity fieldType))
+                [ added SymbolKind.Field [ "Sample"; "Counter" ] "total" ]
+
+        Assert.Equal(Ok [ total ], resolve "System.Int32")
+
+        match resolve "System.String" with
+        | Error [ refused ] -> Assert.Contains("'total'", refused.Message)
+        | result -> failwith $"Expected a refusal for the type mismatch, got %A{result}"
