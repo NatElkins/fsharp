@@ -1,0 +1,281 @@
+# CI-only scratch workflow. Do not merge it, and do not carry it into an implementation branch.
+# It runs the in-process compile and component tests on .NET Framework (net472) on
+# Windows. It builds with the repository's own eng\Build.ps1 (the FSharp.slnx path that needs no Visual
+# Studio). It then runs the three in-process test classes through dotnet test, as eng\Build.ps1's
+# TestUsingMSBuild does, and checks the report for the exact 38 expected net472 test cases.
+name: Windows desktop build and hot reload tests
+
+on:
+  push:
+    branches:
+      - ci-only/hot-reload-desktop-46a33481a3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-only-net472-inprocess-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE_SHA: 46a33481a35b0e2757fe04c26b977e7092783822
+  WORKFLOW_FILE: .github/workflows/ci-only-net472-inprocess.yml
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: "1"
+  # eng\Build.ps1 -ci uses <repo>\.packages\. Set it here too, so the sn download, the fixture check and
+  # the test run use the same folder. TestFramework.getPackagesDir reads NUGET_PACKAGES.
+  NUGET_PACKAGES: ${{ github.workspace }}\.packages\
+
+jobs:
+  net472-inprocess:
+    if: github.repository == 'NatElkins/fsharp'
+    runs-on: windows-2025
+    timeout-minutes: 200
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Allow long paths in git
+        run: git config --global core.longpaths true
+
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check that the tree is the candidate plus this workflow only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git log -2 --format='%H %an %s'
+          $parent = git rev-parse HEAD^
+          if ($parent -cne $env:CANDIDATE_SHA) { throw "HEAD^ is $parent, not the candidate $env:CANDIDATE_SHA" }
+          $changed = @(git diff --name-only $env:CANDIDATE_SHA HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -cne $env:WORKFLOW_FILE) {
+            throw "The scratch commit must change only $env:WORKFLOW_FILE, but it changes: $($changed -join ', ')"
+          }
+          foreach ($path in 'tests/FSharp.Compiler.Service.Tests/HotReload/InProcessCompileTests.fs', 'src/Compiler/HotReload/InProcessCompile.fs') {
+            "$(git rev-parse "HEAD:$path") $path"
+          }
+          git grep -n -F 'An interrupted output write propagates to the in-process caller' -- tests/FSharp.Compiler.Service.Tests
+
+      - name: Show the runner
+        run: |
+          [Environment]::OSVersion.VersionString
+          "Processors: $([Environment]::ProcessorCount)"
+          $ndp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+          ".NET Framework: $($ndp.Version) (release key $($ndp.Release))"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{ n = 'FreeGB'; e = { [math]::Round($_.Free / 1GB, 1) } }, Root
+
+      # Same script and options as the AzDo desktop legs (eng\CIBuildNoPublish.cmd -compressallmetadata
+      # -configuration Release), less -pack and -sign, plus -noVisualStudio: build FSharp.slnx with the
+      # .NET SDK's MSBuild, so the runner needs no Visual Studio 18. BuildSolution sets
+      # BUILDING_USING_DOTNET=false, so the net472 targets build.
+      - name: Build with eng\Build.ps1 (bootstrap, FSharp.slnx, Release)
+        shell: cmd
+        timeout-minutes: 140
+        run: powershell -NoProfile -ExecutionPolicy ByPass -File eng\Build.ps1 -ci -restore -build -bootstrap -noVisualStudio -configuration Release -compressallmetadata -binaryLog
+
+      # The net472 fixture (TestFramework.config, run by FSharpTestAssemblyFixture) requires
+      # <NUGET_PACKAGES>\sn\1.0.0\sn.exe. Arcade's toolset Sign.proj downloads it with
+      # <PackageDownload Include="sn" Version="[1.0.0]" /> only when signing runs, and Build.ps1 turns
+      # signing off for -noVisualStudio. This step makes the same download from the repo's NuGet.config.
+      - name: Download sn 1.0.0 as Arcade's Sign.proj does
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dotnet = Join-Path $env:GITHUB_WORKSPACE '.dotnet\dotnet.exe'
+          $folder = Join-Path $env:RUNNER_TEMP 'sn-download'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>netstandard2.0</TargetFramework>
+              <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageDownload Include="sn" Version="[1.0.0]" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -LiteralPath (Join-Path $folder 'sn-download.csproj') -Encoding utf8
+          & $dotnet restore (Join-Path $folder 'sn-download.csproj') --configfile (Join-Path $env:GITHUB_WORKSPACE 'NuGet.config')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sn = Join-Path $env:NUGET_PACKAGES 'sn\1.0.0\sn.exe'
+          if (-not (Test-Path -LiteralPath $sn -PathType Leaf)) { throw "sn.exe is missing at $sn" }
+          "sn.exe: $sn"
+
+      - name: Check the net472 fixture prerequisites
+        id: prerequisites
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Prop([string] $file, [string] $name) {
+            $node = ([xml](Get-Content -LiteralPath $file -Raw)).SelectSingleNode("//*[local-name()='$name']")
+            if (-not $node) { throw "$name is missing in $file" }
+            $node.InnerText.Trim()
+          }
+          $csc = Get-Prop 'eng\Versions.props' 'MicrosoftNetCompilersVersion'
+          $ildasm = Get-Prop 'eng\Versions.props' 'MicrosoftNETCoreILDAsmVersion'
+          $ilasm = Get-Prop 'eng\Versions.props' 'MicrosoftNETCoreILAsmVersion'
+          $tfm = Get-Prop 'eng\TargetFrameworks.props' 'FSharpNetCoreProductTargetFramework'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'artifacts\bin'
+          $pkgs = $env:NUGET_PACKAGES.TrimEnd('\')
+          # The files that TestFramework.config requires for Release on .NET Framework (x64 runner).
+          $required = @(
+            "$bin\FSharp.Build\Release\netstandard2.0\FSharp.Build.dll"
+            "$bin\FSharp.Compiler.Interactive.Settings\Release\netstandard2.0\FSharp.Compiler.Interactive.Settings.dll"
+            "$bin\FSharp.Core\Release\netstandard2.0\FSharp.Core.dll"
+            "$bin\fsi\Release\net472\fsi.exe"
+            "$bin\fsc\Release\net472\fsc.exe"
+            "$bin\fsiAnyCpu\Release\net472\fsiAnyCpu.exe"
+            "$bin\fscAnyCpu\Release\net472\fscAnyCpu.exe"
+            "$bin\fsc\Release\$tfm\fsc.dll"
+            "$pkgs\microsoft.net.compilers\$csc\tools\csc.exe"
+            "$pkgs\microsoft.net.compilers\$csc\tools\vbc.exe"
+            "$pkgs\runtime.win-x64.microsoft.netcore.ildasm\$ildasm\runtimes\win-x64\native\ildasm.exe"
+            "$pkgs\runtime.win-x64.microsoft.netcore.ilasm\$ilasm\runtimes\win-x64\native\ilasm.exe"
+            "$pkgs\sn\1.0.0\sn.exe"
+            "$bin\FSharp.Compiler.Service.Tests\Release\net472\FSharp.Compiler.Service.Tests.exe"
+          )
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          $required | ForEach-Object { "$(if (Test-Path -LiteralPath $_ -PathType Leaf) { 'found  ' } else { 'MISSING' }) $_" }
+          if ($missing.Count -gt 0) { throw "$($missing.Count) fixture prerequisites are missing" }
+          # The test project references FCS with SetTargetFramework=netstandard2.0 for every target.
+          $tested = Get-FileHash "$bin\FSharp.Compiler.Service.Tests\Release\net472\FSharp.Compiler.Service.dll"
+          $built = Get-FileHash "$bin\FSharp.Compiler.Service\Release\netstandard2.0\FSharp.Compiler.Service.dll"
+          "FCS in the net472 test output: $($tested.Hash)"
+          "FCS netstandard2.0 build:      $($built.Hash)"
+          if ($tested.Hash -cne $built.Hash) { throw 'The net472 test output does not hold the netstandard2.0 FCS of this build' }
+          $utilities = Get-FileHash "$bin\FSharp.Test.Utilities\Release\net472\FSharp.Test.Utilities.dll"
+          foreach ($project in 'FSharp.Compiler.Service.Tests', 'FSharp.Compiler.ComponentTests') {
+            $fixture = Get-FileHash "$bin\$project\Release\net472\FSharp.Test.Utilities.dll"
+            if ($fixture.Hash -cne $utilities.Hash) { throw "$project did not load the Release test utilities" }
+          }
+
+      # The same dotnet test form as eng\Build.ps1 TestUsingMSBuild for the desktop target, limited to the
+      # three in-process classes. Microsoft.Testing.Platform exits 8 when no test runs, and
+      # --minimum-expected-tests makes fewer than 38 a failure too.
+      - name: Run the in-process compile tests on .NET Framework
+        id: tests
+        timeout-minutes: 40
+        run: |
+          $dotnet = Join-Path $env:GITHUB_WORKSPACE '.dotnet\dotnet.exe'
+          $ns = 'FSharp.Compiler.Service.Tests.HotReload'
+          $results = Join-Path $env:GITHUB_WORKSPACE 'artifacts\TestResults\Release\net472-inprocess'
+          & $dotnet test --project tests\FSharp.Compiler.Service.Tests\FSharp.Compiler.Service.Tests.fsproj `
+            -c Release -f net472 --no-restore --no-build `
+            --filter-class "$ns.InProcessCompileTests" `
+            --filter-class "$ns.InProcessCompileOptimizationTests" `
+            --filter-class "$ns.InProcessCompileSessionTests" `
+            --minimum-expected-tests 38 `
+            --report-spekt-xunit --report-spekt-xunit-filename inprocess-net472.xml `
+            --results-directory $results `
+            --hangdump --hangdump-timeout 5m --hangdump-type Full
+          "dotnet test exit code: $LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Check the report for the expected 38 net472 test cases
+        if: always() && steps.tests.outcome != 'skipped'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = Join-Path $env:GITHUB_WORKSPACE 'artifacts\TestResults\Release\net472-inprocess'
+          $report = Get-ChildItem -LiteralPath $results -Recurse -Filter 'inprocess-net472.xml' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $report) { throw "No test report under $results" }
+          "Report: $($report.FullName)"
+          $tests = @(([xml](Get-Content -LiteralPath $report.FullName -Raw)).SelectNodes('//test'))
+          if ($tests.Count -eq 0) { throw 'The report holds zero tests' }
+          # The net472 test cases that --list-tests gives for the three classes at the candidate.
+          $expected = @(@'
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileOptimizationTests.An optimization of the checked project before an in-process compile leaves the compile the checked values(option: "")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileOptimizationTests.An optimization of the checked project before an in-process compile leaves the compile the checked values(option: "--optimize+")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileOptimizationTests.An optimization of the checked project during an in-process compile waits for the compile
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.A session that started without the opt-in leaves the output to the build when the opt-in is set later
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.An in-process compile error reaches the caller and leaves the session ready for the next edit
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.An in-process compile leaves the output of an untracked project untouched
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.An in-process compile that cannot run falls back to the build output
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.An in-process edit of a later file writes the build output while the earlier file keeps its check
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.EmitDelta takes the bytes of its in-process compile, also when another writer replaces the output
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileSessionTests.Without the opt-in, EmitDelta refuses an edit that no build wrote
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.A hot reload compile in process leaves no generated-name map or closure names for later checks
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.A second in-process compile of the same check writes the fsc bytes again(option: "")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.A second in-process compile of the same check writes the fsc bytes again(option: "--optimize+")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.A second in-process compile of the same check writes the fsc bytes again(option: "--test:HotReloadDeltas")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile leaves a project checked with script rules to the build
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile leaves outputs that it cannot write as fsc does to the build(option: "--pdb")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile leaves outputs that it cannot write as fsc does to the build(option: "--refonly")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile leaves outputs that it cannot write as fsc does to the build(option: "--sig")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile reports the code generation errors that fsc reports and keeps the output
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile returns the bytes that it wrote, also when another writer replaces the files
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile that stops after it writes the binary reports the change, also when the length and time stay(relative: False)
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile that stops after it writes the binary reports the change, also when the length and time stay(relative: True)
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile that stops before code generation leaves the output to the build
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--always-inline+")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--delaysign")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--doc")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--keyfile")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--optimize+")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--refout")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the bytes that fsc writes, also after an edit(option: "--test:HotReloadDeltas")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the fsc outputs at paths relative to the project folder(option: "")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An in-process compile writes the fsc outputs at paths relative to the project folder(option: "--test:HotReloadDeltas")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An interrupted output write propagates to the in-process caller(extension: ".dll", cancelled: True)
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An interrupted output write propagates to the in-process caller(extension: ".pdb", cancelled: False)
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.Another check of the project during an in-process compile changes neither the compile's names nor the check's(option: "")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.Another check of the project during an in-process compile changes neither the compile's names nor the check's(option: "--test:HotReloadDeltas")
+          FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.Parallel in-process compiles of projects that share TcGlobals each write the fsc bytes
+          '@ -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+          $focus = @(
+            'FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An interrupted output write propagates to the in-process caller(extension: ".dll", cancelled: True)'
+            'FSharp.Compiler.Service.Tests.HotReload.InProcessCompileTests.An interrupted output write propagates to the in-process caller(extension: ".pdb", cancelled: False)'
+          )
+          $byName = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+          # GetAttribute, because XmlElement's own Name property hides a 'name' attribute.
+          foreach ($test in $tests) { $byName[$test.GetAttribute('name')] = $test.GetAttribute('result') }
+          $sorted = @($tests | Sort-Object { $_.GetAttribute('name') })
+          $lines = foreach ($test in $sorted) { "$($test.GetAttribute('result')) $($test.GetAttribute('time'))s $($test.GetAttribute('name'))" }
+          $lines
+          $notPassed = @($sorted | Where-Object { $_.GetAttribute('result') -cne 'Pass' })
+          foreach ($test in $notPassed) {
+            "---- $($test.GetAttribute('result')): $($test.GetAttribute('name'))"
+            foreach ($detail in $test.SelectNodes('failure/message | reason')) { $detail.InnerText }
+          }
+          $missing = @($expected | Where-Object { -not $byName.ContainsKey($_) })
+          $unexpected = @($byName.Keys | Where-Object { $expected -cnotcontains $_ })
+          $focusPassed = @($focus | Where-Object { $byName.ContainsKey($_) -and $byName[$_] -ceq 'Pass' })
+          $summary = @(
+            '### net472 in-process compile tests'
+            ''
+            "Candidate: $env:CANDIDATE_SHA. Report: $($tests.Count) test cases, $($tests.Count - $notPassed.Count) passed."
+            "Interrupted-write cases passed: $($focusPassed.Count) of 2."
+            "Expected cases missing: $($missing.Count). Unexpected cases: $($unexpected.Count). Not passed: $($notPassed.Count)."
+            ''
+            '```'
+            $lines
+            '```'
+          )
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $missing | ForEach-Object { "MISSING $_" }
+          $unexpected | ForEach-Object { "UNEXPECTED $_" }
+          if ($expected.Count -ne 38) { throw "The expected list holds $($expected.Count) cases, not 38" }
+          if ($missing.Count -gt 0 -or $unexpected.Count -gt 0) { throw 'The report does not hold exactly the 38 expected test cases' }
+          if ($notPassed.Count -gt 0) { throw "$($notPassed.Count) test cases did not pass" }
+          if ($focusPassed.Count -ne 2) { throw 'The two interrupted-write cases did not both pass' }
+          "All 38 expected net472 test cases passed, including both interrupted-write cases."
+
+      - name: Run the desktop emitter and session component tests
+        if: '!cancelled() && steps.prerequisites.outcome == ''success'''
+        timeout-minutes: 40
+        run: |
+          $project = 'tests\FSharp.Compiler.ComponentTests\FSharp.Compiler.ComponentTests.fsproj'
+          $results = Join-Path $env:RUNNER_TEMP 'desktop-components'
+          $classes = 'MethodBodyDeltaTests', 'AddedDefinitionDeltaTests', 'MethodMetadataDeltaTests', 'EditAndContinueCapabilitiesTests', 'HotReloadCompileTests', 'SessionRuntimeTests'
+          $filters = foreach ($class in $classes) { '--filter-class'; "HotReload.$class" }
+          & .\.dotnet\dotnet.exe test --project $project -c Release -f net472 --no-build --no-restore @filters --minimum-expected-tests 81 --report-spekt-xunit --report-spekt-xunit-filename desktop-components.xml --results-directory $results
+          $testExit = $LASTEXITCODE
+          $report = @(Get-ChildItem -LiteralPath $results -Recurse -Filter desktop-components.xml)
+          if ($report.Count -ne 1) { throw "Expected one component test report, found $($report.Count)" }
+          $cases = @( ([xml](Get-Content -LiteralPath $report[0].FullName -Raw)).SelectNodes('//test') )
+          $passed = @($cases | Where-Object { $_.GetAttribute('result') -ceq 'Pass' })
+          "$($passed.Count) of $($cases.Count) desktop component test cases passed." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($testExit -ne 0 -or $cases.Count -ne 81 -or $passed.Count -ne 81) { throw 'Desktop component tests failed or the test count changed' }
