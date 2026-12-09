@@ -728,6 +728,18 @@ let rec private definedType (reader: MetadataReader) (token: int) =
     | 0x2B -> definedType reader (entityToken (reader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle row).Method))
     | _ -> ValueNone
 
+/// The type definition whose instance constructor a token names, or whose instantiation's constructor it names.
+let private constructedType (reader: MetadataReader) (token: int) =
+    let isConstructor (name: StringHandle) =
+        reader.StringComparer.Equals(name, ".ctor")
+
+    match tableOf token with
+    | 0x06 when isConstructor (reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(rowOf token)).Name) ->
+        definedType reader token
+    | 0x0A when isConstructor (reader.GetMemberReference(MetadataTokens.MemberReferenceHandle(rowOf token)).Name) ->
+        definedType reader token
+    | _ -> ValueNone
+
 /// A method body in a form that is equal for two compiles exactly when the bodies run the same code: tokens
 /// as the running module numbers them, string literals by value and method instantiations by content.
 let private methodCode
@@ -845,6 +857,8 @@ type private EmittedMethod =
         Changed: bool
         /// The fresh type definitions that the body refers to.
         Uses: HashSet<TypeDefinitionHandle>
+        /// The fresh type definitions whose instance constructors the body calls.
+        Constructs: HashSet<TypeDefinitionHandle>
     }
 
 let private genericParameterShape (reader: MetadataReader) (methodDef: MethodDefinition) =
@@ -1005,7 +1019,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
     // A state machine that gets its first resume points has new fields for the values and awaiters
     // that live across them. These are the new instance fields of the compiler-generated classes of
     // the running module, by the class that declares each. checkCreatedClasses admits them only on a
-    // class that methods of request.FirstResumePoints alone create.
+    // class that methods of request.FirstResumePoints alone construct.
     let stateMachineFields =
         if request.FirstResumePoints.IsEmpty then
             Map.empty
@@ -1335,6 +1349,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                     ValueSome originalCode
 
         let uses = HashSet<TypeDefinitionHandle>()
+        let constructs = HashSet<TypeDefinitionHandle>()
 
         // AddedDefinitions admits an added method without a body only when it is abstract or the
         // runtime implements it. Its row has no code.
@@ -1356,6 +1371,10 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 let remapEntity freshToken =
                     definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
+
+                    constructedType freshReader freshToken
+                    |> ValueOption.iter (constructs.Add >> ignore)
+
                     references.Entity freshToken
 
                 let il =
@@ -1415,6 +1434,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
                 Code = code
                 Changed = changed
                 Uses = uses
+                Constructs = constructs
              },
              rowOf localSignature)
 
@@ -1430,8 +1450,38 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         let moved = ResizeArray<int>()
         let stateMachineTypes = HashSet<TypeDefinitionHandle>(stateMachineFields.Values)
 
+        let declaringTypeOf (method: EmittedMethod) =
+            freshReader.GetMethodDefinition(method.FreshHandle).GetDeclaringType()
+
         let refuseStateMachineFields handle =
             refuse (BodyEditRefusal.UnsupportedAddition(typeDefinitionName freshReader handle, "fields to the compiler-generated class"))
+
+        // A state machine class takes new fields only when methods of request.FirstResumePoints alone
+        // construct it. Another method that names the class holds an instance that a constructor handed on,
+        // as backgroundTask hands its state machine to a closure that Task.Run starts. That closure must be
+        // one that the constructors alone create. It can start an instance after the update that a
+        // constructor made before it. New fields that MoveNext sets before it reads them are safe for that
+        // instance. A new captured value is not, because only a constructor sets it. The closure proof does
+        // not prove a state machine whose captured values change, so the check of unknown classes below
+        // refuses that edit.
+        let admitsStateMachineFields handle (users: EmittedMethod list) =
+            let constructors, holders = users |> List.partition _.Constructs.Contains(handle)
+
+            let isHandedOn (holder: EmittedMethod) =
+                let closure = declaringTypeOf holder
+
+                isClosureLikeType closure
+                && not (stateMachineTypes.Contains closure)
+                && methods
+                   |> List.forall (fun method ->
+                       declaringTypeOf method = closure
+                       || not (method.Uses.Contains closure)
+                       || constructors |> List.exists (fun constructor -> constructor.Row = method.Row))
+
+            not constructors.IsEmpty
+            && constructors
+               |> List.forall (fun constructor -> request.FirstResumePoints.Contains(tokenOf TableNames.Method constructor.Row))
+            && List.forall isHandedOn holders
 
         for handle in stateMachineTypes do
             if not (checkedTypes.Contains handle) then
@@ -1448,9 +1498,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
             if
                 stateMachineTypes.Contains handle
-                && (creators.IsEmpty
-                    || creators
-                       |> List.exists (fun creator -> not (request.FirstResumePoints.Contains(tokenOf TableNames.Method creator.Row))))
+                && not (admitsStateMachineFields handle creators)
             then
                 refuseStateMachineFields handle
 

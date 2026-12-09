@@ -655,3 +655,290 @@ let releaseSecond () = second.SetResult 2
         invoke running.Assembly "releaseSecond" |> ignore
         Assert.True(suspended.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
         Assert.Equal("a1+b2", suspended.Result)
+
+
+    let private withClassStateMachines (on: bool) (running: Running) =
+        let flag = "--test:HotReloadClassStateMachines"
+
+        let others =
+            running.Options.OtherOptions
+            |> Array.filter (fun option -> not (option.Equals(flag, StringComparison.Ordinal)))
+
+        { running with
+            Options =
+                { running.Options with
+                    OtherOptions = if on then Array.append [| flag |] others else others
+                }
+        }
+
+    let private expectRestartWith (fragment: string) outcome =
+        match outcome with
+        | Restart messages -> Assert.Contains(messages, fun message -> message.Contains(fragment, StringComparison.Ordinal))
+        | Applied -> failwith "Expected a restart."
+
+    let private resultOf (task: Task<int>) =
+        Assert.True(task.Wait(TimeSpan.FromSeconds 10.0), "The task did not finish.")
+        task.Result
+
+    let private classFlags (classStateMachines: bool) =
+        [ "HotReloadDeltas"; if classStateMachines then "HotReloadClassStateMachines" ]
+
+    /// The class state machine setting of an edit differs from the one of the running module, so each
+    /// state machine that the edit compiles has the other shape.
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``A first await compiled with the other class state machine setting needs a restart`` (classStateMachines: bool) =
+        requireRuntimeUpdates ()
+        use running = startWith (classFlags classStateMachines) (firstAwaitSource "        return 1")
+        let other = withClassStateMachines (not classStateMachines) running
+        Assert.Equal(1, resultOf (invoke running.Assembly "compute" :?> Task<int>))
+
+        edit other (firstAwaitSource "        let! x = gate.Task\n        return x + 1") |> expectRestart
+
+        edit other (firstAwaitSource "        return 2")
+        |> expectRestartWith "changed the shape of its compiler-generated class"
+
+        Assert.Equal(1, resultOf (invoke running.Assembly "compute" :?> Task<int>))
+        edit running (firstAwaitSource "        return 3") |> expectApplied
+        Assert.Equal(3, resultOf (invoke running.Assembly "compute" :?> Task<int>))
+
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``A suspended task keeps its code when an edit has the other class state machine setting, and a matched retry applies``
+        (classStateMachines: bool)
+        =
+        requireRuntimeUpdates ()
+
+        use running =
+            startWith (classFlags classStateMachines) (firstAwaitSource "        let! x = gate.Task\n        return x + 1")
+
+        let suspended = invoke running.Assembly "compute" :?> Task<int>
+        let other = withClassStateMachines (not classStateMachines) running
+
+        edit other (firstAwaitSource "        let! x = gate.Task\n        return x + 100")
+        |> expectRestartWith "changed the shape of its compiler-generated class"
+
+        edit other (firstAwaitSource "        do! Task.Yield()\n        let! x = gate.Task\n        return x + 100")
+        |> expectRestartWith "state machine"
+
+        Assert.False(suspended.IsCompleted)
+        edit running (firstAwaitSource "        let! x = gate.Task\n        return x + 100") |> expectApplied
+        invoke running.Assembly "release" |> ignore
+        Assert.Equal(105, resultOf suspended)
+        Assert.Equal(1, invoke running.Assembly "startCount" :?> int)
+
+    let private backgroundTaskSource (variant: string) (body: string) =
+        let compute =
+            match variant with
+            | "generic-context" ->
+                $"""
+let computeOf<'T> (value: 'T) =
+    backgroundTask {{
+        starts <- starts + 1
+        ignore value
+{body}
+    }}
+
+let compute () = computeOf "generic"
+"""
+            | "closure" ->
+                $"""
+let compute () =
+    let count = fun () -> starts
+    backgroundTask {{
+        starts <- starts + 1
+        ignore (count ())
+{body}
+    }}
+"""
+            | "two state machines" ->
+                $"""
+let compute () =
+    let first = backgroundTask {{ return 0 }}
+    ignore first
+    backgroundTask {{
+        starts <- starts + 1
+{body}
+    }}
+"""
+            | "captured value-context" ->
+                $"""
+let mutable seed = 7
+
+let compute () =
+    let n = seed
+    backgroundTask {{
+        starts <- starts + 1
+{body}
+    }}
+"""
+            | _ ->
+                $"""
+let compute () =
+    backgroundTask {{
+        starts <- starts + 1
+{body}
+    }}
+"""
+
+        // Under a synchronization context, backgroundTask starts its state machine with Task.Run.
+        let run =
+            if variant.EndsWith("context", StringComparison.Ordinal) then
+                """
+let run () =
+    let previous = SynchronizationContext.Current
+    SynchronizationContext.SetSynchronizationContext(SynchronizationContext())
+
+    try
+        compute ()
+    finally
+        SynchronizationContext.SetSynchronizationContext previous
+"""
+            else
+                "\nlet run () = compute ()\n"
+
+        $"""
+module Sample
+
+open System.Threading
+open System.Threading.Tasks
+
+let gate = TaskCompletionSource<int>()
+let mutable starts = 0
+{compute}
+{run}
+let release () = gate.SetResult 5
+let startCount () = starts
+"""
+
+    /// backgroundTask constructs its class state machine in the method and, under a synchronization
+    /// context, hands it to a closure that Task.Run starts. That closure names the state machine but
+    /// does not construct it, so the state machine still takes the fields of its first await.
+    [<Theory>]
+    [<InlineData("direct")>]
+    [<InlineData("context")>]
+    [<InlineData("generic-context")>]
+    [<InlineData("closure")>]
+    let ``A backgroundTask without awaits takes its first await with class state machines, also when Task.Run starts it``
+        (variant: string)
+        =
+        requireRuntimeUpdates ()
+
+        use running =
+            startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (backgroundTaskSource variant "        return 1")
+
+        let run () = invoke running.Assembly "run" :?> Task<int>
+        Assert.Equal(1, resultOf (run ()))
+
+        edit running (backgroundTaskSource variant "        let! x = gate.Task\n        return x + 1")
+        |> expectApplied
+
+        let suspended = run ()
+        Assert.False(suspended.Wait(TimeSpan.FromMilliseconds 300.0), "The task finished without its await.")
+
+        edit running (backgroundTaskSource variant "        do! Task.Yield()\n        let! x = gate.Task\n        return x + 100")
+        |> expectRestartWith "state machine"
+
+        edit running (backgroundTaskSource variant "        let! x = gate.Task\n        return x + 100")
+        |> expectApplied
+
+        invoke running.Assembly "release" |> ignore
+        Assert.Equal(105, resultOf suspended)
+        Assert.Equal(2, invoke running.Assembly "startCount" :?> int)
+
+    /// A closure that Task.Run starts can start a state machine that the method constructed before the
+    /// update, so a new captured value, which only the method sets, would read as its default. A method
+    /// with two state machines has no single state map to give the new resume points.
+    [<Theory>]
+    [<InlineData("captured value-context", "the code that creates their instances changed")>]
+    [<InlineData("two state machines", "changed the shape of its compiler-generated class")>]
+    let ``A backgroundTask first await needs a restart when its state machine cannot be told apart, and the running code stays``
+        (variant: string)
+        (reason: string)
+        =
+        requireRuntimeUpdates ()
+
+        use running =
+            startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (backgroundTaskSource variant "        return 1")
+
+        let run () = invoke running.Assembly "run" :?> Task<int>
+        Assert.Equal(1, resultOf (run ()))
+
+        let firstAwait =
+            if variant = "two state machines" then
+                "        let! x = Task.FromResult 5\n        return x + 1"
+            else
+                "        let! x = Task.FromResult 5\n        return x + n"
+
+        edit running (backgroundTaskSource variant firstAwait) |> expectRestartWith reason
+        Assert.Equal(1, resultOf (run ()))
+        edit running (backgroundTaskSource variant "        return 2") |> expectApplied
+        Assert.Equal(2, resultOf (run ()))
+
+    let private twoAwaitSource (steps: string) =
+        $"""
+module Sample
+
+open System.Threading.Tasks
+
+let first = TaskCompletionSource<int>()
+let second = TaskCompletionSource<int>()
+let mutable runs = 0
+
+let compute () =
+    let factor = runs + 1000
+    task {{
+        runs <- runs + 1
+{steps}
+    }}
+
+let releaseFirst () = first.SetResult 1
+let releaseSecond () = second.SetResult 2
+let runCount () = runs
+"""
+
+    let private twoAwaits = "        let! a = first.Task\n        let! b = second.Task\n"
+    let private doubledAwaits = "        let! a = first.Task\n        let doubled = a * 2\n        let! b = second.Task\n"
+
+    /// A run that waits at an await already ran the code before it. A new field that the edited code
+    /// sets before that await, or reads after it, would read as its default when the run resumes, and the
+    /// same edit can be safe for a run that waits elsewhere. So an edit that gives a task that can
+    /// suspend a new field asks for a restart, and an edit without one applies.
+    [<Theory>]
+    [<InlineData("new local set before the await", false, "        let offset = runs * 1000\n        let! a = first.Task\n        let! b = second.Task\n        return a + b + offset", 30)>]
+    [<InlineData("captured value read after the await", false, "        let! a = first.Task\n        let! b = second.Task\n        return a + b + factor", 30)>]
+    [<InlineData("hoisted local of another type, run waiting before it is set", true, "        let! a = first.Task\n        let doubled = int64 a * 2L\n        let! b = second.Task\n        return int doubled + b", 40)>]
+    [<InlineData("hoisted local of another type, run waiting after it is set", true, "        let! a = first.Task\n        let doubled = int64 a * 2L\n        let! b = second.Task\n        return int doubled + b", 40)>]
+    let ``An edit that gives a suspended task a new field needs a restart, and an edit without one applies``
+        (case: string)
+        (doubled: bool)
+        (refusedSteps: string)
+        (expected: int)
+        =
+        requireRuntimeUpdates ()
+        let awaits = if doubled then doubledAwaits else twoAwaits
+        let result = if doubled then "doubled + b" else "a + b"
+
+        use running =
+            startWith [ "HotReloadDeltas"; "HotReloadClassStateMachines" ] (twoAwaitSource (awaits + $"        return {result}"))
+
+        let suspended = invoke running.Assembly "compute" :?> Task<int>
+        let waitsAtSecond = case.EndsWith("after it is set", StringComparison.Ordinal)
+
+        if waitsAtSecond then
+            invoke running.Assembly "releaseFirst" |> ignore
+            Assert.False(suspended.Wait(TimeSpan.FromMilliseconds 300.0), "The task finished without its second await.")
+
+        edit running (twoAwaitSource refusedSteps)
+        |> expectRestartWith "changed the shape of its compiler-generated class"
+
+        edit running (twoAwaitSource (awaits + $"        return ({result}) * 10")) |> expectApplied
+
+        if not waitsAtSecond then
+            invoke running.Assembly "releaseFirst" |> ignore
+
+        invoke running.Assembly "releaseSecond" |> ignore
+        Assert.Equal(expected, resultOf suspended)
+        Assert.Equal(1, invoke running.Assembly "runCount" :?> int)
