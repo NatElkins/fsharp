@@ -931,6 +931,7 @@ module InProcessCompileSessionTests =
         finally
             Environment.SetEnvironmentVariable(EnvironmentVariable, null)
 
+#if NETCOREAPP
     /// The capabilities that this runtime reports, as a host passes them to the session.
     let private runtimeCapabilities () =
         let capabilities =
@@ -939,7 +940,14 @@ module InProcessCompileSessionTests =
                 .Invoke(null, [||])
             :?> string
 
-        capabilities.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        capabilities.Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
+
+    let private createSession (checker: FSharpChecker) =
+        checker.CreateHotReloadSession(runtimeCapabilities ())
+#else
+    // .NET Framework has no runtime updates. The session gets its default capabilities.
+    let private createSession (checker: FSharpChecker) = checker.CreateHotReloadSession()
+#endif
 
     let private librarySource (generation: int) =
         $"""module Library
@@ -987,7 +995,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
             }
 
         compileProject checker options
-        let session = checker.CreateHotReloadSession(runtimeCapabilities ())
+        let session = createSession checker
 
         match session.AddProject(snapshot options) |> Async.RunSynchronouslyImmediate with
         | Ok() -> ()
@@ -1034,6 +1042,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
     let private errorNumbers (diagnostics: FSharpDiagnostic[]) =
         diagnostics |> Array.map _.ErrorNumber |> Array.distinct |> List.ofArray
 
+#if NETCOREAPP
     [<Fact>]
     let ``Successive in-process edits write the build output and apply as the disk edits do`` () =
         Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
@@ -1080,6 +1089,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
                 inProcess.Session.Commit()
                 Assert.Equal($"generation {generation}", invoke assembly "message" :?> string)
                 Assert.Equal(6 * (generation + 1), invoke assembly "total" :?> int))
+#endif
 
     [<Fact>]
     let ``EmitDelta takes the bytes of its in-process compile, also when another writer replaces the output`` () =
