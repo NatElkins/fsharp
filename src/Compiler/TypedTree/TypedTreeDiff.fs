@@ -21,6 +21,8 @@ open FSharp.Compiler.TypedTreeOps
 type SymbolKind =
     | Value
     | Entity
+    /// An instance field of a class. The stamp is the stamp of the class.
+    | Field
 
 /// Identifies the emitted method or accessor represented by a value.
 [<RequireQualifiedAccess>]
@@ -899,10 +901,27 @@ type private BindingSnapshot =
         SignatureText: string
         ConstraintsText: string
         MetadataText: string
+        /// The attributes that an update of the method's CustomAttribute rows can change.
+        AttributesText: string
         BodyIdentity: string
         IsSynthesized: bool
         IsOneTimeInitializer: bool
+        /// A module value, which compiles to a static property. Its initializer runs once, in the
+        /// initialization of its file.
+        IsModuleValue: bool
         ContainingEntity: string voption
+    }
+
+/// The instance fields of a class apart from the rest of its representation.
+type private ClassFields =
+    {
+        /// The representation without the instance fields.
+        Layout: string
+        /// Each instance field, as the representation describes it.
+        Fields: struct (string * SymbolId) list
+        /// The names that the primary constructor binds: its parameters and the values in its body.
+        /// A member that starts to read one of them makes it a field.
+        ConstructorValues: Set<string>
     }
 
 type private EntitySnapshot =
@@ -911,6 +930,7 @@ type private EntitySnapshot =
         RepresentationHash: int
         RepresentationText: string
         CompiledFullName: string voption
+        ClassFields: ClassFields voption
     }
 
 /// Holds the ordered declarations captured from one implementation file.
@@ -1002,7 +1022,21 @@ let private parameterMetadataIdentity denv (var: Val) =
                 argumentIdentity result
             ]
 
-let private bindingMetadataIdentity denv (var: Val) =
+/// True for an attribute that the compiler reads, so that an edit of it changes more than a
+/// CustomAttribute row: FSharp.Core attributes such as CompiledName, ReflectedDefinition or
+/// EntryPoint, the attributes that change callers, and the pseudo-attributes that become flags.
+let private isCompilerReadAttribute (Attrib(typeRef, _, _, _, _, _, _)) =
+    let name = compiledTyconName typeRef
+
+    name.StartsWith("Microsoft.FSharp.", StringComparison.Ordinal)
+    || name.StartsWith("System.Runtime.InteropServices.", StringComparison.Ordinal)
+    || name.StartsWith("System.Security.", StringComparison.Ordinal)
+    || name = "System.Diagnostics.ConditionalAttribute"
+    || name = "System.Runtime.CompilerServices.ExtensionAttribute"
+    || name = "System.Runtime.CompilerServices.MethodImplAttribute"
+    || name = "System.Runtime.CompilerServices.SpecialNameAttribute"
+
+let private bindingMetadataIdentity denv (var: Val) (attributes: Attribs) =
     let memberFlags =
         match var.MemberInfo with
         | None -> "none"
@@ -1035,7 +1069,7 @@ let private bindingMetadataIdentity denv (var: Val) =
             string var.IsExtensionMember
             string var.IsCompiledAsTopLevel
             var.LiteralValue |> Option.map constDigest |> Option.defaultValue "none"
-            var.Attribs |> Seq.map (attribIdentity denv) |> identityNode "attributes"
+            attributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
             parameterMetadataIdentity denv var
             typarMetadataIdentity denv methodTypars
         ]
@@ -1055,13 +1089,39 @@ let private tryExtensionReceiverName (var: Val) expr =
         receiverName expr
     | _ -> ValueNone
 
+/// The names that the primary constructor of each class binds, by the stamp of the class: the
+/// parameters of its lambdas, and the values in its body.
+let private constructorValues (bindings: ModuleOrNamespaceBinding list) =
+    let folder =
+        { ExprFolder0 with
+            valBindingSiteIntercept = fun names (_, var: Val) -> Set.add var.LogicalName names
+        }
+
+    let rec collect names expr =
+        match stripDebugPoints expr with
+        | Expr.TyLambda(_, _, body, _, _) -> collect names body
+        | Expr.Lambda(_, _, _, parameters, body, _, _) ->
+            collect
+                (parameters
+                 |> List.fold (fun names (var: Val) -> Set.add var.LogicalName names) names)
+                body
+        | body -> FoldExpr folder names body
+
+    bindings
+    |> List.choose (fun binding ->
+        match binding with
+        | ModuleOrNamespaceBinding.Binding(TBind(var, expr, _)) when var.IsIncrClassConstructor && var.IsMember ->
+            Some(var.MemberApparentEntity.Stamp, collect Set.empty expr)
+        | _ -> None)
+    |> Map.ofList
+
 let rec private snapshotModuleBinding g denv (path: string list) (snapshots: FileSnapshot) binding =
     match binding with
     | ModuleOrNamespaceBinding.Binding b -> addBinding path (snapshotBinding g denv path b) snapshots
     | ModuleOrNamespaceBinding.Module(moduleEntity, contents) ->
         let snapshots =
             if moduleEntity.IsModule then
-                let snapshot = snapshotTycon denv path moduleEntity
+                let snapshot = snapshotTycon denv path Set.empty moduleEntity
 
                 // A module and a type can share a name within one scope.
                 { snapshots with
@@ -1077,10 +1137,14 @@ and private snapshotModuleContents g denv path snapshots contents =
     | ModuleOrNamespaceContents.TMDefs defs -> (snapshots, defs) ||> List.fold (snapshotModuleContents g denv path)
     | ModuleOrNamespaceContents.TMDefLet(binding, _) -> addBinding path (snapshotBinding g denv path binding) snapshots
     | ModuleOrNamespaceContents.TMDefRec(_, _, tycons, moduleBindings, _) ->
+        let constructorValues = constructorValues moduleBindings
+
         let entitiesWithTypes =
             (snapshots.Entities, tycons)
             ||> List.fold (fun acc tycon ->
-                let snapshot = snapshotTycon denv path tycon
+                let values = constructorValues.TryFind tycon.Stamp |> Option.defaultValue Set.empty
+
+                let snapshot = snapshotTycon denv path values tycon
                 Map.add (entityKey snapshot) snapshot acc)
 
         List.fold
@@ -1136,6 +1200,21 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
     let genericArity = tryGetMethodGenericArity var
     let bodyIdentity = exprIdentity denv expr
 
+    let isOneTimeInitializer =
+        IsCompiledAsStaticProperty g var || var.IsClassConstructor
+
+    // The attributes of a method are its own CustomAttribute rows. A property or event puts them on
+    // its own row, and a module value is a property.
+    let isMethod =
+        not isOneTimeInitializer
+        && (memberKind.IsNone || memberKind = ValueSome SymbolMemberKind.Method)
+
+    let rowAttributes, readAttributes =
+        if isMethod then
+            var.Attribs |> List.partition (isCompilerReadAttribute >> not)
+        else
+            [], var.Attribs
+
     {
         Symbol =
             symbolId
@@ -1155,17 +1234,51 @@ and private snapshotBinding g denv path (TBind(var, expr, _)) =
             identityNode
                 "binding-metadata"
                 [
-                    bindingMetadataIdentity denv var
+                    bindingMetadataIdentity denv var readAttributes
                     tryExtensionReceiverName var expr |> ValueOption.defaultValue "none"
                 ]
         BodyIdentity = bodyIdentity
         IsSynthesized = var.IsCompilerGenerated
-        IsOneTimeInitializer = IsCompiledAsStaticProperty g var || var.IsClassConstructor
+        AttributesText = rowAttributes |> Seq.map (attribIdentity denv) |> identityNode "attributes"
+        IsOneTimeInitializer = isOneTimeInitializer
+        IsModuleValue = IsCompiledAsStaticProperty g var
         ContainingEntity = containingEntity
     }
 
-and private snapshotTycon denv path (tycon: Tycon) =
-    let reprText =
+and private snapshotTycon denv path (constructorValues: Set<string>) (tycon: Tycon) =
+    let fieldText (field: RecdField) =
+        let sb = StringBuilder()
+
+        sb
+            .Append("|field:")
+            .Append(field.LogicalName)
+            .Append("[")
+            .Append(field.Accessibility.AsILMemberAccess().ToString())
+            .Append(",static=")
+            .Append(field.IsStatic)
+            .Append(",mutable=")
+            .Append(field.IsMutable)
+            .Append(",volatile=")
+            .Append(field.IsVolatile)
+            .Append(",field-attributes=")
+            .Append(field.FieldAttribs |> Seq.map (attribIdentity denv) |> identityNode "attributes")
+            .Append(",property-attributes=")
+            .Append(
+                field.PropertyAttribs
+                |> Seq.map (attribIdentity denv)
+                |> identityNode "attributes"
+            )
+            .Append("]")
+        |> ignore
+
+        sb.Append("=").Append(tyToString denv field.FormalType) |> ignore
+
+        field.LiteralValue
+        |> Option.iter (fun value -> sb.Append("[literal:").Append(constDigest value).Append("]") |> ignore)
+
+        sb.ToString()
+
+    let representation (includeField: RecdField -> bool) =
         let sb = StringBuilder()
         sb.Append("kind:").Append(tycon.TypeOrMeasureKind.ToString()) |> ignore
 
@@ -1187,6 +1300,10 @@ and private snapshotTycon denv path (tycon: Tycon) =
         sb.Append("|attributes:").Append(tycon.Attribs |> Seq.map (attribIdentity denv) |> identityNode "attributes")
         |> ignore
 
+        // A self identifier on the constructor adds a field that every instance member checks.
+        if tycon.HasSelfReferentialConstructor then
+            sb.Append("|self-referential-constructor") |> ignore
+
         // Abstract slots have no body binding, so the entity owns their complete metadata identity.
         tycon.MembersOfFSharpTyconSorted
         |> Seq.filter _.IsDispatchSlot
@@ -1197,7 +1314,7 @@ and private snapshotTycon denv path (tycon: Tycon) =
                     memberRef.CompiledName None
                     tyToString denv memberRef.Type
                     typarConstraintsDigest denv memberRef.Typars
-                    bindingMetadataIdentity denv memberRef.Deref
+                    bindingMetadataIdentity denv memberRef.Deref memberRef.Attribs
                 ])
         |> Seq.sort
         |> identityNode "slots"
@@ -1252,32 +1369,8 @@ and private snapshotTycon denv path (tycon: Tycon) =
             | FSharpTyconKind.TFSharpEnum ->
                 data.fsobjmodel_rfields.FieldsByIndex
                 |> Array.iter (fun field ->
-                    sb
-                        .Append("|field:")
-                        .Append(field.LogicalName)
-                        .Append("[")
-                        .Append(field.Accessibility.AsILMemberAccess().ToString())
-                        .Append(",static=")
-                        .Append(field.IsStatic)
-                        .Append(",mutable=")
-                        .Append(field.IsMutable)
-                        .Append(",volatile=")
-                        .Append(field.IsVolatile)
-                        .Append(",field-attributes=")
-                        .Append(field.FieldAttribs |> Seq.map (attribIdentity denv) |> identityNode "attributes")
-                        .Append(",property-attributes=")
-                        .Append(
-                            field.PropertyAttribs
-                            |> Seq.map (attribIdentity denv)
-                            |> identityNode "attributes"
-                        )
-                        .Append("]")
-                    |> ignore
-
-                    sb.Append("=").Append(tyToString denv field.FormalType) |> ignore
-
-                    field.LiteralValue
-                    |> Option.iter (fun value -> sb.Append("[literal:").Append(constDigest value).Append("]") |> ignore))
+                    if includeField field then
+                        sb.Append(fieldText field) |> ignore)
             | FSharpTyconKind.TFSharpDelegate slotSig -> sb.Append("|delegate:").Append(slotSignatureIdentity denv slotSig) |> ignore
         | TILObjectRepr(TILObjectReprData(_, _, definition)) -> sb.Append("|til:").Append(definition.Name) |> ignore
         | TAsmRepr ilTy -> sb.Append("|asm:").Append(ilTy.ToString()) |> ignore
@@ -1332,11 +1425,42 @@ and private snapshotTycon denv path (tycon: Tycon) =
         with RecoverableException _ ->
             ValueNone
 
+    let reprText = representation (fun _ -> true)
+
+    let classFields =
+        match tycon.TypeReprInfo with
+        | TFSharpTyconRepr data when data.fsobjmodel_kind.IsTFSharpClass ->
+            ValueSome
+                {
+                    Layout = representation _.IsStatic
+                    Fields =
+                        [
+                            for field in data.fsobjmodel_rfields.FieldsByIndex do
+                                if not field.IsStatic then
+                                    let symbol =
+                                        symbolId
+                                            [ yield! path; tycon.LogicalName ]
+                                            field.LogicalName
+                                            tycon.Stamp
+                                            SymbolKind.Field
+                                            None
+                                            field.IsCompilerGenerated
+                                            (Some(ComputeFieldName tycon field))
+                                            None
+                                            None
+
+                                    struct (fieldText field, symbol)
+                        ]
+                    ConstructorValues = constructorValues
+                }
+        | _ -> ValueNone
+
     {
         Symbol = symbolId path tycon.LogicalName tycon.Stamp SymbolKind.Entity None false None None None
         RepresentationHash = stableHash reprText
         RepresentationText = reprText
         CompiledFullName = compiledFullName
+        ClassFields = classFields
     }
 
 and private addBinding path (snapshot: BindingSnapshot) (snapshots: FileSnapshot) =
@@ -1405,7 +1529,10 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Kind = RudeEditKind.InlineChange
                 Message = "Inline annotation changed."
             }
-    elif baseline.BodyIdentity = updated.BodyIdentity then
+    elif
+        baseline.BodyIdentity = updated.BodyIdentity
+        && baseline.AttributesText = updated.AttributesText
+    then
         Choice1Of2 ValueNone
     elif baseline.IsOneTimeInitializer then
         Choice2Of2
@@ -1415,7 +1542,8 @@ let private compareMatchedBinding (baseline: BindingSnapshot) (updated: BindingS
                 Message = "An initializer that already ran cannot be reapplied."
             }
     else
-        // Exact identities detect body changes. Only accepted body edits need hashes.
+        // An edit of the body or of the plain attributes of a method updates the method, and the
+        // emitter writes its attribute rows. Only accepted edits need hashes.
         let baselineHash = stableHash baseline.BodyIdentity
         let updatedHash = stableHash updated.BodyIdentity
         Choice1Of2(ValueSome(semanticEdit baseline SemanticEditKind.MethodBody (Some baselineHash) (Some updatedHash)))
@@ -1566,6 +1694,46 @@ let private compareBindings (baseline: Map<string, BindingSnapshot list>) (updat
         RudeEdits = rude
     }
 
+/// The instance fields that an edit adds to a class, when the class changes in no other way: the rest
+/// of its representation is the same, and its fields keep their descriptions and their order.
+let private addedInstanceFields (baseline: EntitySnapshot) (updated: EntitySnapshot) =
+    match baseline.ClassFields, updated.ClassFields with
+    | ValueSome baselineClass, ValueSome updatedClass when baselineClass.Layout = updatedClass.Layout ->
+        let baselineFields = baselineClass.Fields |> List.map (fun struct (text, _) -> text)
+
+        let held = HashSet(baselineFields, StringComparer.Ordinal)
+
+        let kept, added =
+            updatedClass.Fields
+            |> List.partition (fun struct (text, _) -> held.Contains text)
+
+        if
+            not added.IsEmpty
+            && held.Count = baselineFields.Length
+            && (kept |> List.map (fun struct (text, _) -> text)) = baselineFields
+        then
+            ValueSome(added |> List.map (fun struct (_, symbol) -> symbol))
+        else
+            ValueNone
+    | _ -> ValueNone
+
+/// The constructor value that an added field holds, when the primary constructor of the baseline
+/// class binds it already. The compiler names a field after its value, with a suffix after '@' when
+/// that name is taken.
+let private capturedConstructorValue (baseline: EntitySnapshot) (field: SymbolId) =
+    match baseline.ClassFields with
+    | ValueSome baselineClass when field.IsSynthesized ->
+        let value =
+            match field.LogicalName.IndexOf '@' with
+            | -1 -> field.LogicalName
+            | index -> field.LogicalName.Substring(0, index)
+
+        if baselineClass.ConstructorValues.Contains value then
+            ValueSome value
+        else
+            ValueNone
+    | _ -> ValueNone
+
 let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Map<string, EntitySnapshot>) =
     let rude = ResizeArray<RudeEdit>()
 
@@ -1573,13 +1741,33 @@ let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Ma
         match Map.tryFind key updated with
         | Some updatedEntity ->
             if baselineEntity.RepresentationText <> updatedEntity.RepresentationText then
-                rude.Add
-                    {
-                        Symbol = Some baselineEntity.Symbol
-                        Kind = RudeEditKind.TypeLayoutChange
-                        Message =
-                            $"Type representation changed from '{baselineEntity.RepresentationText}' to '{updatedEntity.RepresentationText}'."
-                    }
+                match addedInstanceFields baselineEntity updatedEntity with
+                | ValueSome added ->
+                    for symbol in added do
+                        rude.Add(
+                            match capturedConstructorValue baselineEntity symbol with
+                            | ValueSome value ->
+                                {
+                                    Symbol = Some symbol
+                                    Kind = RudeEditKind.TypeLayoutChange
+                                    Message =
+                                        $"The constructor already binds '{value}'. Instances built before the edit have the value, but not the field that a member now reads."
+                                }
+                            | ValueNone ->
+                                {
+                                    Symbol = Some symbol
+                                    Kind = RudeEditKind.DeclarationAdded
+                                    Message = "An instance field was added to an existing class."
+                                }
+                        )
+                | ValueNone ->
+                    rude.Add
+                        {
+                            Symbol = Some baselineEntity.Symbol
+                            Kind = RudeEditKind.TypeLayoutChange
+                            Message =
+                                $"Type representation changed from '{baselineEntity.RepresentationText}' to '{updatedEntity.RepresentationText}'."
+                        }
         | None ->
             rude.Add
                 {
@@ -1598,6 +1786,27 @@ let private compareEntities (baseline: Map<string, EntitySnapshot>) (updated: Ma
                 }
 
     rude
+
+/// True when the actions of the updated file are those of the baseline, in the same order, and the
+/// initializers of module values that the edit adds. The type initializer of the file gets the added
+/// initializers. The runtime runs it only if the class has not initialized yet, so nothing runs again,
+/// and the values of a class that has initialized start with their default values. A class without a
+/// type initializer counts as initialized once anything in the process loads it.
+let private initializesOnlyAddedValues (baseline: FileSnapshot) (updated: FileSnapshot) =
+    let addedInitializers =
+        updated.Bindings
+        |> Seq.collect (fun (KeyValue(key, snapshots)) ->
+            if baseline.Bindings.ContainsKey key then
+                Seq.empty
+            else
+                snapshots
+                |> Seq.filter _.IsModuleValue
+                |> Seq.map (fun _ -> identityNode "initializer" [ key ]))
+        |> fun actions -> HashSet(actions, StringComparer.Ordinal)
+
+    updated.ModuleActions
+    |> List.filter (fun struct (_, action) -> not (addedInitializers.Contains action))
+    |> (=) baseline.ModuleActions
 
 /// Compares checked files without code emission. Identity resolution propagates cancellation.
 let diffImplementationFile (g: TcGlobals) (baseline: CheckedImplFile) (updated: CheckedImplFile) : TypedTreeDiffResult =
@@ -1621,7 +1830,10 @@ let diffImplementationFile (g: TcGlobals) (baseline: CheckedImplFile) (updated: 
                     [
                         yield! bindingDiff.RudeEdits
                         yield! entityRudeEdits
-                        if baselineSnapshots.ModuleActions <> updatedSnapshots.ModuleActions then
+                        if
+                            baselineSnapshots.ModuleActions <> updatedSnapshots.ModuleActions
+                            && not (initializesOnlyAddedValues baselineSnapshots updatedSnapshots)
+                        then
                             yield
                                 {
                                     Symbol = None

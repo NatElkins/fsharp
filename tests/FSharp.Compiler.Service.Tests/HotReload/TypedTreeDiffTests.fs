@@ -246,6 +246,25 @@ type TypedTreeDiffTests() =
     [<InlineData("let a = System.Console.ReadLine()\nlet b = System.Console.ReadLine()",
                  "let b = System.Console.ReadLine()\nlet a = System.Console.ReadLine()",
                  "Unsupported")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2\ndo first <- 3", "Unsupported")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 2\nlet mutable second = 2", "Unsupported")>]
+    [<InlineData("let mutable first = 1\nlet mutable other = 3",
+                 "let mutable other = 3\nlet mutable first = 1\nlet mutable second = 2",
+                 "Unsupported")>]
+    [<InlineData("let mutable total = 1", "[<System.ComponentModel.Description(\"a\")>]\nlet mutable total = 1", "SignatureChange")>]
+    [<InlineData("let f () = 1", "[<ReflectedDefinition>]\nlet f () = 1", "SignatureChange")>]
+    [<InlineData("type C() =\n    member _.P = 1",
+                 "type C() =\n    [<System.ComponentModel.Description(\"a\")>]\n    member _.P = 1",
+                 "SignatureChange")>]
+    [<InlineData("[<Struct; NoComparison; NoEquality>]\ntype S =\n    val X: int",
+                 "[<Struct; NoComparison; NoEquality>]\ntype S =\n    val X: int\n    val Y: int",
+                 "TypeLayoutChange")>]
+    [<InlineData("type C() =\n    member _.M() = 1",
+                 "type C() =\n    [<DefaultValue>] static val mutable private S: int\n    member _.M() = 1",
+                 "TypeLayoutChange")>]
+    [<InlineData("type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1",
+                 "type C() =\n    [<DefaultValue>] val mutable Slot: string\n    member _.M() = 1",
+                 "TypeLayoutChange")>]
     member _.``edits to inferred signatures, entities or startup order require restart``
         (before: string, after: string, expectedKind: string)
         =
@@ -262,6 +281,68 @@ type TypedTreeDiffTests() =
         let changed = harness.Diff baseline (compile after)
         Assert.Empty(changed.SemanticEdits)
         Assert.Contains(changed.RudeEdits, fun edit -> string edit.Kind = expectedKind)
+
+    /// The edits also update the constructor and the member, so they are not restart-only.
+    [<Theory>]
+    [<InlineData("type C(name: string) =\n    member _.M() = \"\"", "type C(name: string) =\n    member _.M() = name", "binds 'name'")>]
+    [<InlineData("type C() =\n    let start = 5\n    member _.M() = 1", "type C() =\n    let start = 5\n    member _.M() = start", "binds 'start'")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() as this =\n    member _.M() = 1", "self-referential-constructor")>]
+    member _.``a field for a value that instances already hold, or for a self identifier, changes the layout``
+        (before: string, after: string, reason: string)
+        =
+        use harness = new DiffTestHarness()
+
+        let compile declaration =
+            harness.Rewrite("module Library\nlet unchanged () = ()\n" + declaration + "\n")
+            harness.Compile()
+
+        let changed = harness.Diff (compile before) (compile after)
+
+        Assert.Contains(
+            changed.RudeEdits,
+            fun edit -> edit.Kind = RudeEditKind.TypeLayoutChange && edit.Message.IndexOf(reason, StringComparison.Ordinal) >= 0
+        )
+
+    [<Theory>]
+    [<InlineData("let f () = 1", "[<System.ComponentModel.Description(\"a\")>]\nlet f () = 1", "f")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<System.Obsolete(\"b\")>]\n    member _.M() = 1", "M")>]
+    member _.``an edit of the plain attributes of a method updates the method`` (before: string, after: string, expectedMethod: string) =
+        use harness = new DiffTestHarness()
+
+        let compile declaration =
+            harness.Rewrite("module Library\nlet unchanged () = ()\n" + declaration + "\n")
+            harness.Compile()
+
+        let result = harness.Diff (compile before) (compile after)
+        Assert.Empty(result.RudeEdits)
+        let edit = Assert.Single(result.SemanticEdits)
+        Assert.Equal(SemanticEditKind.MethodBody, edit.Kind)
+        Assert.Equal(expectedMethod, edit.Symbol.LogicalName)
+
+    [<Theory>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    [<DefaultValue>] val mutable Slot: int\n    member _.M() = 1", "Field", "Slot")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let mutable total = 1\n    member _.M() = total", "Field", "total")>]
+    [<InlineData("type C() =\n    member _.M() = 1", "type C() =\n    let start = 5\n    member _.M() = start", "Field", "start")>]
+    [<InlineData("", "let mutable total = 41", "Value", "total")>]
+    [<InlineData("let mutable first = 1", "let mutable first = 1\nlet mutable second = 2", "Value", "second")>]
+    [<InlineData("do printfn \"a\"\nlet mutable first = 1",
+                 "do printfn \"a\"\nlet mutable second = 2\nlet mutable first = 1",
+                 "Value",
+                 "second")>]
+    member _.``an instance field of a class or a value that adds to the initialization of a file is a declaration addition``
+        (before: string, after: string, kind: string, name: string)
+        =
+        use harness = new DiffTestHarness()
+
+        let compile declaration =
+            harness.Rewrite("module Library\nlet unchanged () = ()\n" + declaration + "\n")
+            harness.Compile()
+
+        let changed = harness.Diff (compile before) (compile after)
+        let edit = Assert.Single(changed.RudeEdits)
+        Assert.Equal(RudeEditKind.DeclarationAdded, edit.Kind)
+        Assert.Equal(kind, string edit.Symbol.Value.Kind)
+        Assert.Equal(name, edit.Symbol.Value.LogicalName)
 
     [<Theory>]
     [<InlineData("type C() =\n    static let x = 1\n    member _.M() = x + 1", "type C() =\n    static let x = 1\n    member _.M() = x + 2", "M")>]
@@ -727,11 +808,12 @@ module Library =
         Assert.Contains(result.RudeEdits, fun edit -> edit.Kind = RudeEditKind.SignatureChange)
 
     [<Fact>]
-    member _.``attribute payload change fails closed`` () =
+    member _.``attribute payload change of a module value fails closed`` () =
+        // A module value puts its attributes on a property, which a method update does not write.
         use harness = new DiffTestHarness()
-        harness.Rewrite("module Library\n[<System.Obsolete(\"before\")>]\nlet value () = 1\n")
+        harness.Rewrite("module Library\n[<System.Obsolete(\"before\")>]\nlet value = System.Random().Next()\n")
         let baseline = harness.Compile()
-        harness.Rewrite("module Library\n[<System.Obsolete(\"after\")>]\nlet value () = 1\n")
+        harness.Rewrite("module Library\n[<System.Obsolete(\"after\")>]\nlet value = System.Random().Next()\n")
         let updated = harness.Compile()
 
         let result = harness.Diff baseline updated
