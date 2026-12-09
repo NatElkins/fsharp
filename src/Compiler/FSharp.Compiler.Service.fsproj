@@ -496,6 +496,7 @@
     <Compile Include="CodeGen\HotReloadBaseline.fs" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fsi" />
     <Compile Include="CodeGen\IlxDeltaEmitter.fs" />
+    <Compile Include="HotReload\BuildOutput.fs" />
     <Compile Include="Driver\FxResolver.fsi" />
     <Compile Include="Driver\FxResolver.fs" />
     <Compile Include="DependencyManager/AssemblyResolveHandler.fsi">
