@@ -941,3 +941,67 @@ let ``An added CLIEvent waits for its capability, then adds, fires and removes h
     trigger "raiseOther"
     Assert.Equal(3, hits.Value)
 #endif
+
+#if NETCOREAPP
+let private renameSource (compute: string) (computeBody: string) (unused: string) (subtract: string) =
+    $"\nmodule Sample.Renames\n\nlet compute ({compute}: int) = {computeBody}\nlet unused ({unused}: int) = 42\nlet subtract {subtract} = a - b\n"
+
+/// A rename updates the Param rows of the method in place, as Roslyn's deltas do, and needs
+/// UpdateParameters. A swap of two parameters of the same type is a rename of both. Reflection
+/// caches the parameters of a method, so each update clears the caches of the types it names, as
+/// the hot reload agent does.
+[<FactForNETCOREAPP>]
+let ``A parameter rename waits for UpdateParameters, then renames the parameters in each generation`` () =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+
+    let project =
+        Project(checker, TestFramework.createTemporaryDirectory().FullName, "ParameterRename", renameSource "x" "x + 1" "x" "(a: int) (b: int)")
+
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+    let renames = assembly.GetType("Sample.Renames")
+    let call name (arguments: int list) = renames.GetMethod(name).Invoke(null, arguments |> List.map box |> List.toArray) :?> int
+    let names method = renames.GetMethod(method: string).GetParameters() |> Array.map _.Name |> Array.toList
+
+    project.Edit(session, renameSource "renamed" "renamed + 1" "x" "(a: int) (b: int)")
+    |> expectCapabilityRefusal "UpdateParameters"
+
+    session.Commit()
+    Assert.Equal<string list>([ "x" ], names "compute")
+    session.UpdateCapabilities([ "Baseline"; "UpdateParameters" ])
+    let first = session.EmitDelta(project.Snapshot) |> Async.RunSynchronously |> expectDelta
+    Assert.Equal(1, first.UpdatedMethods.Length)
+    apply assembly first
+    HotReload.CompiledImages.clearReflectionCaches assembly first.UpdatedTypes
+    session.Commit()
+    Assert.Equal<string list>([ "renamed" ], names "compute")
+    Assert.Equal(42, call "compute" [ 41 ])
+
+    // The second generation renames the name that the first one wrote, renames the parameter of a
+    // method whose body stays the same, and swaps two parameters of the same type.
+    let second =
+        project.Edit(session, renameSource "value" "value + 1" "value" "(b: int) (a: int)")
+        |> expectDelta
+
+    Assert.Equal(3, second.UpdatedMethods.Length)
+    apply assembly second
+    HotReload.CompiledImages.clearReflectionCaches assembly second.UpdatedTypes
+    session.Commit()
+    Assert.Equal<string list>([ "value" ], names "compute")
+    Assert.Equal<string list>([ "value" ], names "unused")
+    Assert.Equal<string list>([ "b"; "a" ], names "subtract")
+    Assert.Equal(42, call "compute" [ 41 ])
+    Assert.Equal(42, call "unused" [ 1 ])
+    Assert.Equal(-2, call "subtract" [ 5; 3 ])
+
+    // A rename together with a change of the parameter types changes the signature.
+    match project.Edit(session, renameSource "value" "value + 1" "value" "(a: int64) (b: int64)") with
+    | Result.Error(FSharpHotReloadError.UnsupportedEdit [ edit ]) ->
+        Assert.Equal("FSHRDL001", edit.Id)
+        Assert.Equal(Some "Sample.Renames.subtract", edit.SymbolName)
+    | other -> failwithf "Expected the change of types to be refused, got %A" other
+
+    Assert.Equal<string list>([ "b"; "a" ], names "subtract")
+#endif

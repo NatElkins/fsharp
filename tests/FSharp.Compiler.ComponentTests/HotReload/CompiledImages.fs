@@ -151,13 +151,11 @@ let mdvDump (assemblyName: string) (original: Image) (deltas: IlxDelta list) =
         dump
 
 #if NETCOREAPP
-/// Applies the delta, then clears the reflection caches of the updated types, as the hot reload
-/// agent does with the handlers that System.Private.CoreLib names.
-let applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
-    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
-
+/// Clears the reflection caches of the types that an update changed, as the hot reload agent does
+/// after an update with the handlers that System.Private.CoreLib names.
+let clearReflectionCaches (assembly: Assembly) (updatedTypeTokens: int list) =
     let updatedTypes =
-        delta.UpdatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
+        updatedTypeTokens |> List.map assembly.ManifestModule.ResolveType |> List.toArray
 
     for handler in typeof<obj>.Assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>() do
         let flags = BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Static
@@ -165,4 +163,9 @@ let applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
         match handler.HandlerType.GetMethod("ClearCache", flags, null, [| typeof<Type[]> |], null) with
         | null -> ()
         | clearCache -> clearCache.Invoke(null, [| box updatedTypes |]) |> ignore
+
+/// Applies the delta, then clears the reflection caches of the updated types.
+let applyWithHandlers (assembly: Assembly) (delta: IlxDelta) =
+    MetadataUpdater.ApplyUpdate(assembly, ReadOnlySpan delta.Metadata, ReadOnlySpan delta.IL, ReadOnlySpan(Option.defaultValue [||] delta.Pdb))
+    clearReflectionCaches assembly delta.UpdatedTypeTokens
 #endif
