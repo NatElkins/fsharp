@@ -308,10 +308,10 @@ type FSharpHotReloadSession
         }
 
     /// Writes the output of a tracked project in process when FSHARP_HOTRELOAD_INPROCESS_COMPILE is set.
-    /// Ok true: the compile wrote the output. Ok false: the build supplies it.
+    /// Ok(ValueSome binary): the bytes that the compile wrote. Ok ValueNone: the build supplies the output.
     let compileInProcess key (projectSnapshot: FSharpProjectSnapshot) projectResults outputPath =
         if not (InProcessCompile.isEnabled ()) then
-            Ok false
+            Ok ValueNone
         elif (store.TryGetSession key).IsNone then
             // An untracked project gets NoActiveSession with its output untouched.
             Error FSharpHotReloadError.NoActiveSession
@@ -319,14 +319,15 @@ type FSharpHotReloadSession
             let sourceFiles = [ for file in projectSnapshot.SourceFiles -> file.FileName ]
 
             match InProcessCompile.compile projectResults sourceFiles outputPath with
-            | InProcessCompile.InProcessCompileResult.Written -> Ok true
-            | InProcessCompile.InProcessCompileResult.NotWritten _ -> Ok false
+            | InProcessCompile.InProcessCompileResult.Written binary -> Ok(ValueSome binary)
+            | InProcessCompile.InProcessCompileResult.NotWritten _ -> Ok ValueNone
             | InProcessCompile.InProcessCompileResult.Failed errors -> Error(FSharpHotReloadError.CompilationFailed errors)
             | InProcessCompile.InProcessCompileResult.PartlyWritten reason ->
-                Error(FSharpHotReloadError.DeltaEmissionFailed $"The in-process compile changed the output before it failed: {reason}")
+                Error(FSharpHotReloadError.DeltaEmissionFailed $"The output changed during an in-process compile that failed: {reason}")
 
     /// The external build writes the output.
-    let fromBuild (_: FSharpCheckProjectResults) (_: string) : Result<bool, FSharpHotReloadError> = Ok false
+    let fromBuild (_: FSharpCheckProjectResults) (_: string) : Result<FSharp.Compiler.Driver.WrittenBinary voption, FSharpHotReloadError> =
+        Ok ValueNone
 
     /// Checks the project, lets writeOutput write its output, then reads the output that the check must match.
     let readBuild (projectSnapshot: FSharpProjectSnapshot) opName (outputPath: string option) action writeOutput =
@@ -343,22 +344,24 @@ type FSharpHotReloadSession
                     else
                         writeOutput projectResults outputPath
 
+                let read image pdb =
+                    let g, files = implementationFiles projectResults
+                    let closures = closureOccurrences projectSnapshot projectResults
+                    Ok(outputPath, g, files, closures, image, pdb)
+
                 match written with
                 | Error error -> return Error error
-                | Ok _ when not (File.Exists outputPath) ->
+                // The bytes that the in-process compile wrote, which another writer of the files cannot change.
+                | Ok(ValueSome(binary: FSharp.Compiler.Driver.WrittenBinary)) -> return read binary.Image (ValueOption.toOption binary.Pdb)
+                | Ok ValueNone when not (File.Exists outputPath) ->
                     return Error(FSharpHotReloadError.DeltaEmissionFailed $"Output assembly '{outputPath}' was not found. {action}")
-                | Ok written ->
-                    // Only an external writer can still be writing the output.
-                    if not written then
-                        do! FSharpHotReloadFileSystem.waitForStableFile outputPath
+                | Ok ValueNone ->
+                    // An external build can still be writing the output.
+                    do! FSharpHotReloadFileSystem.waitForStableFile outputPath
 
                     match FSharpHotReloadFileSystem.tryReadAllBytes File.ReadAllBytes outputPath with
                     | None -> return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to read the output assembly '{outputPath}'.")
-                    | Some image ->
-                        let pdb = FSharpHotReloadFileSystem.tryReadMatchingPdb image outputPath
-                        let g, files = implementationFiles projectResults
-                        let closures = closureOccurrences projectSnapshot projectResults
-                        return Ok(outputPath, g, files, closures, image, pdb)
+                    | Some image -> return read image (FSharpHotReloadFileSystem.tryReadMatchingPdb image outputPath)
         }
 
     /// <summary>

@@ -1115,10 +1115,64 @@ let main5
         refAssemblySignatureHash
     )
 
+/// The image and the separate PDB that a compile wrote to their files.
+[<NoEquality; NoComparison>]
+type WrittenBinary =
+    {
+        Image: byte[]
+        /// ValueNone when the compile wrote no separate PDB file.
+        Pdb: byte[] voption
+    }
+
+/// How main6 writes the main binary.
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
+type BinaryTarget =
+    /// The files, as ILBinaryWriter.WriteILBinaryFile writes them.
+    | Files
+    /// The files, from the bytes that ILBinaryWriter.WriteILBinaryInMemory writes, which main6 returns.
+    | FilesFromMemory
+    /// A dynamic assembly in place of the files.
+    | DynamicAssembly of create: (TcConfig * TcGlobals * string * ILModuleDef -> unit)
+
+/// Writes the binary in memory, then the image and the separate PDB to the files that
+/// ILBinaryWriter.WriteILBinaryFile writes, and returns the bytes of the files.
+let private writeBinaryFromMemory (options: ILBinaryWriter.options) ilModule normalizeAssemblyRefs =
+    let image, pdb =
+        ILBinaryWriter.WriteILBinaryInMemory(options, ilModule, normalizeAssemblyRefs)
+
+    let stream =
+        try
+            let directory = FileSystem.GetDirectoryNameShim options.outfile
+
+            if not (FileSystem.DirectoryExistsShim directory) then
+                FileSystem.DirectoryCreateShim directory |> ignore
+
+            FileSystem.OpenFileForWriteShim(options.outfile, FileMode.Create, FileAccess.Write, FileShare.Read)
+        with _ ->
+            failwith ("Could not open file for writing (binary mode): " + options.outfile)
+
+    do
+        use stream = stream
+        stream.Write(image, 0, image.Length)
+
+    match options.pdbfile, pdb with
+    | Some pdbfile, Some pdb ->
+        try
+            FileSystem.FileDeleteShim pdbfile
+        with _ ->
+            ()
+
+        use stream =
+            FileSystem.OpenFileForWriteShim(pdbfile, fileMode = FileMode.Create, fileAccess = FileAccess.ReadWrite)
+
+        stream.Write(pdb, 0, pdb.Length)
+        { Image = image; Pdb = ValueSome pdb }
+    | _ -> { Image = image; Pdb = ValueNone }
+
 /// Sixth phase of compilation.
 ///   -  write the binaries
 let main6
-    dynamicAssemblyCreator
+    (target: BinaryTarget)
     (Args(ctok,
           tcConfig,
           tcImports: TcImports,
@@ -1154,8 +1208,11 @@ let main6
             | _ -> aref
         | None -> aref
 
-    match dynamicAssemblyCreator with
-    | None ->
+    let mutable written = ValueNone
+
+    match target with
+    | BinaryTarget.Files
+    | BinaryTarget.FilesFromMemory ->
         try
             match tcConfig.emitMetadataAssembly with
             | MetadataAssemblyGeneration.None -> ()
@@ -1204,7 +1261,7 @@ let main6
             | MetadataAssemblyGeneration.ReferenceOnly -> ()
             | _ ->
                 try
-                    ILBinaryWriter.WriteILBinaryFile(
+                    let options: ILBinaryWriter.options =
                         {
                             ilg = tcGlobals.ilg
                             outfile = outfile
@@ -1229,16 +1286,18 @@ let main6
                                 match hotReloadCodegen with
                                 | ValueSome codegen -> HotReloadCompile.methodDebugInfoRows codegen ilxMainModule
                                 | ValueNone -> Map.empty
-                        },
-                        ilxMainModule,
-                        normalizeAssemblyRefs
-                    )
+                        }
+
+                    match target with
+                    | BinaryTarget.FilesFromMemory ->
+                        written <- ValueSome(writeBinaryFromMemory options ilxMainModule normalizeAssemblyRefs)
+                    | _ -> ILBinaryWriter.WriteILBinaryFile(options, ilxMainModule, normalizeAssemblyRefs)
                 with Failure msg ->
                     error (Error(FSComp.SR.fscProblemWritingBinary (outfile, msg), rangeCmdArgs))
         with e ->
             errorRecoveryNoRange e
             exiter.Exit 1
-    | Some da -> da (tcConfig, tcGlobals, outfile, ilxMainModule)
+    | BinaryTarget.DynamicAssembly create -> create (tcConfig, tcGlobals, outfile, ilxMainModule)
 
     AbortOnError(diagnosticsLogger, exiter)
 
@@ -1251,31 +1310,76 @@ let main6
         CopyFSharpCore(outfile, tcConfig.referencedDLLs)
 
     ReportTime tcConfig "Exiting"
+    written
+
+/// The configuration and the output names of a compile of a project that FCS has already checked.
+[<NoEquality; NoComparison>]
+type CheckedProjectOutputs =
+    {
+        TcConfig: TcConfig
+        /// The binary as fsc names it, which can be relative to the project folder.
+        OutFile: string
+        /// The PDB as fsc names it, which is a file of its own unless the binary embeds it.
+        PdbFile: string option
+    }
+
+    /// The binary, as main6 makes its name absolute.
+    member outputs.Binary = outputs.TcConfig.MakePathAbsolute outputs.OutFile
+
+    /// The PDB, as main6 makes its name absolute.
+    member outputs.Pdb =
+        outputs.PdbFile
+        |> Option.map (outputs.TcConfig.MakePathAbsolute >> FileSystem.GetFullPathShim)
+
+    /// The reference assembly, with a relative name taken in the project folder.
+    member outputs.ReferenceAssembly =
+        match outputs.TcConfig.emitMetadataAssembly with
+        | MetadataAssemblyGeneration.ReferenceOut path -> Some path
+        | _ -> None
+
+    /// The XML documentation file, as main2 makes its name absolute.
+    member outputs.XmlDoc =
+        outputs.TcConfig.xmlDocOutputFile
+        |> Option.map outputs.TcConfig.MakePathAbsolute
+
+/// Decides the outputs that fsc writes for outfile, as it decides them for the options of the check.
+let DecideCheckedProjectOutputs (tcConfig: TcConfig, sourceFiles, outfile: string) =
+    // FCS creates its configuration without the settings that main1 pins for the compile.
+    let tcConfigB = tcConfig.CloneToBuilder()
+    tcConfigB.outputFile <- Some outfile
+    applyHotReloadOptions tcConfigB
+    let outfile, pdbfile, _ = tcConfigB.DecideNames sourceFiles
+
+    // fsc writes a relative reference assembly path in its working folder, the project folder in a build.
+    match tcConfigB.emitMetadataAssembly with
+    | MetadataAssemblyGeneration.ReferenceOut path when not (FileSystem.IsPathRootedShim path) ->
+        tcConfigB.emitMetadataAssembly <- MetadataAssemblyGeneration.ReferenceOut(Path.Combine(tcConfigB.implicitIncludeDir, path))
+    | _ -> ()
+
+    {
+        TcConfig = TcConfig.Create(tcConfigB, validate = false)
+        OutFile = outfile
+        PdbFile = pdbfile
+    }
 
 /// Writes the output of a project that FCS has already checked, through the phases that fsc runs after
 /// type checking, so the output is the one fsc writes for the same options.
 let CompileFromCheckedProject
     (
         ctok,
-        tcConfig: TcConfig,
+        outputs: CheckedProjectOutputs,
         tcGlobals: TcGlobals,
         tcImports: TcImports,
         generatedCcu: CcuThunk,
         typedImplFiles,
         topAttrs,
-        sourceFiles,
-        outfile: string,
+        sourceFiles: string list,
         diagnosticsLogger,
         exiter: Exiter
     ) =
-    // FCS creates its configuration without the settings that main1 pins for the compile.
-    let tcConfigB = tcConfig.CloneToBuilder()
-    tcConfigB.outputFile <- Some outfile
-    applyHotReloadOptions tcConfigB
-    let outfile, pdbfile, _ = tcConfigB.DecideNames sourceFiles
+    let tcConfig = outputs.TcConfig
     // The checked CCU took its name from the options that FCS checked with, as in TypeCheck.
     let assemblyName = generatedCcu.AssemblyName
-    let tcConfig = TcConfig.Create(tcConfigB, validate = false)
     AbortOnError(diagnosticsLogger, exiter)
 
     let frameworkTcImports = tcImports.Base |> Option.defaultValue tcImports
@@ -1294,8 +1398,8 @@ let CompileFromCheckedProject
         typedImplFiles,
         topAttrs,
         tcConfig,
-        outfile,
-        pdbfile,
+        outputs.OutFile,
+        outputs.PdbFile,
         assemblyName,
         diagnosticsLogger,
         exiter,
@@ -1305,7 +1409,7 @@ let CompileFromCheckedProject
     |> main3
     |> main4 (None, None)
     |> main5
-    |> main6 None
+    |> main6 BinaryTarget.FilesFromMemory
 
 /// The main (non-incremental) compilation entry point used by fsc.exe
 let CompileFromCommandLineArguments
@@ -1339,4 +1443,9 @@ let CompileFromCommandLineArguments
     |> main3
     |> main4 (tcImportsCapture, dynamicAssemblyCreator)
     |> main5
-    |> main6 dynamicAssemblyCreator
+    |> main6 (
+        match dynamicAssemblyCreator with
+        | Some create -> BinaryTarget.DynamicAssembly create
+        | None -> BinaryTarget.Files
+    )
+    |> ignore

@@ -55,22 +55,58 @@ val CompileFromCommandLineArguments:
     dynamicAssemblyCreator: (TcConfig * TcGlobals * string * ILModuleDef -> unit) option ->
         unit
 
-/// Writes the output of a project that FCS has already checked to outfile, through the phases that fsc
-/// runs after type checking. main2 adds the assembly attributes to the contents of generatedCcu, so the
-/// caller passes a CCU of its own.
+/// The image and the separate PDB that a compile wrote to their files.
+[<NoEquality; NoComparison>]
+type WrittenBinary =
+    {
+        Image: byte[]
+        /// ValueNone when the compile wrote no separate PDB file.
+        Pdb: byte[] voption
+    }
+
+/// The configuration and the output names of a compile of a project that FCS has already checked.
+[<NoEquality; NoComparison>]
+type CheckedProjectOutputs =
+    {
+        TcConfig: TcConfig
+        /// The binary as fsc names it, which can be relative to the project folder.
+        OutFile: string
+        /// The PDB as fsc names it, which is a file of its own unless the binary embeds it.
+        PdbFile: string option
+    }
+
+    /// The binary, as main6 makes its name absolute.
+    member Binary: string
+
+    /// The PDB, as main6 makes its name absolute.
+    member Pdb: string option
+
+    /// The reference assembly, with a relative name taken in the project folder.
+    member ReferenceAssembly: string option
+
+    /// The XML documentation file, as main2 makes its name absolute.
+    member XmlDoc: string option
+
+/// Decides the outputs that fsc writes for outfile, as it decides them for the options of the check.
+val DecideCheckedProjectOutputs:
+    tcConfig: TcConfig * sourceFiles: string list * outfile: string -> CheckedProjectOutputs
+
+/// Writes the outputs of a project that FCS has already checked, through the phases that fsc runs after
+/// type checking, and returns the bytes of the binary and its PDB, or ValueNone when the options write only a
+/// reference assembly. main2 adds the assembly attributes to the contents of generatedCcu, so the caller passes a
+/// CCU of its own.
 val CompileFromCheckedProject:
     ctok: CompilationThreadToken *
-    tcConfig: TcConfig *
+    outputs: CheckedProjectOutputs *
     tcGlobals: TcGlobals *
     tcImports: TcImports *
     generatedCcu: FSharp.Compiler.TypedTree.CcuThunk *
     typedImplFiles: FSharp.Compiler.TypedTree.CheckedImplFile list *
     topAttrs: FSharp.Compiler.CheckDeclarations.TopAttribs *
     sourceFiles: string list *
-    outfile: string *
     diagnosticsLogger: DiagnosticsLogger *
     exiter: Exiter ->
-        unit
+        WrittenBinary voption
 
 /// Read the parallelReferenceResolution flag from environment variables
 val internal getParallelReferenceResolutionFromEnvironment: unit -> ParallelReferenceResolution option

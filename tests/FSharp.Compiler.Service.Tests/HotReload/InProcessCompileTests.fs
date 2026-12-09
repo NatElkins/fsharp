@@ -12,13 +12,86 @@ open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.CodeAnalysis.ProjectSnapshot
 open FSharp.Compiler.CompilerGeneratedNameMapState
 open FSharp.Compiler.Diagnostics
+open FSharp.Compiler.DiagnosticsLogger
 open FSharp.Compiler.HotReload.InProcessCompile
+open FSharp.Compiler.IO
 open FSharp.Test
 open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.HotReload.HotReloadTestProjects
 
-/// Tests of the compile that writes a hot reload project's output from the results of its check.
+/// The FileSystem seam, through which the compile writes and deletes its outputs.
+module internal InProcessCompileFiles =
+
+    /// A stream that runs afterClose when it closes.
+    type ClosingStream(inner: Stream, afterClose: unit -> unit) =
+        inherit Stream()
+        let mutable closed = false
+
+        override _.CanRead = inner.CanRead
+        override _.CanSeek = inner.CanSeek
+        override _.CanWrite = inner.CanWrite
+        override _.Length = inner.Length
+
+        override _.Position
+            with get () = inner.Position
+            and set value = inner.Position <- value
+
+        override _.Flush() = inner.Flush()
+        override _.Read(buffer, offset, count) = inner.Read(buffer, offset, count)
+        override _.Seek(offset, origin) = inner.Seek(offset, origin)
+        override _.SetLength(value) = inner.SetLength value
+        override _.Write(buffer, offset, count) = inner.Write(buffer, offset, count)
+
+        override _.Dispose(disposing) =
+            if disposing && not closed then
+                closed <- true
+                inner.Dispose()
+                afterClose ()
+
+            base.Dispose(disposing)
+
+    /// The default file system, except that it calls beforeWrite before it deletes a file under folder or opens
+    /// one for writing, and afterWrite when a file that it opened for writing closes.
+    type WatchedWrites(folder: string, beforeWrite: string -> unit, afterWrite: string -> unit) =
+        inherit DefaultFileSystem()
+
+        let under (path: string) =
+            Path.GetFullPath(path).StartsWith(folder, StringComparison.Ordinal)
+
+        override _.FileDeleteShim(path) =
+            if under path then
+                beforeWrite (Path.GetFullPath path)
+
+            base.FileDeleteShim path
+
+        override _.OpenFileForWriteShim(path: string, ?fileMode: FileMode, ?fileAccess: FileAccess, ?fileShare: FileShare) : Stream =
+            if under path then
+                beforeWrite (Path.GetFullPath path)
+
+            let stream =
+                base.OpenFileForWriteShim(path, ?fileMode = fileMode, ?fileAccess = fileAccess, ?fileShare = fileShare)
+
+            if under path then
+                new ClosingStream(stream, fun () -> afterWrite (Path.GetFullPath path))
+            else
+                stream
+
+    /// Runs action with fileSystem as the FileSystem of the process.
+    let withFileSystem (fileSystem: IFileSystem) (action: unit -> 'T) =
+        let original = FileSystem
+        FileSystem <- fileSystem
+
+        try
+            action ()
+        finally
+            FileSystem <- original
+
+open InProcessCompileFiles
+
+/// Tests of the compile that writes a hot reload project's output from the results of its check. Some tests
+/// replace the FileSystem of the process, so the module shares the collection of the other such tests.
+[<Collection(nameof NotThreadSafeResourceCollection)>]
 module InProcessCompileTests =
 
     let private withProjectDir name (test: string -> unit) =
@@ -77,8 +150,9 @@ let point = {{| X = {offset}; Y = 2 |}}
             dllPath
             Path.ChangeExtension(dllPath, ".pdb")
             for option in extraOptions do
-                if option.StartsWith("--refout:", StringComparison.Ordinal) then
-                    option.Substring "--refout:".Length
+                for prefix in [ "--refout:"; "--doc:" ] do
+                    if option.StartsWith(prefix, StringComparison.Ordinal) then
+                        option.Substring prefix.Length
         ]
 
     let private readOutputs paths =
@@ -102,11 +176,29 @@ let point = {{| X = {offset}; Y = 2 |}}
         for (path, expectedBytes), (_, actualBytes) in List.zip expected actual do
             Assert.True(expectedBytes.AsSpan().SequenceEqual(ReadOnlySpan actualBytes), $"{Path.GetFileName path} differs from the fsc output")
 
+    let private written result =
+        match result with
+        | InProcessCompileResult.Written binary -> binary
+        | other -> failwithf "The in-process compile failed: %A" other
+
+    /// The image and PDB that the compile returns, as the files that hold them.
+    let private returned (dllPath: string) (binary: FSharp.Compiler.Driver.WrittenBinary) =
+        [ dllPath, binary.Image; Path.ChangeExtension(dllPath, ".pdb"), binary.Pdb.Value ]
+
+    let private pathMapOf projectDir =
+        $"--pathmap:{projectDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+
+    let private signingKey name =
+        Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "fsharp", "core", "signedtests", name)
+
     [<Theory>]
     [<InlineData("")>]
     [<InlineData("--test:HotReloadDeltas")>]
     [<InlineData("--always-inline+")>]
     [<InlineData("--refout")>]
+    [<InlineData("--doc")>]
+    [<InlineData("--keyfile")>]
+    [<InlineData("--delaysign")>]
     [<InlineData("--optimize+")>]
     let ``An in-process compile writes the bytes that fsc writes, also after an edit`` (option: string) =
         withProjectDir "fcs-hotreload-inprocess-parity" (fun projectDir ->
@@ -122,6 +214,9 @@ let point = {{| X = {offset}; Y = 2 |}}
                 :: match option with
                    | "" -> []
                    | "--refout" -> [ $"""--refout:{Path.Combine(projectDir, "ref", "Library.dll")}""" ]
+                   | "--doc" -> [ $"""--doc:{Path.Combine(projectDir, "Library.xml")}""" ]
+                   | "--keyfile" -> [ $"""--keyfile:{signingKey "sha1024full.snk"}""" ]
+                   | "--delaysign" -> [ "--delaysign+"; $"""--keyfile:{signingKey "sha1024delay.snk"}""" ]
                    | option -> [ option ]
 
             let checker = createChecker ()
@@ -138,12 +233,9 @@ let point = {{| X = {offset}; Y = 2 |}}
                 deleteOutputs paths
 
                 let results = check checker options
-
-                match compile results [ fsPath ] dllPath with
-                | InProcessCompileResult.Written -> ()
-                | other -> failwithf "The in-process compile failed: %A" other
-
-                assertSameBytes expected (readOutputs paths))
+                let binary = written (compile results [ fsPath ] dllPath)
+                assertSameBytes expected (readOutputs paths)
+                assertSameBytes expected[0..1] (returned dllPath binary))
 
     [<Fact>]
     let ``Parallel in-process compiles of projects that share TcGlobals each write the fsc bytes`` () =
@@ -189,10 +281,9 @@ let point = {{| X = {offset}; Y = 2 |}}
                         Async.StartAsTask(async { return compile results [ fsPath ] dllPath }))
                     |> List.map _.Result
 
-                Assert.All(results, fun result -> Assert.Equal(InProcessCompileResult.Written, result))
-
-                for struct (_, _, paths, expected, _) in projects do
-                    assertSameBytes expected (readOutputs paths))
+                for struct (_, dllPath, paths, expected, _), result in List.zip projects results do
+                    assertSameBytes expected (readOutputs paths)
+                    assertSameBytes expected (returned dllPath (written result)))
 
     [<Theory>]
     [<InlineData("")>]
@@ -220,8 +311,9 @@ let point = {{| X = {offset}; Y = 2 |}}
             let results = check checker options
 
             for _ in 1..2 do
-                Assert.Equal(InProcessCompileResult.Written, compile results [ fsPath ] dllPath)
-                assertSameBytes expected (readOutputs paths))
+                let binary = written (compile results [ fsPath ] dllPath)
+                assertSameBytes expected (readOutputs paths)
+                assertSameBytes expected (returned dllPath binary))
 
     [<Fact>]
     let ``An in-process compile reports the code generation errors that fsc reports and keeps the output`` () =
@@ -275,7 +367,7 @@ let point = {{| X = {offset}; Y = 2 |}}
                 projectOptions [ "--test:HotReloadDeltas" ] checker fsPath dllPath source
 
             let results = check checker options
-            Assert.Equal(InProcessCompileResult.Written, compile results [ fsPath ] dllPath)
+            written (compile results [ fsPath ] dllPath) |> ignore
 
             let compilerGlobalState =
                 results.CompilationData.Value.TcGlobals.CompilerGlobalState.Value
@@ -319,6 +411,198 @@ let point = {{| X = {offset}; Y = 2 |}}
             | other -> failwithf "Expected a compile that does not write, got %A" other
 
             Assert.False(File.Exists dllPath))
+
+    [<Theory>]
+    [<InlineData("")>]
+    [<InlineData("--test:HotReloadDeltas")>]
+    let ``An in-process compile writes the fsc outputs at paths relative to the project folder`` (option: string) =
+        withProjectDir "fcs-hotreload-inprocess-relative" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            // A name that no folder has, so that a write in the working folder shows.
+            let folder = $"out{Guid.NewGuid():N}"
+            let dllPath = Path.Combine(projectDir, folder, "Library.dll")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let checker = createChecker ()
+
+            let optionsIn (root: string) =
+                [
+                    pathMapOf projectDir
+                    $"""--refout:{Path.Combine(root, folder, "ref", "Library.dll")}"""
+                    $"""--doc:{Path.Combine(root, folder, "Library.xml")}"""
+                    if option <> "" then
+                        option
+                ]
+
+            // fsc in the project folder, as MSBuild runs it, writes the files that these names give. It writes the
+            // XML doc first and does not make its folder, which MSBuild makes.
+            Directory.CreateDirectory(Path.GetDirectoryName dllPath) |> ignore
+            let absolute = projectOptions (optionsIn projectDir) checker fsPath dllPath source
+            compileProject checker absolute
+            let paths = outputs dllPath (optionsIn projectDir)
+            let expected = readOutputs paths
+            deleteOutputs paths
+
+            // The check has the relative names that MSBuild passes, and the PDB takes its name from the binary.
+            let relative = projectOptions (optionsIn "") checker fsPath dllPath source
+            let binary = written (compile (check checker relative) [ fsPath ] (Path.Combine(folder, "Library.dll")))
+            assertSameBytes expected (readOutputs paths)
+            assertSameBytes expected[0..1] (returned dllPath binary)
+            Assert.False(Directory.Exists(Path.Combine(Directory.GetCurrentDirectory(), folder))))
+
+    [<Theory>]
+    [<InlineData("--refonly")>]
+    [<InlineData("--sig")>]
+    [<InlineData("--pdb")>]
+    let ``An in-process compile leaves outputs that it cannot write as fsc does to the build`` (option: string) =
+        withProjectDir "fcs-hotreload-inprocess-unsupported" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let checker = createChecker ()
+
+            let extraOptions =
+                match option with
+                | "--sig" -> [ $"""--sig:{Path.Combine(projectDir, "Library.fsi")}""" ]
+                // ilwrite.fs writes this PDB over the binary.
+                | "--pdb" -> [ $"--pdb:{dllPath}" ]
+                | option -> [ option ]
+
+            let options = projectOptions extraOptions checker fsPath dllPath source
+
+            match compile (check checker options) [ fsPath ] dllPath with
+            | InProcessCompileResult.NotWritten _ -> ()
+            | other -> failwithf "Expected a compile that does not write, got %A" other
+
+            Assert.Equal<string[]>([| fsPath |], Directory.GetFiles(projectDir, "*", SearchOption.AllDirectories)))
+
+    [<Fact>]
+    let ``An output rewritten with its length and write time kept counts as changed`` () =
+        withProjectDir "fcs-hotreload-inprocess-content" (fun projectDir ->
+            let path = Path.Combine(projectDir, "Library.dll")
+            File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
+            let writeTime = File.GetLastWriteTimeUtc path
+            let before = outputContent path
+
+            // A coarse file system gives a write in the same tick the same time.
+            File.WriteAllBytes(path, [| 1uy; 2uy; 4uy |])
+            File.SetLastWriteTimeUtc(path, writeTime)
+            Assert.False(sameContent before (outputContent path))
+
+            File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
+            Assert.True(sameContent before (outputContent path))
+            Assert.False(sameContent before (outputContent (Path.Combine(projectDir, "Missing.dll"))))
+            Assert.True(sameContent (outputContent (Path.Combine(projectDir, "Missing.dll"))) OutputContent.Missing))
+
+#if NETCOREAPP
+    [<Fact>]
+    let ``An output in a folder that cannot be read counts as unknown, not as missing`` () =
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "The test denies access with a Unix file mode.")
+
+        withProjectDir "fcs-hotreload-inprocess-denied" (fun projectDir ->
+            let folder = Path.Combine(projectDir, "bin")
+            Directory.CreateDirectory folder |> ignore
+            let path = Path.Combine(folder, "Library.dll")
+            File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
+            File.SetUnixFileMode(folder, UnixFileMode.None)
+
+            try
+                // File.Exists gives false, as it does for a file that is not there.
+                Assert.SkipWhen(File.Exists path, "The process can read the folder without permission.")
+                Assert.False(File.Exists path)
+                let content = outputContent path
+
+                match content with
+                | OutputContent.Unreadable -> ()
+                | other -> failwithf "Expected a file that cannot be read, got %A" other
+
+                Assert.False(sameContent OutputContent.Missing content)
+                Assert.False(sameContent content content)
+            finally
+                File.SetUnixFileMode(folder, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute))
+#endif
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``An in-process compile that stops after it writes the binary reports the change, also when the length and time stay``
+        (relative: bool)
+        =
+        withProjectDir "fcs-hotreload-inprocess-partial" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            let pdbPath = Path.ChangeExtension(dllPath, ".pdb")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let checker = createChecker ()
+            let options = projectOptions [ "--test:HotReloadDeltas" ] checker fsPath dllPath source
+            let results = check checker options
+            let outputPath = if relative then "Library.dll" else dllPath
+            let compiled = written (compile results [ fsPath ] outputPath)
+
+            // Old files with the length of the new ones and one other byte, from a coarse file system that gives
+            // old and new the same write time.
+            let writeTime = DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+
+            for path in [ dllPath; pdbPath ] do
+                let bytes = File.ReadAllBytes path
+                bytes[bytes.Length - 1] <- ~~~bytes[bytes.Length - 1]
+                File.WriteAllBytes(path, bytes)
+                File.SetLastWriteTimeUtc(path, writeTime)
+
+            let old = readOutputs [ dllPath; pdbPath ]
+
+            // The compile stops when it starts on the PDB, after it wrote the binary.
+            let stopAtPdb (path: string) =
+                if String.Equals(path, pdbPath, StringComparison.Ordinal) then
+                    File.SetLastWriteTimeUtc(dllPath, writeTime)
+                    raise StopProcessing
+
+            let result =
+                withFileSystem (WatchedWrites(projectDir, stopAtPdb, ignore)) (fun () -> compile results [ fsPath ] outputPath)
+
+            // Only the content tells the new binary from the old one.
+            Assert.Equal(writeTime, File.GetLastWriteTimeUtc dllPath)
+            Assert.Equal((snd old[0]).LongLength, FileInfo(dllPath).Length)
+            Assert.True((compiled.Image = File.ReadAllBytes dllPath), "The binary has the bytes of the compile.")
+            Assert.True((snd old[1] = File.ReadAllBytes pdbPath), "The PDB has its old bytes.")
+
+            match result with
+            | InProcessCompileResult.PartlyWritten _ -> ()
+            | other -> failwithf "Expected a compile that changed the output, got %A" other)
+
+    [<Fact>]
+    let ``An in-process compile returns the bytes that it wrote, also when another writer replaces the files`` () =
+        withProjectDir "fcs-hotreload-inprocess-other-writer" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            let pdbPath = Path.ChangeExtension(dllPath, ".pdb")
+            let source = librarySource 1
+            File.WriteAllText(fsPath, source)
+            let checker = createChecker ()
+
+            let options =
+                projectOptions [ pathMapOf projectDir; "--test:HotReloadDeltas" ] checker fsPath dllPath source
+
+            compileProject checker options
+            let paths = outputs dllPath []
+            let expected = readOutputs paths
+            let results = check checker options
+
+            // When the compile closes the PDB, another writer puts other files in place of both.
+            let replace (path: string) =
+                if String.Equals(path, pdbPath, StringComparison.Ordinal) then
+                    for path in paths do
+                        File.WriteAllBytes(path, [| 1uy; 2uy; 3uy |])
+
+            let binary =
+                withFileSystem (WatchedWrites(projectDir, ignore, replace)) (fun () -> written (compile results [ fsPath ] dllPath))
+
+            assertSameBytes expected (returned dllPath binary)
+
+            for path in paths do
+                Assert.True(([| 1uy; 2uy; 3uy |] = File.ReadAllBytes path), $"{Path.GetFileName path} has the bytes of the other writer."))
 
 /// Hot reload sessions that write each edit's output in process. The opt-in is a process-wide
 /// environment variable, so these tests share the collection of the other session tests.
@@ -506,6 +790,45 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
                 inProcess.Session.Commit()
                 Assert.Equal($"generation {generation}", invoke assembly "message" :?> string)
                 Assert.Equal(6 * (generation + 1), invoke assembly "total" :?> int))
+
+    [<Fact>]
+    let ``EmitDelta takes the bytes of its in-process compile, also when another writer replaces the output`` () =
+        withProjectDir "fcs-hotreload-inprocess-replaced" (fun root ->
+            let diskDir = Path.Combine(root, "disk")
+            let inProcessDir = Path.Combine(root, "inprocess")
+            let assemblyName = $"InProcessReplaced{Guid.NewGuid():N}"
+            let checker = createChecker ()
+
+            let options =
+                [
+                    $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+                    "--test:HotReloadDeltas"
+                ]
+
+            use disk = start checker diskDir assemblyName options (librarySource 0)
+            use inProcess = start checker inProcessDir assemblyName options (librarySource 0)
+            let generation0 = outputBytes inProcess
+            let pdbPath = Path.ChangeExtension(inProcess.OutputPath, ".pdb")
+
+            save disk (librarySource 1)
+            compileProject checker disk.Options
+            let diskDelta = emitOrFail disk
+            save inProcess (librarySource 1)
+
+            // When the compile closes the PDB, another writer puts the build of generation 0 back.
+            let putGeneration0Back (path: string) =
+                if String.Equals(path, pdbPath, StringComparison.Ordinal) then
+                    File.WriteAllBytes(inProcess.OutputPath, generation0[0])
+                    File.WriteAllBytes(pdbPath, generation0[1])
+
+            let inProcessDelta =
+                withFileSystem (WatchedWrites(inProcessDir, ignore, putGeneration0Back)) (fun () ->
+                    withInProcessCompile (fun () -> emitOrFail inProcess))
+
+            Assert.Equal<byte[] list>(generation0, outputBytes inProcess)
+            Assert.True(diskDelta.IL.AsSpan().SequenceEqual(ReadOnlySpan inProcessDelta.IL), "The IL deltas differ")
+            Assert.Equal<int list>(diskDelta.UpdatedMethods, inProcessDelta.UpdatedMethods)
+            Assert.NotEmpty(inProcessDelta.UpdatedMethods))
 
     [<Fact>]
     let ``An in-process edit of a later file writes the build output while the earlier file keeps its check`` () =
