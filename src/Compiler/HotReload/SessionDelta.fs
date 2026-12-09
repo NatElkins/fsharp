@@ -45,6 +45,7 @@ type SessionUpdate =
         Delta: IlxDelta voption
         AddedOrChangedMethods: AddedOrChangedMethod list
         SequencePointUpdates: FSharpSequencePointUpdates list
+        ActiveStatementUpdates: FSharpActiveStatementRemapResult list
         Pending: HotReloadProjectGeneration
     }
 
@@ -270,22 +271,33 @@ let private finish (session: HotReloadSession) fresh (lines: LineAnalysis) (delt
     if delta.IsNone && lineUpdates.IsEmpty then
         Error HotReloadError.NoChanges
     else
-        Ok
-            {
-                Delta = delta
-                AddedOrChangedMethods = delta |> ValueOption.map methodBodies |> ValueOption.defaultValue []
-                SequencePointUpdates = lineUpdates
-                Pending =
-                    {
-                        Baseline =
-                            delta
-                            |> ValueOption.map _.NextBaseline
-                            |> ValueOption.defaultValue committed.Baseline
-                        SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
-                        ImplementationFiles = fresh
-                        Output = observed
-                    }
-            }
+        match remapActiveStatements committed.SequencePoints lines.Fresh recompiled session.ActiveStatements with
+        | Error messages ->
+            let details = String.concat Environment.NewLine messages
+
+            refuse
+                [
+                    RudeEditDiagnostics.unsupported
+                        $"Updating an active statement requires restarting the application.{Environment.NewLine}{details}"
+                ]
+        | Ok activeStatementUpdates ->
+            Ok
+                {
+                    Delta = delta
+                    AddedOrChangedMethods = delta |> ValueOption.map methodBodies |> ValueOption.defaultValue []
+                    SequencePointUpdates = lineUpdates
+                    ActiveStatementUpdates = activeStatementUpdates
+                    Pending =
+                        {
+                            Baseline =
+                                delta
+                                |> ValueOption.map _.NextBaseline
+                                |> ValueOption.defaultValue committed.Baseline
+                            SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
+                            ImplementationFiles = fresh
+                            Output = observed
+                        }
+                }
 
 /// <summary>
 /// Builds the update for a project from a fresh compile: its checked implementation files, and the

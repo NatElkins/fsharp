@@ -86,6 +86,7 @@ type FSharpHotReloadDelta =
         GenerationId: Guid
         BaseGenerationId: Guid
         SequencePointUpdates: FSharpSequencePointUpdates list
+        ActiveStatementUpdates: FSharpActiveStatementRemapResult list
     }
 
 module internal FSharpHotReloadPublicMapping =
@@ -125,6 +126,7 @@ module internal FSharpHotReloadPublicMapping =
                 GenerationId = delta.GenerationId
                 BaseGenerationId = delta.BaseGenerationId
                 SequencePointUpdates = update.SequencePointUpdates
+                ActiveStatementUpdates = update.ActiveStatementUpdates
             }
         | ValueNone ->
             {
@@ -139,6 +141,7 @@ module internal FSharpHotReloadPublicMapping =
                 GenerationId = Guid.Empty
                 BaseGenerationId = Guid.Empty
                 SequencePointUpdates = update.SequencePointUpdates
+                ActiveStatementUpdates = update.ActiveStatementUpdates
             }
 
 /// <summary>
@@ -407,6 +410,14 @@ type FSharpHotReloadSession
         ensureNotDisposed ()
         store.SetCapabilities(EditAndContinueCapabilities.Parse capabilities)
 
+    /// <summary>
+    /// Replaces the session-wide active statements that the next emit remaps. Pass an empty
+    /// sequence to clear them. The host reports the break state before it emits.
+    /// </summary>
+    member _.SetActiveStatements(activeStatements: FSharpManagedActiveStatementDebugInfo seq) =
+        ensureNotDisposed ()
+        store.SetActiveStatements(List.ofSeq activeStatements)
+
     /// <summary>Identifiers of the projects the session tracks.</summary>
     member _.ProjectIdentifiers =
         ensureNotDisposed ()
@@ -415,7 +426,7 @@ type FSharpHotReloadSession
         |> List.map (fun (HotReloadProjectKey.Project(projectFileName, outputFileName)) ->
             ProjectSnapshot.FSharpProjectIdentifier(projectFileName, outputFileName))
 
-    /// The state of a project joined with the session-wide capabilities.
+    /// The state of a project joined with the session-wide capabilities and active statements.
     member internal _.TryGetProjectView(projectSnapshot: FSharpProjectSnapshot) =
         store.TryGetSession(projectKeyOfSnapshot projectSnapshot)
 

@@ -17,10 +17,10 @@ open FSharp.Test.Utilities
 
 open FSharp.Compiler.Service.Tests.Common
 
-/// Debugger line updates for edits that only move code, over ordinary builds.
+/// Debugger line updates for edits that only move code, and the remapping of active statements
+/// (a new span, MethodUpToDate, or a rude edit) for emitted deltas, over ordinary builds.
 [<Collection(nameof NotThreadSafeResourceCollection)>]
 module ActiveStatementTests =
-
 
     let private createChecker () =
         FSharpChecker.Create(
@@ -98,6 +98,63 @@ module ActiveStatementTests =
             else
                 None)
         |> Option.defaultWith (fun () -> failwithf "Method %s::%s not found in %s" declaringType methodName dllPath)
+
+    let private getModuleId (dllPath: string) =
+        use peReader = new PEReader(File.OpenRead(dllPath))
+        let metadataReader = peReader.GetMetadataReader()
+        metadataReader.GetGuid(metadataReader.GetModuleDefinition().Mvid)
+
+    /// Independent decode of a portable PDB's visible sequence points (offset plus zero-based
+    /// span, Roslyn SourceSpan convention), keyed by MethodDebugInformation row id.
+    let private decodeVisibleSequencePoints (pdbBytes: byte[]) =
+        use provider =
+            MetadataReaderProvider.FromPortablePdbImage(
+                System.Collections.Immutable.ImmutableArray.CreateRange pdbBytes
+            )
+
+        let reader = provider.GetMetadataReader()
+
+        [ for rowId in 1 .. reader.MethodDebugInformation.Count do
+              let handle = MetadataTokens.MethodDebugInformationHandle rowId
+              let info = reader.GetMethodDebugInformation(handle)
+
+              if not info.SequencePointsBlob.IsNil then
+                  let points =
+                      info.GetSequencePoints()
+                      |> Seq.filter (fun sp -> not sp.IsHidden)
+                      |> Seq.map (fun sp ->
+                          sp.Offset,
+                          { StartLine = sp.StartLine - 1
+                            StartColumn = sp.StartColumn - 1
+                            EndLine = sp.EndLine - 1
+                            EndColumn = sp.EndColumn - 1 })
+                      |> List.ofSeq
+
+                  if not points.IsEmpty then
+                      yield rowId, points ]
+        |> Map.ofList
+
+    let private mkActiveStatement
+        (moduleId: Guid)
+        (methodToken: int)
+        (ilOffset: int)
+        (frameKind: FSharpActiveStatementFrameKind)
+        =
+        { ActiveInstruction =
+            { Method = { ModuleId = moduleId; Token = methodToken; Version = 1 }
+              ILOffset = ilOffset }
+          DocumentName = None
+          SourceSpan =
+            { StartLine = 0
+              StartColumn = 0
+              EndLine = 0
+              EndColumn = 0 }
+          Flags =
+            { FrameKind = frameKind
+              IsMethodUpToDate = true
+              IsPartiallyExecuted = false
+              IsNonUserCode = false
+              IsStale = false } }
 
     let private withProject (testName: string) (action: string -> string -> unit) =
         let projectDir =
@@ -298,3 +355,350 @@ let second () = 2
             let committedLines = edit adjacentRejoinedSource
             emitAndCheck committedLines [ { OldLine = 4; NewLine = 3 } ]
             session.Commit())
+
+    // ------------------------------------------------------------------------------------------
+    // Active statement remapping
+
+    let private remapBaselineSource =
+        """namespace Sample
+
+type Type =
+    static member GetValue() = 1
+    static member Other() = 7
+"""
+
+    let private remapUpdatedSource =
+        """namespace Sample
+
+type Type =
+    static member GetValue() = 100
+    static member Other() = 7
+"""
+
+    [<Fact>]
+    let ``Active statement in an edited method remaps to the new span`` () =
+        withProject "fcs-hotreload-as-remap" (fun fsPath dllPath ->
+            File.WriteAllText(fsPath, remapBaselineSource)
+            let checker = createChecker ()
+            let projectOptions = prepareProjectOptions checker fsPath dllPath remapBaselineSource
+
+            checker.InvalidateAll()
+            compile checker projectOptions
+
+            let getValueToken = getMethodToken dllPath "Type" "GetValue"
+            let otherToken = getMethodToken dllPath "Type" "Other"
+            let moduleId = getModuleId dllPath
+
+            use session = checker.CreateHotReloadSession()
+
+            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok() -> ()
+
+            // The debugger reports a break: a LEAF frame in GetValue at IL offset 0, and a
+            // statement in the untouched Other method.
+            session.SetActiveStatements(
+                    [ mkActiveStatement moduleId getValueToken 0 FSharpActiveStatementFrameKind.Leaf
+                      mkActiveStatement moduleId otherToken 0 FSharpActiveStatementFrameKind.Leaf ]
+                )
+
+            File.WriteAllText(fsPath, remapUpdatedSource)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compile checker projectOptions
+
+            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "EmitDelta failed: %A" error
+            | Ok delta ->
+                Assert.Contains(getValueToken, delta.UpdatedMethods)
+                Assert.Equal(2, List.length delta.ActiveStatementUpdates)
+
+                let remapped =
+                    delta.ActiveStatementUpdates
+                    |> List.pick (function
+                        | FSharpActiveStatementRemapResult.Remapped update -> Some update
+                        | _ -> None)
+
+                Assert.Equal(getValueToken, remapped.Method.Token)
+                Assert.Equal(0, remapped.ILOffset)
+
+                // The statement in the untouched method reports MethodUpToDate.
+                let upToDate =
+                    delta.ActiveStatementUpdates
+                    |> List.pick (function
+                        | FSharpActiveStatementRemapResult.MethodUpToDate instruction -> Some instruction
+                        | _ -> None)
+
+                Assert.Equal(otherToken, upToDate.Method.Token)
+
+                // Cross-check the remapped span against the sequence-point table of the emitted
+                // delta PDB: GetValue is the only recompiled method, so the delta PDB carries a
+                // single MethodDebugInformation row, whose first visible point must be the span
+                // the statement was remapped to.
+                let deltaPdb =
+                    match delta.Pdb with
+                    | Some bytes -> bytes
+                    | None -> failwith "Expected the delta to carry a PDB delta"
+
+                let deltaPoints = decodeVisibleSequencePoints deltaPdb
+                let row, points = Assert.Single(Map.toSeq deltaPoints)
+                Assert.Equal(1, row)
+                let _, firstSpan = points.Head
+                Assert.Equal(firstSpan, remapped.NewSpan))
+
+    [<Fact>]
+    let ``Each project of a session receives only the active statements of its own module`` () =
+        withProject "fcs-hotreload-as-modules" (fun fsPath dllPath ->
+            let otherFsPath = Path.Combine(Path.GetDirectoryName fsPath, "Other.fs")
+            let otherDllPath = Path.Combine(Path.GetDirectoryName dllPath, "Other.dll")
+            File.WriteAllText(fsPath, remapBaselineSource)
+            File.WriteAllText(otherFsPath, lineShiftBaselineSource)
+            let checker = createChecker ()
+            let projectOptions = prepareProjectOptions checker fsPath dllPath remapBaselineSource
+            let otherOptions = prepareProjectOptions checker otherFsPath otherDllPath lineShiftBaselineSource
+
+            checker.InvalidateAll()
+            compile checker projectOptions
+            compile checker otherOptions
+
+            use session = checker.CreateHotReloadSession()
+
+            for options in [ projectOptions; otherOptions ] do
+                match session.AddProject(snapshotOf options) |> Async.RunSynchronouslyImmediate with
+                | Error error -> failwithf "Failed to add the project: %A" error
+                | Ok() -> ()
+
+            // The host reports one session-wide set. MethodDef tokens collide across modules, so
+            // each project keeps only the statements of its own module.
+            let moduleId = getModuleId dllPath
+            let otherModuleId = getModuleId otherDllPath
+
+            session.SetActiveStatements(
+                [ mkActiveStatement moduleId 0x06000001 0 FSharpActiveStatementFrameKind.Leaf
+                  mkActiveStatement otherModuleId 0x06000001 0 FSharpActiveStatementFrameKind.Leaf ]
+            )
+
+            let modulesOf options =
+                match session.TryGetProjectView(snapshotOf options) with
+                | ValueSome view -> view.ActiveStatements |> List.map _.ActiveInstruction.Method.ModuleId
+                | ValueNone -> failwith "Expected a session view for the project."
+
+            Assert.Equal<Guid list>([ moduleId ], modulesOf projectOptions)
+            Assert.Equal<Guid list>([ otherModuleId ], modulesOf otherOptions)
+
+            // An empty set replaces the whole session-wide set.
+            session.SetActiveStatements([])
+            Assert.Empty(modulesOf projectOptions)
+            Assert.Empty(modulesOf otherOptions))
+
+    let private deleteBaselineSource =
+        """namespace Sample
+
+type Type =
+    static member Run(flag: bool) =
+        let a = if flag then 1 else 2
+        let b = a + 3
+        a + b
+"""
+
+    // The statement 'let b = a + 3' is deleted while a frame is suspended in it.
+    let private deleteUpdatedSource =
+        """namespace Sample
+
+type Type =
+    static member Run(flag: bool) =
+        let a = if flag then 1 else 2
+        a + a
+"""
+
+    [<Fact>]
+    let ``Edit deleting the active statement is a rude edit`` () =
+        withProject "fcs-hotreload-as-delete" (fun fsPath dllPath ->
+            File.WriteAllText(fsPath, deleteBaselineSource)
+            let checker = createChecker ()
+            let projectOptions = prepareProjectOptions checker fsPath dllPath deleteBaselineSource
+
+            checker.InvalidateAll()
+            compile checker projectOptions
+
+            let runToken = getMethodToken dllPath "Type" "Run"
+
+            // Find a mid-body visible sequence point of Run in the baseline PDB to stand on.
+            let baselinePoints =
+                decodeVisibleSequencePoints (File.ReadAllBytes(Path.ChangeExtension(dllPath, ".pdb")))
+
+            let runRow = runToken &&& 0x00FFFFFF
+            let moduleId = getModuleId dllPath
+
+            let midOffset =
+                match Map.tryFind runRow baselinePoints with
+                | Some(_ :: (offset, _) :: _) -> offset
+                | _ -> failwith "Expected Run to carry at least two visible sequence points"
+
+            use session = checker.CreateHotReloadSession()
+
+            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok() -> ()
+
+            session.SetActiveStatements(
+                    [ mkActiveStatement moduleId runToken midOffset FSharpActiveStatementFrameKind.Leaf ]
+                )
+
+            File.WriteAllText(fsPath, deleteUpdatedSource)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compile checker projectOptions
+
+            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Ok _ -> failwith "Expected a rude edit for an edit deleting the active statement"
+            | Error(FSharpHotReloadError.UnsupportedEdit edits) ->
+                let message = edits |> List.map (fun e -> $"{e.Id}: {e.Message}") |> String.concat System.Environment.NewLine
+                Assert.Contains("active statement", message, StringComparison.OrdinalIgnoreCase)
+            | Error error -> failwithf "Expected UnsupportedEdit, got: %A" error
+
+            // The rude edit blocked the update without corrupting the session: clearing the
+            // break state lets the same edit through as a regular method-body update.
+            Assert.Equal(1, session.ProjectIdentifiers.Length)
+            session.SetActiveStatements([])
+
+            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Expected the edit to apply once no statements are active: %A" error
+            | Ok delta -> Assert.Contains(runToken, delta.UpdatedMethods))
+
+    [<Fact>]
+    let ``Editing the statement a non-leaf frame is suspended in is a rude edit`` () =
+        withProject "fcs-hotreload-as-nonleaf" (fun fsPath dllPath ->
+            File.WriteAllText(fsPath, remapBaselineSource)
+            let checker = createChecker ()
+            let projectOptions = prepareProjectOptions checker fsPath dllPath remapBaselineSource
+
+            checker.InvalidateAll()
+            compile checker projectOptions
+
+            let getValueToken = getMethodToken dllPath "Type" "GetValue"
+            let moduleId = getModuleId dllPath
+
+            use session = checker.CreateHotReloadSession()
+
+            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok() -> ()
+
+            // A NON-LEAF frame is suspended in the statement that the edit changes ('= 1' to
+            // '= 100' changes the statement's span): the frame cannot be remapped.
+            session.SetActiveStatements(
+                    [ mkActiveStatement moduleId getValueToken 0 FSharpActiveStatementFrameKind.NonLeaf ]
+                )
+
+            File.WriteAllText(fsPath, remapUpdatedSource)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compile checker projectOptions
+
+            match session.EmitDelta(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Ok _ -> failwith "Expected a rude edit for editing a non-leaf frame's active statement"
+            | Error(FSharpHotReloadError.UnsupportedEdit edits) ->
+                let message = edits |> List.map (fun e -> $"{e.Id}: {e.Message}") |> String.concat System.Environment.NewLine
+                Assert.Contains("non-leaf", message, StringComparison.OrdinalIgnoreCase)
+            | Error error -> failwithf "Expected UnsupportedEdit, got: %A" error)
+
+    /// The IL offset of the call to a method, where a debugger reports the frame of the caller.
+    let private getCallOffset (dllPath: string) (methodName: string) (calleeName: string) =
+        let calleeToken = getMethodToken dllPath "Lib" calleeName
+        use peReader = new PEReader(File.OpenRead(dllPath))
+        let metadataReader = peReader.GetMetadataReader()
+
+        let methodDef =
+            metadataReader.GetMethodDefinition(
+                MetadataTokens.MethodDefinitionHandle(getMethodToken dllPath "Lib" methodName &&& 0x00FFFFFF)
+            )
+
+        let il = peReader.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes()
+
+        [ 0 .. il.Length - 5 ]
+        |> List.find (fun offset -> il[offset] = 0x28uy && BitConverter.ToInt32(il, offset + 1) = calleeToken)
+
+    let private callerSource (call: string) (tail: int) =
+        $"""module Sample.Lib
+
+let incA x = x + 1
+let incB x = x + 2
+
+let run x =
+    let y = {call} x
+    y + {tail}
+"""
+
+    let private emitWithActiveStatement
+        (testName: string)
+        (baseline: string)
+        (updated: string)
+        (statementOf: string -> FSharpManagedActiveStatementDebugInfo)
+        (check: FSharpHotReloadSession -> FSharpProjectSnapshot -> int -> unit)
+        =
+        withProject testName (fun fsPath dllPath ->
+            File.WriteAllText(fsPath, baseline)
+            let checker = createChecker ()
+            let projectOptions = prepareProjectOptions checker fsPath dllPath baseline
+
+            checker.InvalidateAll()
+            compile checker projectOptions
+
+            use session = checker.CreateHotReloadSession()
+
+            match session.AddProject(snapshotOf projectOptions) |> Async.RunSynchronouslyImmediate with
+            | Error error -> failwithf "Failed to start session: %A" error
+            | Ok() -> ()
+
+            session.SetActiveStatements([ statementOf dllPath ])
+            let runToken = getMethodToken dllPath "Lib" "run"
+
+            File.WriteAllText(fsPath, updated)
+            checker.NotifyFileChanged(fsPath, projectOptions) |> Async.RunSynchronouslyImmediate
+            compile checker projectOptions
+            check session (snapshotOf projectOptions) runToken)
+
+    let private rudeMessage (session: FSharpHotReloadSession) snapshot =
+        match session.EmitDelta(snapshot) |> Async.RunSynchronouslyImmediate with
+        | Error(FSharpHotReloadError.UnsupportedEdit edits) ->
+            edits |> List.map _.Message |> String.concat Environment.NewLine
+        | other -> failwithf "Expected a rude edit, got %A" other
+
+    [<Theory>]
+    // The call changes to another function of the same width, so every span stays the same.
+    [<InlineData("incB", 1)>]
+    // The call stays the same, and the next statement of the method changes.
+    [<InlineData("incA", 2)>]
+    let ``A non-leaf frame in a recompiled method is a rude edit, also when its call keeps its span``
+        (call: string, tail: int)
+        =
+        // The debugger reports the caller of incA, suspended at the call.
+        let caller dllPath =
+            mkActiveStatement
+                (getModuleId dllPath)
+                (getMethodToken dllPath "Lib" "run")
+                (getCallOffset dllPath "run" "incA")
+                FSharpActiveStatementFrameKind.NonLeaf
+
+        emitWithActiveStatement "fcs-hotreload-as-nonleaf-call" (callerSource "incA" 1) (callerSource call tail) caller (fun session snapshot runToken ->
+            Assert.Contains("non-leaf frame", rudeMessage session snapshot, StringComparison.Ordinal)
+
+            // The refused edit staged nothing: without the frame the same edit applies.
+            session.SetActiveStatements([])
+
+            match session.EmitDelta(snapshot) |> Async.RunSynchronouslyImmediate with
+            | Ok delta -> Assert.Equal<int list>([ runToken ], delta.UpdatedMethods)
+            | Error error -> failwithf "Expected the edit to apply once no statements are active: %A" error)
+
+    let private documentSource (fileName: string) =
+        $"""module Sample.Lib
+
+#line 40 "{fileName}"
+let run x = x + 1
+"""
+
+    [<Fact>]
+    let ``A leaf frame in a method that a line directive moves to another document is a rude edit`` () =
+        let leaf dllPath =
+            mkActiveStatement (getModuleId dllPath) (getMethodToken dllPath "Lib" "run") 0 FSharpActiveStatementFrameKind.Leaf
+
+        emitWithActiveStatement "fcs-hotreload-as-document" (documentSource "Earlier.fs") (documentSource "Current.fs") leaf (fun session snapshot _ ->
+            Assert.Contains("another document", rudeMessage session snapshot, StringComparison.Ordinal))
