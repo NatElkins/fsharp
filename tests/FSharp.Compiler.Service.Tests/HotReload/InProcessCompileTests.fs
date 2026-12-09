@@ -7,6 +7,7 @@ open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 
 open FSharp.Compiler
@@ -770,6 +771,129 @@ let first, rest =
             assertSameBytes expected (readOutputs paths)
             assertSameBytes expected (returned dllPath binary))
 
+/// Optimizations of a checked project that run outside an in-process compile. The opt-in is a process-wide
+/// environment variable, so these tests share the collection of the session tests.
+[<Collection(nameof NotThreadSafeResourceCollection)>]
+module InProcessCompileOptimizationTests =
+
+    let private withInProcessCompile (action: unit -> 'T) =
+        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
+
+        try
+            action ()
+        finally
+            Environment.SetEnvironmentVariable(EnvironmentVariable, null)
+
+    let private library =
+        """module Library
+
+let scaled (factor: int) (values: int list) =
+    values |> List.map (fun value -> value * factor)
+
+let rec sum (values: int list) =
+    match values with
+    | [] -> 0
+    | head :: tail -> head + sum tail
+
+let low, high = List.min [ 3; 1 ], List.max [ 3; 1 ]
+"""
+
+    /// Builds the library with fsc, checks it, and gives the check with the bytes that fsc wrote.
+    let private checkedLibrary projectDir (extraOptions: string list) =
+        let fsPath = Path.Combine(projectDir, "Library.fs")
+        let dllPath = Path.Combine(projectDir, "Library.dll")
+        File.WriteAllText(fsPath, library)
+        let checker = createChecker ()
+
+        let extraOptions =
+            $"--pathmap:{projectDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+            :: extraOptions
+
+        let options =
+            { prepareProjectOptions OutputSwitch.Long extraOptions checker fsPath dllPath library with
+                UseScriptResolutionRules = false
+            }
+
+        compileProject checker options
+        let paths = [ dllPath; Path.ChangeExtension(dllPath, ".pdb") ]
+        let expected = paths |> List.map File.ReadAllBytes
+        let results = checker.ParseAndCheckProject options |> Async.RunSynchronouslyImmediate
+        Assert.False(results.HasCriticalErrors)
+        struct (results, fsPath, dllPath, paths, expected)
+
+    let private assertFscBytes (paths: string list) (expected: byte[] list) =
+        for path, expectedBytes in List.zip paths expected do
+            Assert.True(expectedBytes.AsSpan().SequenceEqual(ReadOnlySpan(File.ReadAllBytes path)), $"{Path.GetFileName path} differs from the fsc output")
+
+    let private written result =
+        match result with
+        | InProcessCompileResult.Written binary -> binary
+        | other -> failwithf "The in-process compile failed: %A" other
+
+    let private withProjectDir name (test: string -> unit) =
+        let projectDir = Path.Combine(Path.GetTempPath(), name, Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory projectDir |> ignore
+
+        try
+            withInProcessCompile (fun () -> test projectDir)
+        finally
+            try
+                Directory.Delete(projectDir, true)
+            with :? IOException | :? UnauthorizedAccessException ->
+                ()
+
+    [<Theory>]
+    [<InlineData("")>]
+    [<InlineData("--optimize+")>]
+    let ``An optimization of the checked project before an in-process compile leaves the compile the checked values`` (option: string) =
+        withProjectDir "fcs-hotreload-inprocess-optimized-before" (fun projectDir ->
+            let struct (results, fsPath, dllPath, paths, expected) =
+                checkedLibrary projectDir [ if option <> "" then option ]
+
+            // Another caller optimizes the trees of the check and keeps the optimized contents.
+            let contents = results.GetOptimizedAssemblyContents()
+            written (compile results [ fsPath ] dllPath) |> ignore
+            assertFscBytes paths expected
+            Assert.NotEmpty(contents.ImplementationFiles))
+
+    [<Fact>]
+    let ``An optimization of the checked project during an in-process compile waits for the compile`` () =
+        withProjectDir "fcs-hotreload-inprocess-optimized-during" (fun projectDir ->
+            let xmlPath = Path.Combine(projectDir, "Library.xml")
+
+            let struct (results, fsPath, dllPath, paths, expected) =
+                checkedLibrary projectDir [ $"--doc:{xmlPath}" ]
+
+            let optimization = ref ValueNone
+            let finishedDuringCompile = ref false
+
+            // The compile writes the XML doc before it optimizes the checked values.
+            let optimizeDuringCompile (path: string) =
+                if String.Equals(path, xmlPath, StringComparison.Ordinal) then
+                    // A thread of its own, since a task could run inline on the waiting thread, in the compile's flow.
+                    let task = TaskCompletionSource<FSharpAssemblyContents>()
+
+                    let thread =
+                        Thread(fun () ->
+                            try
+                                task.SetResult(results.GetOptimizedAssemblyContents())
+                            with e ->
+                                task.SetException e)
+
+                    do
+                        use _ = ExecutionContext.SuppressFlow()
+                        thread.Start()
+
+                    optimization.Value <- ValueSome task.Task
+                    finishedDuringCompile.Value <- task.Task.Wait(TimeSpan.FromSeconds 2.0)
+
+            withFileSystem (WatchedWrites(projectDir, optimizeDuringCompile, ignore)) (fun () ->
+                written (compile results [ fsPath ] dllPath) |> ignore)
+
+            Assert.False(finishedDuringCompile.Value, "The optimization ran while the compile used the checked values")
+            Assert.NotEmpty(optimization.Value.Value.Result.ImplementationFiles)
+            assertFscBytes paths expected)
+
 /// Hot reload sessions that write each edit's output in process. The opt-in is a process-wide
 /// environment variable, so these tests share the collection of the other session tests.
 [<Collection(nameof NotThreadSafeResourceCollection)>]
@@ -928,7 +1052,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
                 ]
 
             use disk = start checker diskDir assemblyName options (librarySource 0)
-            use inProcess = start checker inProcessDir assemblyName options (librarySource 0)
+            use inProcess = withInProcessCompile (fun () -> start checker inProcessDir assemblyName options (librarySource 0))
             Assert.Equal<byte[] list>(outputBytes disk, outputBytes inProcess)
             let assembly = Assembly.Load(File.ReadAllBytes inProcess.OutputPath)
 
@@ -972,7 +1096,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
                 ]
 
             use disk = start checker diskDir assemblyName options (librarySource 0)
-            use inProcess = start checker inProcessDir assemblyName options (librarySource 0)
+            use inProcess = withInProcessCompile (fun () -> start checker inProcessDir assemblyName options (librarySource 0))
             let generation0 = outputBytes inProcess
             let pdbPath = Path.ChangeExtension(inProcess.OutputPath, ".pdb")
 
@@ -1037,7 +1161,7 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
                 startProject false checker dir assemblyName options [ "Shared.fs", shared ] (library 0)
 
             use disk = startIn diskDir
-            use inProcess = startIn inProcessDir
+            use inProcess = withInProcessCompile (fun () -> startIn inProcessDir)
 
             for generation in 1..3 do
                 save disk (library generation)
@@ -1069,13 +1193,30 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
             Assert.Equal<byte[] list>(built, outputBytes project))
 
     [<Fact>]
+    let ``A session that started without the opt-in leaves the output to the build when the opt-in is set later`` () =
+        withProjectDir "fcs-hotreload-inprocess-off-at-start" (fun projectDir ->
+            use project =
+                start (createChecker ()) projectDir "InProcessOffAtStart" [ "--test:HotReloadDeltas" ] (librarySource 0)
+
+            let built = outputBytes project
+            save project (librarySource 1)
+
+            // The session optimized the checked values of its first check without the record that a compile needs.
+            match withInProcessCompile (fun () -> emit project) with
+            | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
+            | other -> failwith $"Expected the stale output to be refused, got %A{other}"
+
+            Assert.Equal<byte[] list>(built, outputBytes project))
+
+    [<Fact>]
     let ``An in-process compile error reaches the caller and leaves the session ready for the next edit`` () =
         withProjectDir "fcs-hotreload-inprocess-error" (fun projectDir ->
             let source (recursion: string) =
                 $"module Library\n[<TailCall>]\nlet rec f (n: int) : int = if n = 0 then 0 else {recursion}\n"
 
             use project =
-                start (createChecker ()) projectDir "InProcessError" [ "--warnaserror+:3569" ] (source "f (n - 1)")
+                withInProcessCompile (fun () ->
+                    start (createChecker ()) projectDir "InProcessError" [ "--warnaserror+:3569" ] (source "f (n - 1)"))
 
             let built = outputBytes project
             save project (source "1 + f (n - 1)")
@@ -1095,7 +1236,7 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
         withProjectDir "fcs-hotreload-inprocess-fallback" (fun projectDir ->
             // A check with script rules cannot give the output of fsc, so the build supplies it.
             use project =
-                startWith true (createChecker ()) projectDir "InProcessFallback" [] (librarySource 0)
+                withInProcessCompile (fun () -> startWith true (createChecker ()) projectDir "InProcessFallback" [] (librarySource 0))
 
             save project (librarySource 1)
             compileProject project.Checker project.Options
@@ -1111,7 +1252,7 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
     let ``An in-process compile leaves the output of an untracked project untouched`` () =
         withProjectDir "fcs-hotreload-inprocess-untracked" (fun projectDir ->
             use project =
-                start (createChecker ()) projectDir "InProcessTracked" [] (librarySource 0)
+                withInProcessCompile (fun () -> start (createChecker ()) projectDir "InProcessTracked" [] (librarySource 0))
 
             let untrackedSource = Path.Combine(projectDir, "Untracked.fs")
             let untrackedOutput = Path.Combine(projectDir, "Untracked.dll")

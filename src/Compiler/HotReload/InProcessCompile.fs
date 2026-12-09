@@ -4,7 +4,6 @@
 module internal FSharp.Compiler.HotReload.InProcessCompile
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Security.Cryptography
 
@@ -21,18 +20,13 @@ open FSharp.Compiler.IO
 open FSharp.Compiler.Text
 open FSharp.Compiler.Text.Range
 open FSharp.Compiler.TypedTree
-open FSharp.Compiler.TypedTreeOps.ExprFolding
 
 /// A true value ("1" or "true") makes a hot reload session compile the output in process.
 [<Literal>]
-let EnvironmentVariable = "FSHARP_HOTRELOAD_INPROCESS_COMPILE"
+let EnvironmentVariable = CheckedValues.EnvironmentVariable
 
 let isEnabled () =
-    match Environment.GetEnvironmentVariable EnvironmentVariable with
-    | null -> false
-    | value ->
-        String.Equals(value, "1", StringComparison.Ordinal)
-        || String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)
+    CheckedValues.inProcessCompileEnabled ()
 
 [<RequireQualifiedAccess; NoEquality; NoComparison>]
 type InProcessCompileResult =
@@ -122,69 +116,6 @@ let private capturingLogger flatErrors =
 
     diagnostics, logger
 
-/// The fields of a checked value that the optimizer and code generation set, as the check left them.
-[<Struct; NoEquality; NoComparison>]
-type private CheckedValue =
-    {
-        Value: Val
-        Flags: ValFlags
-        LogicalName: string
-        ReprInfo: ValReprInfo option
-    }
-
-let rec private signatureValues (signature: ModuleOrNamespaceType) =
-    seq {
-        yield! signature.AllValsAndMembers
-
-        for entity in signature.ModuleAndNamespaceDefinitions do
-            yield! signatureValues entity.ModuleOrNamespaceType
-    }
-
-let private captureCheckedValues (data: CheckedProjectCompilation) =
-    let values = HashSet<Val>(HashIdentity.Reference)
-
-    for value in signatureValues data.Signature do
-        values.Add value |> ignore
-
-    let folder =
-        { ExprFolder0 with
-            valBindingSiteIntercept = fun () (_, value) -> values.Add value |> ignore
-        }
-
-    for file in data.ImplementationFiles do
-        FoldImplFile folder () file
-
-    [|
-        for value in values ->
-            {
-                Value = value
-                Flags = value.val_flags
-                LogicalName = value.val_logical_name
-                ReprInfo = value.ValReprInfo
-            }
-    |]
-
-/// Runs action, which may optimize the checked tree of the project, then gives the checked values back
-/// the state that the check left. The optimizer records what it finds on the values
-/// (Val.SetMakesNoCriticalTailcalls, SetInlineInfo, SetLogicalName, SetValReprInfo), and fsc pickles the
-/// signature before it optimizes. The checker reuses the tree of each unchanged file, so without this a
-/// later compile starts from the values that an earlier one changed.
-let withCheckedValues (data: CheckedProjectCompilation) (action: unit -> 'T) =
-    // Each compile of the project uses the same values and the same TcGlobals.
-    lock data.TcGlobals.CompilerGlobalState.Value (fun () ->
-        let checkedValues = captureCheckedValues data
-
-        try
-            action ()
-        finally
-            for checkedValue in checkedValues do
-                let value = checkedValue.Value
-                value.val_flags <- checkedValue.Flags
-                value.val_logical_name <- checkedValue.LogicalName
-
-                if not (obj.ReferenceEquals(value.ValReprInfo, checkedValue.ReprInfo)) then
-                    value.SetValReprInfo checkedValue.ReprInfo)
-
 /// Compiles the checked project to outputPath through the phases that fsc runs after type checking.
 /// sourceFiles are the project's source files in compile order, as fsc receives them.
 let compile (results: FSharpCheckProjectResults) (sourceFiles: string list) (outputPath: string) =
@@ -218,54 +149,52 @@ let compile (results: FSharpCheckProjectResults) (sourceFiles: string list) (out
 
             let owner = data.TcGlobals.CompilerGlobalState.Value :> obj
 
-            let struct (before, compiled) =
-                withCheckedValues data (fun () ->
-                    let before = files |> List.map outputContent
+            CheckedValues.fromCheckedState data.Signature data.ImplementationFiles (fun () ->
+                let before = files |> List.map outputContent
 
-                    // The checks of these TcGlobals share its naming state, so the compile's flow takes fresh state,
-                    // as a compile in fsc does, while the checks keep theirs.
-                    let scope = installCompilerGeneratedNameScope owner
+                // The checks of these TcGlobals share its naming state, so the compile's flow takes fresh state,
+                // as a compile in fsc does, while the checks keep theirs.
+                let scope = installCompilerGeneratedNameScope owner
 
-                    let compiled =
+                let compiled =
+                    try
+                        use _ = scope.EnterCompileFlow()
+                        use _ = UseBuildPhase BuildPhase.CodeGen
+                        use _ = UseDiagnosticsLogger logger
+
                         try
-                            use _ = scope.EnterCompileFlow()
-                            use _ = UseBuildPhase BuildPhase.CodeGen
-                            use _ = UseDiagnosticsLogger logger
-
-                            try
-                                Ok(
-                                    CompileFromCheckedProject(
-                                        CompilationThreadToken(),
-                                        outputs,
-                                        data.TcGlobals,
-                                        data.TcImports,
-                                        generatedCcu,
-                                        data.ImplementationFiles,
-                                        data.TopAttributes,
-                                        sourceFiles,
-                                        logger,
-                                        StopProcessingExiter()
-                                    )
+                            Ok(
+                                CompileFromCheckedProject(
+                                    CompilationThreadToken(),
+                                    outputs,
+                                    data.TcGlobals,
+                                    data.TcImports,
+                                    generatedCcu,
+                                    data.ImplementationFiles,
+                                    data.TopAttributes,
+                                    sourceFiles,
+                                    logger,
+                                    StopProcessingExiter()
                                 )
-                            with RecoverableException e ->
-                                Result.Error e.Message
-                        finally
-                            removeCompilerGeneratedNameScope owner scope
-                            // A hot reload compile installs closure names that a later compile must not take.
-                            ClosureNameAllocationState.removeClosureNameState owner
+                            )
+                        with RecoverableException e ->
+                            Result.Error e.Message
+                    finally
+                        removeCompilerGeneratedNameScope owner scope
+                        // A hot reload compile installs closure names that a later compile must not take.
+                        ClosureNameAllocationState.removeClosureNameState owner
 
-                    struct (before, compiled))
+                let errors = errors ()
 
-            let errors = errors ()
+                // Read inside the gate, so that no other in-process compile writes the files first.
+                let unwritten reason =
+                    if List.forall2 sameContent before (files |> List.map outputContent) then
+                        InProcessCompileResult.NotWritten reason
+                    else
+                        InProcessCompileResult.PartlyWritten reason
 
-            let unwritten reason =
-                if List.forall2 sameContent before (files |> List.map outputContent) then
-                    InProcessCompileResult.NotWritten reason
-                else
-                    InProcessCompileResult.PartlyWritten reason
-
-            match compiled with
-            | _ when errors.Length > 0 -> InProcessCompileResult.Failed errors
-            | Ok(ValueSome binary) -> InProcessCompileResult.Written binary
-            | Ok ValueNone -> unwritten "The compile wrote no binary."
-            | Result.Error reason -> unwritten reason
+                match compiled with
+                | _ when errors.Length > 0 -> InProcessCompileResult.Failed errors
+                | Ok(ValueSome binary) -> InProcessCompileResult.Written binary
+                | Ok ValueNone -> unwritten "The compile wrote no binary."
+                | Result.Error reason -> unwritten reason)

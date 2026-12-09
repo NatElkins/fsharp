@@ -511,6 +511,7 @@
     <Compile Include="HotReload\HotReloadCapabilities.fs" />
     <Compile Include="HotReload\RudeEditDiagnostics.fs" />
     <Compile Include="HotReload\SessionDelta.fs" />
+    <Compile Include="HotReload\CheckedValues.fs" />
     <Compile Include="Driver\FxResolver.fsi" />
     <Compile Include="Driver\FxResolver.fs" />
     <Compile Include="DependencyManager/AssemblyResolveHandler.fsi">

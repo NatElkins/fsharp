@@ -231,6 +231,10 @@ type FSharpHotReloadSession
     let store = HotReloadSessionStore()
     do store.SetCapabilities capabilities
 
+    // Read once: the checked values of a project that the session added with the opt-in off can already
+    // carry an optimization that nothing recorded, which an in-process compile must not start from.
+    let compilesInProcess = InProcessCompile.isEnabled ()
+
     let mutable disposed = 0
     let lifecycleGate = obj ()
 
@@ -286,16 +290,16 @@ type FSharpHotReloadSession
             projectSnapshot.ProjectConfig.OtherOptions
             |> List.contains "--test:HotReloadDeltas"
         then
-            // Optimizing changes the checked values that an in-process compile of an unchanged file reads.
-            let optimize () =
-                projectResults.OptimizedImplementationFiles
+            let collect () =
+                let g, _, _, _, files = projectResults.OptimizedImplementationFiles
+                ClosureIdentity.collect g files
 
-            let g, _, _, _, files =
-                match projectResults.CompilationData with
-                | ValueSome data -> InProcessCompile.withCheckedValues data optimize
-                | ValueNone -> optimize ()
-
-            ValueSome(ClosureIdentity.collect g files)
+            match projectResults.CompilationData with
+            // The in-process compile optimized from the checked values, so these trees must too. The values
+            // get their state back after the identities are read, for the next compile of an unchanged file.
+            | ValueSome data when compilesInProcess ->
+                ValueSome(CheckedValues.fromCheckedState data.Signature data.ImplementationFiles collect)
+            | _ -> ValueSome(collect ())
         else
             ValueNone
 
@@ -307,10 +311,11 @@ type FSharpHotReloadSession
             TrackedInputs = trackedInputs
         }
 
-    /// Writes the output of a tracked project in process when FSHARP_HOTRELOAD_INPROCESS_COMPILE is set.
-    /// Ok(ValueSome binary): the bytes that the compile wrote. Ok ValueNone: the build supplies the output.
+    /// Writes the output of a tracked project in process when FSHARP_HOTRELOAD_INPROCESS_COMPILE was set as the
+    /// session started. Ok(ValueSome binary): the bytes that the compile wrote. Ok ValueNone: the build supplies
+    /// the output.
     let compileInProcess key (projectSnapshot: FSharpProjectSnapshot) projectResults outputPath =
-        if not (InProcessCompile.isEnabled ()) then
+        if not compilesInProcess then
             Ok ValueNone
         elif (store.TryGetSession key).IsNone then
             // An untracked project gets NoActiveSession with its output untouched.

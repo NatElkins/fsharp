@@ -4022,8 +4022,15 @@ type FSharpCheckProjectResults
         // traitCtxtNone: checker results API — post-typecheck, SRTP constraints already resolved (audited for RFC FS-1043)
         let tcVal = LightweightTcValForUsingInBuildMethodCall tcGlobals traitCtxtNone
 
-        let optimizedImpls, _optimizationData, _ =
+        let optimize () =
             ApplyAllOptimizations(tcConfig, tcGlobals, tcVal, outfile, importMap, isIncrementalFragment, optEnv0, thisCcu, mimpls)
+
+        // The optimizer changes the checked values, which an in-process hot reload compile of these trees reads.
+        let optimizedImpls, _optimizationData, _ =
+            if HotReload.CheckedValues.inProcessCompileEnabled () then
+                HotReload.CheckedValues.optimizeChecked ccuSig mimpls optimize
+            else
+                optimize ()
 
         let mimpls =
             match optimizedImpls with
