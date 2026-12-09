@@ -15,10 +15,12 @@ open FSharp.Compiler.AbstractIL.ILDeltaHandles
 open FSharp.Compiler.CodeGen
 open FSharp.Compiler.EditAndContinue
 open FSharp.Compiler.HotReloadMetadataIdentity
+open FSharp.Compiler.TcGlobals
 
 /// The definitions that an edit adds, keyed as HotReloadMetadataIdentity reads them from the fresh
 /// image. An added type comes with its methods, fields, properties and events. A property or event
-/// has no key here: the edit declares its accessors, and the property or event comes with them.
+/// has no key here: the edit declares its accessors, and the property or event comes with them. A
+/// framework type that the compiler embedded in the fresh image needs no declaration.
 type DefinitionAdditions =
     {
         /// The types that the user declared, by typeDefinitionName. An added type comes with its
@@ -87,6 +89,68 @@ let private methodDefOrRef token =
 /// generated name, so the edit must list it among the generated types.
 let private isCompilerGeneratedName (name: string) =
     name.IndexOf('@') >= 0 && not (name.StartsWith("<", StringComparison.Ordinal))
+
+/// The name of a type of another assembly, for a TypeRef whose scope is an AssemblyRef.
+let private referencedTypeName (reader: MetadataReader) (handle: EntityHandle) =
+    if handle.Kind = HandleKind.TypeReference then
+        let typeRef = reader.GetTypeReference(TypeReferenceHandle.op_Explicit handle)
+
+        if typeRef.ResolutionScope.Kind = HandleKind.AssemblyReference then
+            ValueSome $"{reader.GetString typeRef.Namespace}.{reader.GetString typeRef.Name}"
+        else
+            ValueNone
+    else
+        ValueNone
+
+/// The attributes that IlxGenSupport puts on a type that it embeds. An F# source type carries
+/// CompilationMappingAttribute, which is not among them.
+let private embeddedTypeAttributes =
+    set
+        [
+            "System.Runtime.CompilerServices.CompilerGeneratedAttribute"
+            "System.Diagnostics.DebuggerNonUserCodeAttribute"
+            "System.FlagsAttribute"
+        ]
+
+/// A type that the compiler embeds in the module because the referenced framework lacks it, such as
+/// DynamicDependencyAttribute and its DynamicallyAccessedMemberTypes enum. TcGlobals names these types,
+/// and IlxGenSupport builds each as an internal top-level class: an attribute marked CompilerGenerated,
+/// or a sealed Flags enum. CreateILModule leaves a type out when the source declares one of that name.
+let private isEmbeddedFrameworkType (reader: MetadataReader) (handle: TypeDefinitionHandle) =
+    let typeDef = reader.GetTypeDefinition handle
+
+    let attributes =
+        [
+            for attribute in typeDef.GetCustomAttributes() do
+                let constructor = reader.GetCustomAttribute(attribute).Constructor
+
+                if constructor.Kind = HandleKind.MemberReference then
+                    referencedTypeName reader (reader.GetMemberReference(MemberReferenceHandle.op_Explicit constructor).Parent)
+                else
+                    ValueNone
+        ]
+
+    let marked name =
+        List.contains (ValueSome name) attributes
+
+    TcGlobals.IsInEmbeddableKnownSet(typeDefinitionName reader handle)
+    && typeDef.GetDeclaringType().IsNil
+    && typeDef.Attributes &&& TypeAttributes.VisibilityMask = TypeAttributes.NotPublic
+    && typeDef.GetGenericParameters().Count = 0
+    && typeDef.GetNestedTypes().IsEmpty
+    && typeDef.GetInterfaceImplementations().Count = 0
+    && typeDef.GetMethodImplementations().Count = 0
+    && typeDef.GetEvents().Count = 0
+    && attributes
+       |> List.forall (function
+           | ValueSome name -> embeddedTypeAttributes.Contains name
+           | ValueNone -> false)
+    && match referencedTypeName reader typeDef.BaseType with
+       | ValueSome "System.Attribute" -> marked "System.Runtime.CompilerServices.CompilerGeneratedAttribute"
+       | ValueSome "System.Enum" ->
+           typeDef.Attributes.HasFlag TypeAttributes.Sealed
+           && marked "System.FlagsAttribute"
+       | _ -> false
 
 /// The attributes, name and constraint tokens of each generic parameter of a method, with the
 /// constraints mapped by remapEntity.
@@ -293,7 +357,8 @@ let updatedAddedMethodRow
 /// rows this module does not write: a generic or compiler-generated type, a type with an explicit
 /// layout, a method without a body outside an added type, static data, a parameter or generic
 /// parameter with metadata, or an instance field of a value type that the running module holds. A
-/// literal field gets its Constant row.
+/// literal field gets its Constant row. Besides the declared types, it adds each framework type that
+/// the compiler embedded in the fresh image and the running module does not hold.
 type AddedDefinitions
     (
         baseline: HotReloadBaseline.FSharpEmitBaseline,
@@ -344,6 +409,23 @@ type AddedDefinitions
             then
                 refuse (AdditionRefusal.Unsupported(name, "the compiler-generated class"))
 
+        // The framework types that the compiler embedded for this edit and the running module lacks.
+        // No source declares them, so no caller can.
+        let declared = listed |> List.map fst |> set
+
+        let embedded =
+            [
+                for KeyValue(name, token) in freshDefinitions.Types do
+                    let handle = MetadataTokens.TypeDefinitionHandle(rowOf token)
+
+                    if
+                        not (baseline.Definitions.Types.ContainsKey name)
+                        && not (declared.Contains name)
+                        && isEmbeddedFrameworkType fresh handle
+                    then
+                        name, handle
+            ]
+
         let rec withNested (handle: TypeDefinitionHandle) =
             [
                 handle
@@ -351,7 +433,7 @@ type AddedDefinitions
                     yield! withNested nested
             ]
 
-        listed
+        [ yield! listed; yield! embedded ]
         |> List.collect (snd >> withNested)
         |> List.distinct
         |> List.sortBy (fun handle -> MetadataTokens.GetRowNumber(TypeDefinitionHandle.op_Implicit handle: EntityHandle))

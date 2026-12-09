@@ -1227,16 +1227,16 @@ let private addTypes
             ProvenClosureClasses = Map.empty
         }
 
-let private emitTypeGenerations assemblyName =
-    let original = compileImage assemblyName (typeSource "" "    1")
-    let firstImage = compileImage assemblyName (typeSource firstTypes firstRun)
+let private emitTypeGenerationsWith compile assemblyName =
+    let original = compile assemblyName (typeSource "" "    1")
+    let firstImage = compile assemblyName (typeSource firstTypes firstRun)
 
     let first =
         addTypes (baselineOf original) firstImage [ "run" ] [ "Sample.Other"; "Sample.Point" ] []
         |> emittedDelta
 
     let second =
-        addTypes first.NextBaseline (compileImage assemblyName (typeSource secondTypes secondRun)) [ "run"; "Run" ] [] [ "Scale" ]
+        addTypes first.NextBaseline (compile assemblyName (typeSource secondTypes secondRun)) [ "run"; "Run" ] [] [ "Scale" ]
         |> emittedDelta
 
     {
@@ -1245,6 +1245,9 @@ let private emitTypeGenerations assemblyName =
         First = first
         Second = second
     }
+
+/// Built against the framework of the test, as a project of that framework would be.
+let private emitTypeGenerations = emitTypeGenerationsWith compileImage
 
 let private typeDefToken row = (TableNames.TypeDef.Index <<< 24) ||| row
 
@@ -1428,6 +1431,126 @@ let ``Added types apply through the runtime for two generations`` () =
     Assert.Equal(43, otherType.GetMethod("Run").Invoke(other, [||]) :?> int)
     Assert.Equal(82, otherType.GetMethod("Scale").Invoke(other, [| box 2 |]) :?> int)
 #endif
+
+/// The types that the compiler embeds for the DynamicDependencyAttribute of a record constructor when
+/// the referenced framework lacks the attribute, in the order of their rows.
+let private embeddedDependencyTypes =
+    [
+        "System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes"
+        "System.Diagnostics.CodeAnalysis.DynamicDependencyAttribute"
+    ]
+
+/// The embedded types that an image defines, and whether it refers to a DynamicDependencyAttribute of
+/// another assembly.
+let private dependencyAttributeOf (image: Image) =
+    withImageReader image.Assembly (fun reader ->
+        let defined =
+            reader.TypeDefinitions
+            |> Seq.map (HotReloadMetadataIdentity.typeDefinitionName reader)
+            |> Seq.filter (fun name -> List.contains name embeddedDependencyTypes)
+            |> Seq.toList
+
+        let referenced =
+            reader.TypeReferences
+            |> Seq.exists (fun handle -> reader.GetString(reader.GetTypeReference(handle).Name) = "DynamicDependencyAttribute")
+
+        defined, referenced)
+
+#if NETCOREAPP
+// A library built against netstandard2.0 runs on the current runtime. The record of generation 1 makes
+// the compiler embed DynamicDependencyAttribute and its enum, which the running module does not hold.
+[<FactForNETCOREAPP>]
+let ``A first record of a library built without DynamicDependencyAttribute adds the embedded types, and the next generation reuses them``
+    ()
+    =
+    // Built against the current framework, the record refers to the framework's attribute instead.
+    Assert.Equal(([], true), dependencyAttributeOf (compileImage "ReferencedDependency" (typeSource firstTypes firstRun)))
+
+    let generations = emitTypeGenerationsWith compileNetStandard20Image "EmbeddedDependency"
+    Assert.Equal(([], false), dependencyAttributeOf generations.Original)
+    Assert.Equal((embeddedDependencyTypes, false), dependencyAttributeOf generations.FirstImage)
+
+    // Generation 1 adds them after Other and Point, as the fresh image orders its rows.
+    let held = (baselineOf generations.Original).Metadata.TableRowCounts[TableNames.TypeDef.Index]
+    let tokensIn (delta: IlxDelta) = embeddedDependencyTypes |> List.map (fun name -> delta.NextBaseline.Definitions.Types[name])
+    Assert.Equal<int list>([ held + 3; held + 4 ] |> List.map typeDefToken, tokensIn generations.First)
+    Assert.Contains(EditAndContinueCapability.NewTypeDefinition, generations.First.RequiredCapabilities)
+
+    // Generation 2 holds them under the same tokens and adds no type.
+    Assert.Equal<int list>(tokensIn generations.First, tokensIn generations.Second)
+
+    Assert.Equal<EditAndContinueCapability list>(
+        [ EditAndContinueCapability.Baseline; EditAndContinueCapability.AddMethodToExistingType ],
+        generations.Second.RequiredCapabilities
+    )
+
+    Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
+    let assembly = Assembly.Load generations.Original.Assembly
+    let run () = assembly.GetType("Sample").GetMethod("run").Invoke(null, [||]) :?> int
+    Assert.Equal(1, run ())
+
+    applyWithHandlers assembly generations.First
+    Assert.Equal(143, run ())
+
+    // The constructor of the record carries the attribute that its own module now defines.
+    let dependency =
+        assembly.GetType("Sample+Point", true).GetConstructors()
+        |> Seq.collect _.GetCustomAttributesData()
+        |> Seq.map _.AttributeType
+        |> Seq.filter (fun attributeType -> attributeType.Name = "DynamicDependencyAttribute")
+        |> Seq.exactlyOne
+
+    Assert.Same(assembly, dependency.Assembly)
+
+    applyWithHandlers assembly generations.Second
+    Assert.Equal(226, run ())
+#endif
+
+/// A library that declares its own DynamicDependencyAttribute and enum for an older framework, internal
+/// and at the top level as the compiler embeds them, and calls the attribute constructor from run.
+let private polyfillSource (declarations: string) (run: string) =
+    $"""
+namespace System.Diagnostics.CodeAnalysis
+
+{declarations}
+
+namespace Sample
+
+module Run =
+    let run () = {run}
+"""
+
+let private polyfill =
+    """[<System.Flags>]
+type internal DynamicallyAccessedMemberTypes =
+    | None = 0
+    | PublicConstructors = 3
+
+type internal DynamicDependencyAttribute(memberType: DynamicallyAccessedMemberTypes, ``type``: System.Type) =
+    inherit System.Attribute()
+    member _.MemberType = memberType
+    member _.Type = ``type``"""
+
+// The names and shape match the embedded types. The source declares them, so only a declaration of the
+// edit can add them.
+[<Fact>]
+let ``A user declaration of an embeddable type is refused when the edit does not declare it`` () =
+    let original =
+        compileNetStandard20Image "UserDependency" "\nnamespace Sample\n\nmodule Run =\n    let run () = 1\n"
+
+    let image =
+        compileNetStandard20Image
+            "UserDependency"
+            (polyfillSource
+                polyfill
+                "int (System.Diagnostics.CodeAnalysis.DynamicDependencyAttribute(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicConstructors, typeof<int>).MemberType)")
+
+    Assert.Equal((embeddedDependencyTypes, false), dependencyAttributeOf image)
+
+    Assert.Equal(
+        Result.Error(BodyEditRefusal.UnsupportedAddition("System.Diagnostics.CodeAnalysis.DynamicDependencyAttribute::.ctor", "the method")),
+        addTypes (baselineOf original) image [ "run" ] [] []
+    )
 
 /// A module that keeps a delegate from capture, and whose function run the edits change.
 let private closureSource (run: string) =
