@@ -71,7 +71,7 @@ module ClosureIdentityTests =
 
     /// Each project gets its own directory and assembly name, so the test process can load the
     /// running assembly and full builds side by side.
-    let private projectOptionsWith (hotReloadDeltas: bool) (checker: FSharpChecker) (source: string) =
+    let private projectOptionsWith (hotReloadDeltas: bool) (extraOptions: string list) (checker: FSharpChecker) (source: string) =
         let name = $"ClosureIdentity{Guid.NewGuid():N}"
         let directory = Path.Combine(Path.GetTempPath(), "fcs-closure-identity", name)
         Directory.CreateDirectory directory |> ignore
@@ -102,12 +102,12 @@ module ClosureIdentityTests =
                                 "--test:HotReloadDeltas"
                             $"""-o:{Path.Combine(directory, name + ".dll")}"""
                         |]
-                        options.OtherOptions
+                        [| yield! extraOptions; yield! options.OtherOptions |]
             }
 
         options, sourcePath
 
-    let private projectOptions = projectOptionsWith true
+    let private projectOptions = projectOptionsWith true []
 
     let private outputPath (options: FSharpProjectOptions) =
         options.OtherOptions
@@ -129,9 +129,9 @@ module ClosureIdentityTests =
         FSharpProjectSnapshot.FromOptions(options, DocumentSource.FileSystem)
         |> Async.RunSynchronouslyImmediate
 
-    let private startWith (hotReloadDeltas: bool) (source: string) =
+    let private startWithOptions (hotReloadDeltas: bool) (extraOptions: string list) (source: string) =
         let checker = createChecker ()
-        let options, sourcePath = projectOptionsWith hotReloadDeltas checker source
+        let options, sourcePath = projectOptionsWith hotReloadDeltas extraOptions checker source
         compile checker options
         let assembly = Assembly.Load(File.ReadAllBytes(outputPath options))
         let session = checker.CreateHotReloadSession(runtimeCapabilities ())
@@ -147,6 +147,8 @@ module ClosureIdentityTests =
             Session = session
             Assembly = assembly
         }
+
+    let private startWith hotReloadDeltas = startWithOptions hotReloadDeltas []
 
     let private start = startWith true
 
@@ -542,6 +544,89 @@ let run () =
         edit running (declaredSource 20 3) |> expectApplied
         Assert.Equal("40,2", run ())
         Assert.Equal("40,3", keepAndRun ())
+
+    let private membersSource (inNamespace: bool) (step: int) =
+        let header, moduleHeader, indent =
+            if inNamespace then
+                "namespace global", "module Sample =\n", "    "
+            else
+                "module Sample", "", ""
+
+        let moduleLines =
+            [
+                "let mutable kept = Unchecked.defaultof<(int -> int) * System.Func<int, int> * (int -> int)>"
+                "let keep () = kept <- (Customer().Make 0, Customer().MakeFunc 0, (new Writer()).Make 0)"
+                "let run () ="
+                "    let make, makeFunc, write = kept"
+                "    string (make 40) + \",\" + string (makeFunc.Invoke 40) + \",\" + string (write 40)"
+            ]
+            |> List.map (fun line -> indent + line)
+            |> String.concat "\n"
+
+        $"""
+{header}
+
+type Customer() =
+    member _.Make(k: int) = fun (v: int) -> v + k + {step}
+    member _.MakeFunc(k: int) = System.Func<int, int>(fun v -> v + k + {step})
+
+type Writer() =
+    inherit System.IO.StringWriter()
+    member this.Make(k: int) = fun (v: int) -> v + k + {step} + this.CoreNewLine.Length - this.CoreNewLine.Length
+
+{moduleHeader}{moduleLines}
+"""
+
+    /// IlxGen nests the closures of a member in the module, or in the startup class of the file for
+    /// a type of a namespace, under --realsig-, unless the body reads a protected field. Under
+    /// --realsig+ they nest in the member's type. The session names them where they nest, so a
+    /// lambda edit reaches the closures and the delegate that the members made before it.
+    [<Theory>]
+    [<InlineData("--realsig-", false)>]
+    [<InlineData("--realsig-", true)>]
+    [<InlineData("--realsig+", false)>]
+    [<InlineData("--realsig+", true)>]
+    let ``A lambda edit in class members reaches the closures and delegates that exist`` (realsig: string, inNamespace: bool) =
+        requireRuntimeUpdates ()
+        use running = startWithOptions true [ realsig ] (membersSource inNamespace 1)
+        invoke running.Assembly "keep" |> ignore
+        Assert.Equal("41,41,41", runHandlers running.Assembly)
+
+        edit running (membersSource inNamespace 2) |> expectApplied
+
+        Assert.Equal("42,42,42", runHandlers running.Assembly)
+
+    let private shadowedSource (step: int) =
+        $"""
+module Sample
+
+type ``f@hotreload#g0_o0``() =
+    member _.Value = 0
+
+let f (k: int) = id (fun (v: int) -> v + k + {step})
+
+let mutable kept = Unchecked.defaultof<int -> int>
+
+let keep () = kept <- f 0
+
+let run () = string (kept 40)
+"""
+
+    /// The type f@hotreload#g0_o0 has the occurrence name of the closure of f, so f keeps a replay
+    /// name. The source compiles, as it does without the flag, and an edit of the lambda reaches the
+    /// closure that exists.
+    [<Theory>]
+    [<InlineData("--realsig-")>]
+    [<InlineData("--realsig+")>]
+    let ``A type with the occurrence name of a closure leaves the closure on a replay name`` (realsig: string) =
+        requireRuntimeUpdates ()
+        use running = startWithOptions true [ realsig; "--nowarn:1104" ] (shadowedSource 1)
+        invoke running.Assembly "keep" |> ignore
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (shadowedSource 2) |> expectApplied
+
+        Assert.Equal("42", runHandlers running.Assembly)
 
     let private taskSource (body: string) =
         $"""
