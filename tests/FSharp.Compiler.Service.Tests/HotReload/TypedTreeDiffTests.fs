@@ -933,8 +933,15 @@ module Library =
 
 type LambdaOccurrenceTests() =
 
+    /// The members of these tests read no protected field.
+    static let placement =
+        {
+            AssemblyName = "Test"
+            ReferencesProtectedILField = fun _ -> false
+        }
+
     static let occurrencesOf (memberName: string) withBodies (tcGlobals, implFile) =
-        collectMemberLambdaOccurrences tcGlobals withBodies implFile
+        collectMemberLambdaOccurrences tcGlobals placement withBodies implFile
         |> List.find (fun item -> item.CompiledName = memberName)
         |> _.Extraction
         |> function

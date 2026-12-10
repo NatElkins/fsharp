@@ -20,12 +20,12 @@ type HotReloadCodegen =
 
 /// Installs the names that code generation gives generated types: occurrence names for the
 /// closures of named members, and names without source lines for every other generated type.
-let prepareCodegen (g: TcGlobals) (CheckedAssemblyAfterOptimization implFiles) =
+let prepareCodegen (g: TcGlobals) (placement: LambdaOccurrences.ClosurePlacement) (CheckedAssemblyAfterOptimization implFiles) =
     let compilerGlobalState = g.CompilerGlobalState.Value :> obj
 
     let members =
         implFiles
-        |> List.collect (_.ImplFile >> LambdaOccurrences.collectMemberLambdaOccurrences g false)
+        |> List.collect (_.ImplFile >> LambdaOccurrences.collectMemberLambdaOccurrences g placement false)
         |> namedMembers
 
     setCompilerGeneratedNameMap compilerGlobalState (FSharpSynthesizedTypeMaps())

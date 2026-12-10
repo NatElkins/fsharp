@@ -13,6 +13,8 @@ open Internal.Utilities.Library
 
 open FSharp.Compiler.AbstractIL.IL
 open FSharp.Compiler.DiagnosticsLogger
+open FSharp.Compiler.Features
+open FSharp.Compiler.Syntax
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.Text
 open FSharp.Compiler.TypedTree
@@ -77,11 +79,21 @@ type LambdaOccurrenceExtraction =
 /// The lambda occurrences of one member binding, keyed by the IL name of its method.
 type MemberLambdaOccurrences =
     {
-        /// The IL full name of the type that holds the member's method and closure classes. ValueNone
-        /// when that is not the member's declaring entity, as for an extension member.
-        DeclaringType: string voption
+        /// The IL full name of the type in which IlxGen nests the member's closure classes. ValueNone
+        /// for an extension member, and when the type has no compiled representation.
+        EnclosingType: string voption
         CompiledName: string
         Extraction: LambdaOccurrenceExtraction
+    }
+
+/// What IlxGen reads besides the tree to choose the type that holds the closures of a member.
+[<NoEquality; NoComparison>]
+type ClosurePlacement =
+    {
+        /// The name of the assembly, which names the startup class of each file.
+        AssemblyName: string
+        /// Whether an expression reads or writes a protected field of an imported type.
+        ReferencesProtectedILField: Expr -> bool
     }
 
 /// The occurrence's ordinal chain from the outermost enclosing occurrence to itself.
@@ -423,50 +435,81 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
     | Some reason -> LambdaOccurrenceExtraction.Unsupported reason
     | None -> LambdaOccurrenceExtraction.Extracted(List.ofSeq occurrences)
 
-let rec private iterBindings (visit: Binding -> unit) contents =
+let private compiledTypeName (tcref: TyconRef) =
+    try
+        ValueSome tcref.CompiledRepresentationForNamedType.FullName
+    with RecoverableException _ ->
+        ValueNone
+
+/// Visits each binding with the IL full name of the type in which IlxGen nests the closures that
+/// the binding's code makes, unless the binding is a member whose own type holds them. That is the
+/// type of the innermost module, or the startup class of the file for a binding of a namespace.
+let rec private iterBindings (visit: string voption -> Binding -> unit) location contents =
     match contents with
-    | TMDefs definitions -> definitions |> List.iter (iterBindings visit)
-    | TMDefLet(binding, _) -> visit binding
+    | TMDefs definitions -> definitions |> List.iter (iterBindings visit location)
+    | TMDefLet(binding, _) -> visit location binding
     | TMDefRec(_, _, _, bindings, _) ->
         for binding in bindings do
             match binding with
-            | ModuleOrNamespaceBinding.Binding binding -> visit binding
-            | ModuleOrNamespaceBinding.Module(_, nested) -> iterBindings visit nested
+            | ModuleOrNamespaceBinding.Binding binding -> visit location binding
+            | ModuleOrNamespaceBinding.Module(mspec, nested) when mspec.IsNamespace -> iterBindings visit location nested
+            | ModuleOrNamespaceBinding.Module(mspec, nested) -> iterBindings visit (compiledTypeName (mkLocalEntityRef mspec)) nested
     | TMDefDo _
     | TMDefOpens _ -> ()
+
+/// The IL full name of the class that holds the initialization code of a file, as IlxGen's
+/// TypeNameForInitClass forms it.
+let private startupClassName (assemblyName: string) (fileName: QualifiedNameOfFile) =
+    let assemblyName =
+        (assemblyName, PrettyNaming.IllegalCharactersInTypeAndNamespaceNames)
+        ||> Array.fold (fun name c -> name.Replace(string c, "-"))
+
+    $"<StartupCode${assemblyName}>.${fileName.Text}"
 
 /// The lambda occurrences of every member binding of the file, in declaration order.
 /// withIdentities adds the body and site hashes that a session compares; code generation does
 /// not need them.
-let collectMemberLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (CheckedImplFile(contents = contents)) =
+let collectMemberLambdaOccurrences
+    (g: TcGlobals)
+    (placement: ClosurePlacement)
+    (withIdentities: bool)
+    (CheckedImplFile(qualifiedNameOfFile = fileName; contents = contents))
+    =
     let members = ResizeArray<MemberLambdaOccurrences>()
 
-    contents
-    |> iterBindings (fun (TBind(var, expr, _)) ->
+    let visit location (TBind(var, expr, _)) =
         let compiledName =
             try
                 ValueSome((mkLocalValRef var).CompiledName None)
             with RecoverableException _ ->
                 ValueNone
 
-        let declaringType =
+        // IlxGen's GenMethodForBinding nests the closures of a member in the member's own type
+        // under --realsig+, and under --realsig- only when the body reads a protected field of an
+        // imported type. Every other closure nests where the binding is.
+        let enclosingType =
             match var.TryDeclaringEntity with
-            | Parent tcref when not var.IsExtensionMember ->
-                try
-                    ValueSome tcref.CompiledRepresentationForNamedType.FullName
-                with RecoverableException _ ->
-                    ValueNone
-            | _ -> ValueNone
+            | _ when var.IsExtensionMember -> ValueNone
+            | Parent tcref when
+                var.IsMember
+                && (g.realsig
+                    || (g.langVersion.SupportsFeature LanguageFeature.AccessProtectedBaseFieldFromClosure
+                        && placement.ReferencesProtectedILField expr))
+                ->
+                compiledTypeName tcref
+            | _ -> location
 
         match compiledName with
         | ValueSome compiledName ->
             members.Add
                 {
-                    DeclaringType = declaringType
+                    EnclosingType = enclosingType
                     CompiledName = compiledName
                     Extraction = extractLambdaOccurrences g withIdentities var expr
                 }
-        | ValueNone -> ())
+        | ValueNone -> ()
+
+    iterBindings visit (ValueSome(startupClassName placement.AssemblyName fileName)) contents
 
     List.ofSeq members
 

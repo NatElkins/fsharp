@@ -68,6 +68,28 @@ let private typeNames (image: byte[]) =
             reader.GetString(reader.GetTypeDefinition(handle).Name)
     ]
 
+/// The names of the image that contain a text, with the path of the types that hold them, as
+/// Outer/Inner/Name.
+let private typePathsWith (text: string) (image: byte[]) =
+    use pe = new PEReader(ImmutableArray.Create<byte>(image))
+    let reader = pe.GetMetadataReader()
+
+    let rec path (handle: TypeDefinitionHandle) =
+        let definition = reader.GetTypeDefinition handle
+        let name = reader.GetString definition.Name
+        let declaring = definition.GetDeclaringType()
+
+        if declaring.IsNil then name else path declaring + "/" + name
+
+    [
+        for handle in reader.TypeDefinitions do
+            let name = reader.GetString(reader.GetTypeDefinition(handle).Name)
+
+            if name.IndexOf(text, StringComparison.Ordinal) >= 0 then
+                path handle
+    ]
+    |> List.sort
+
 let private lambdaMapCount (pdb: byte[]) =
     EncMethodDebugInformation.readEncMethodDebugInfoFromPortablePdb pdb
     |> Map.filter (fun _ info -> not info.Lambdas.IsEmpty)
@@ -180,3 +202,36 @@ let ``A task method carries the state map of its resume points`` () =
 
     Assert.Equal<(int * int) list>([ 1, 0; 2, 1 ], states)
     Assert.Equal(1, stateMapCount output.Pdb)
+
+let private membersOfTypes =
+    """
+module Sample
+
+type Customer() =
+    member _.Total(values: int list) = values |> List.map (fun v -> v + 1) |> List.sum
+
+type First() =
+    member _.Apply(x: int) = [ x ] |> List.map (fun v -> v + 1) |> List.head
+
+type Second() =
+    member _.Apply(x: int) = [ x ] |> List.map (fun v -> v * 2) |> List.head
+
+let Apply (x: int) = [ x ] |> List.map (fun v -> v * 10) |> List.head
+
+type Writer() =
+    inherit System.IO.StringWriter()
+    member this.Width(x: int) = [ x ] |> List.map (fun v -> v + this.CoreNewLine.Length) |> List.head
+"""
+
+// IlxGen nests the closures of a member in the module under --realsig-, unless the body reads a
+// protected field, and in the member's type under --realsig+. The three Apply closures share the
+// module under --realsig-, so they keep replay names there.
+[<Theory>]
+[<InlineData("--realsig-", "Sample/Total@hotreload#g0_o0 Sample/Writer/Width@hotreload#g0_o0")>]
+[<InlineData("--realsig+",
+             "Sample/Apply@hotreload#g0_o0 Sample/Customer/Total@hotreload#g0_o0 Sample/First/Apply@hotreload#g0_o0 Sample/Second/Apply@hotreload#g0_o0 Sample/Writer/Width@hotreload#g0_o0")>]
+let ``Closures of members take occurrence names in the type that holds them`` (realsig: string, expected: string) =
+    let output = hotReloadCompile [ realsig ] membersOfTypes |> outputOf
+
+    Assert.Equal<string list>(expected.Split(' ') |> List.ofArray, typePathsWith "@hotreload#" output.Image)
+    Assert.Equal(5, (typePathsWith "@hotreload" output.Image).Length)
