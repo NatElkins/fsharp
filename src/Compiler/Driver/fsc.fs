@@ -986,7 +986,7 @@ let main4
         if tcConfig.hotReloadDeltas then
             let placement: LambdaOccurrences.ClosurePlacement =
                 {
-                    AssemblyName = generatedCcu.AssemblyName
+                    StartupClassName = fun fileName -> InitClassTypeName generatedCcu.AssemblyName fileName.Text
                     ReferencesProtectedILField = AccessibilityLogic.exprReferencesProtectedILField (tcImports.GetImportMap())
                 }
 

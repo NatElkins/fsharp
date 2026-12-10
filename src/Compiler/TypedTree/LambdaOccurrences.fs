@@ -93,8 +93,8 @@ type MemberLambdaOccurrences =
 [<NoEquality; NoComparison>]
 type ClosurePlacement =
     {
-        /// The name of the assembly, which names the startup class of each file.
-        AssemblyName: string
+        /// The IL full name of the class that holds the initialization code of a file.
+        StartupClassName: QualifiedNameOfFile -> string
         /// Whether an expression reads or writes a protected field of an imported type.
         ReferencesProtectedILField: Expr -> bool
     }
@@ -503,15 +503,6 @@ let private caseClassNameBases (tcref: TyconRef) =
     else
         Set.empty
 
-/// The IL full name of the class that holds the initialization code of a file, as IlxGen's
-/// TypeNameForInitClass forms it.
-let private startupClassName (assemblyName: string) (fileName: QualifiedNameOfFile) =
-    let assemblyName =
-        (assemblyName, PrettyNaming.IllegalCharactersInTypeAndNamespaceNames)
-        ||> Array.fold (fun name c -> name.Replace(string c, "-"))
-
-    $"<StartupCode${assemblyName}>.${fileName.Text}"
-
 /// The lambda occurrences of every member binding of the file, in declaration order.
 /// withIdentities adds the body and site hashes that a session compares; code generation does
 /// not need them.
@@ -565,7 +556,7 @@ let collectMemberLambdaOccurrences
 
     let startupClass =
         {
-            TypeName = ValueSome(startupClassName placement.AssemblyName fileName)
+            TypeName = ValueSome(placement.StartupClassName fileName)
             ShadowedNameBases = Set.empty
         }
 

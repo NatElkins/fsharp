@@ -936,7 +936,7 @@ type LambdaOccurrenceTests() =
     /// The members of these tests read no protected field.
     static let placement =
         {
-            AssemblyName = "Test"
+            StartupClassName = fun fileName -> FSharp.Compiler.IlxGen.InitClassTypeName "Test" fileName.Text
             ReferencesProtectedILField = fun _ -> false
         }
 
