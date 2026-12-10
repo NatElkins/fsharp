@@ -82,9 +82,9 @@ type MemberLambdaOccurrences =
         /// The IL full name of the type in which IlxGen nests the member's closure classes. ValueNone
         /// for an extension member, and when the type has no compiled representation.
         EnclosingType: string voption
-        /// The names of the types that the source declares in EnclosingType: the types, exceptions
-        /// and modules of a module, and the case classes of a union.
-        SourceTypeNames: Set<string>
+        /// The name bases whose occurrence names a type that the source declares in EnclosingType
+        /// can have: the types, exceptions and modules of a module, and the case classes of a union.
+        ShadowedNameBases: Set<string>
         CompiledName: string
         Extraction: LambdaOccurrenceExtraction
     }
@@ -444,14 +444,28 @@ let private compiledTypeName (tcref: TyconRef) =
     with RecoverableException _ ->
         ValueNone
 
-/// The type in which IlxGen nests the closures of a binding, and the names of the types that the
-/// source declares in it.
+/// The type in which IlxGen nests the closures of a binding, and the name bases whose occurrence
+/// names a type that the source declares in it can have.
 [<Struct; NoEquality; NoComparison>]
 type private ClosureLocation =
     {
         TypeName: string voption
-        SourceTypeNames: Set<string>
+        ShadowedNameBases: Set<string>
     }
+
+/// The name bases whose occurrence names one of the type names can be: each part of a name before
+/// the infix of occurrence names. Most sources declare no such name.
+let private shadowedNameBases (typeNames: seq<string>) =
+    let infix = GeneratedNames.HotReloadGenerationSuffixedNameInfix
+
+    (Set.empty, typeNames)
+    ||> Seq.fold (fun bases name ->
+        let rec addFrom (bases: Set<string>) start =
+            match name.IndexOf(infix, start, StringComparison.Ordinal) with
+            | -1 -> bases
+            | index -> addFrom (Set.add (name.Substring(0, index)) bases) (index + 1)
+
+        addFrom bases 0)
 
 /// Visits each binding with the location of the closures that the binding's code makes, unless the
 /// binding is a member whose own type holds them. That is the type of the innermost module, or the
@@ -470,20 +484,22 @@ let rec private iterBindings (visit: ClosureLocation -> Binding -> unit) locatio
                 let moduleLocation =
                     {
                         TypeName = compiledTypeName (mkLocalEntityRef mspec)
-                        SourceTypeNames = mspec.ModuleOrNamespaceType.AllEntities |> Seq.map _.CompiledName |> Set.ofSeq
+                        ShadowedNameBases =
+                            mspec.ModuleOrNamespaceType.AllEntities
+                            |> Seq.map _.CompiledName
+                            |> shadowedNameBases
                     }
 
                 iterBindings visit moduleLocation nested
     | TMDefDo _
     | TMDefOpens _ -> ()
 
-/// The nested classes of a union are named by its cases, and no other type of the source nests in
-/// a type.
-let private caseClassNames (tcref: TyconRef) =
+/// The shadowed name bases of a type. Its nested classes are those of a union, named by its cases,
+/// with a "_" before the name of a case without fields. No other type of the source nests in a type.
+let private caseClassNameBases (tcref: TyconRef) =
     if tcref.IsUnionTycon then
-        tcref.UnionCasesAsList
-        |> List.collect (fun unionCase -> [ unionCase.LogicalName; unionCase.CompiledName ])
-        |> Set.ofList
+        let bases = tcref.UnionCasesArray |> Seq.map _.CompiledName |> shadowedNameBases
+        Set.union bases (Set.map (fun nameBase -> "_" + nameBase) bases)
     else
         Set.empty
 
@@ -522,7 +538,7 @@ let collectMemberLambdaOccurrences
             | _ when var.IsExtensionMember ->
                 {
                     TypeName = ValueNone
-                    SourceTypeNames = Set.empty
+                    ShadowedNameBases = Set.empty
                 }
             | Parent tcref when
                 var.IsMember
@@ -532,7 +548,7 @@ let collectMemberLambdaOccurrences
                 ->
                 {
                     TypeName = compiledTypeName tcref
-                    SourceTypeNames = caseClassNames tcref
+                    ShadowedNameBases = caseClassNameBases tcref
                 }
             | _ -> location
 
@@ -541,7 +557,7 @@ let collectMemberLambdaOccurrences
             members.Add
                 {
                     EnclosingType = enclosing.TypeName
-                    SourceTypeNames = enclosing.SourceTypeNames
+                    ShadowedNameBases = enclosing.ShadowedNameBases
                     CompiledName = compiledName
                     Extraction = extractLambdaOccurrences g withIdentities var expr
                 }
@@ -550,7 +566,7 @@ let collectMemberLambdaOccurrences
     let startupClass =
         {
             TypeName = ValueSome(startupClassName placement.AssemblyName fileName)
-            SourceTypeNames = Set.empty
+            ShadowedNameBases = Set.empty
         }
 
     iterBindings visit startupClass contents
