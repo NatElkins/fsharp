@@ -269,3 +269,52 @@ let ``A type of the source with the form of an occurrence name keeps the closure
     Assert.False(mapped.ContainsKey "f", $"%A{mapped}")
     Assert.True(mapped.ContainsKey "g", $"%A{mapped}")
     Assert.Equal(scaleHasLambdaMap, mapped.ContainsKey "Scale")
+
+let private replayNamedTypes =
+    """
+module Sample
+
+type ``Make@hotreload``() =
+    member _.Value = 7
+
+[<CompiledName("Make@hotreload-1")>]
+type Taken() =
+    member _.Value = 8
+
+type Customer() =
+    member _.Make(k: int) = System.Func<int, int>(fun v -> v + k)
+
+type Shape =
+    | ``Scale@hotreload`` of int
+    | Empty
+
+    member _.Scale(k: int) = System.Func<int, int>(fun v -> v * k)
+
+module Other =
+    type ``Build@hotreload``() =
+        member _.Value = 9
+
+let Build (k: int) = System.Func<int, int>(fun v -> v * 2 + k)
+
+module Elsewhere =
+    let Make (k: int) = System.Func<int, int>(fun v -> v - k)
+"""
+
+// The class of a delegate takes a replay name. Under --realsig- the classes of Customer.Make and
+// Shape.Scale nest in Sample, where the source declares the first two replay names of Make. Under
+// --realsig+ they nest in their own types, and the class of a case of Shape has the first replay
+// name of Scale. Sample.Other declares the replay name of Build, but the class of Build nests in Sample.
+[<Theory>]
+[<InlineData("--realsig-",
+             "Sample/Make@hotreload-2 Sample/Scale@hotreload Sample/Build@hotreload Sample/Elsewhere/Make@hotreload-3")>]
+[<InlineData("--realsig+",
+             "Sample/Customer/Make@hotreload Sample/Shape/Scale@hotreload-1 Sample/Build@hotreload Sample/Elsewhere/Make@hotreload-1")>]
+let ``A closure skips the replay names of the types that the source declares where it nests``
+    (realsig: string, closures: string)
+    =
+    // FS1104 warns that names with '@' are reserved for code generation.
+    let output = hotReloadCompile [ realsig; "--nowarn:1104" ] replayNamedTypes |> outputOf
+    let paths = typePathsWith "@hotreload" output.Image
+
+    for closure in closures.Split(' ') do
+        Assert.Contains(closure, paths)

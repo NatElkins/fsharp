@@ -9,11 +9,14 @@ open System
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 
+open FSharp.Compiler.AbstractIL.IL
+
 /// The closure names that hot reload assigns by lambda stamp, the names IlxGen emitted, and the
 /// state machines it lowered. IlxGen is sequential under hot reload, but the lock keeps the state
-/// safe for any caller.
+/// safe for any caller. declaredTypeNames holds the qualified IL names of the types that the source
+/// declares.
 [<Sealed>]
-type ClosureNameStateHolder(assignedNamesByStamp: Map<int64, string>) =
+type ClosureNameStateHolder(assignedNamesByStamp: Map<int64, string>, declaredTypeNames: HashSet<string>) =
     let syncRoot = obj ()
     let emittedNamesByStamp = Dictionary<int64, string>()
     let stateMachinesByMethodName = Dictionary<string, int list>(StringComparer.Ordinal)
@@ -22,6 +25,10 @@ type ClosureNameStateHolder(assignedNamesByStamp: Map<int64, string>) =
         match assignedNamesByStamp.TryGetValue stamp with
         | true, name -> ValueSome name
         | _ -> ValueNone
+
+    /// Whether the source declares a type with this reference. A closure cannot take its name.
+    member _.IsDeclaredType(typeRef: ILTypeRef) =
+        declaredTypeNames.Contains typeRef.BasicQualifiedName
 
     member _.RecordEmittedName(stamp: int64, name: string) =
         lock syncRoot (fun () -> emittedNamesByStamp[stamp] <- name)
@@ -56,8 +63,8 @@ let tryGetClosureNameState (owner: obj) =
     | _ -> ValueNone
 
 /// Installs the assigned names for the owner's next code generation run.
-let installClosureNameState (owner: obj) (assignedNamesByStamp: Map<int64, string>) =
-    let holder = ClosureNameStateHolder(assignedNamesByStamp)
+let installClosureNameState (owner: obj) (assignedNamesByStamp: Map<int64, string>) (declaredTypeNames: HashSet<string>) =
+    let holder = ClosureNameStateHolder(assignedNamesByStamp, declaredTypeNames)
     // netstandard2.0 has no ConditionalWeakTable.AddOrUpdate.
     holders.Remove owner |> ignore
     holders.Add(owner, holder)
