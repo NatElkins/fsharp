@@ -14,8 +14,8 @@ open FSharp.Compiler.LambdaOccurrences
 open FSharp.Compiler.TcGlobals
 open FSharp.Compiler.TypedTree
 
-/// A member binding: the IL full name of the type that holds its method and closure classes, and
-/// its compiled name.
+/// A member binding: the IL full name of the type that holds its closure classes, and its compiled
+/// name.
 type MemberKey = string * string
 
 /// The closures of one hot reload generation, from the optimized trees that name them.
@@ -27,13 +27,14 @@ type ClosureOccurrences =
         ReplayNamed: Set<MemberKey>
     }
 
-let collect (g: TcGlobals) (implFiles: CheckedImplFile list) =
-    let members = implFiles |> List.collect (collectMemberLambdaOccurrences g true)
+let collect (g: TcGlobals) (placement: ClosurePlacement) (implFiles: CheckedImplFile list) =
+    let members =
+        implFiles |> List.collect (collectMemberLambdaOccurrences g placement true)
 
     let named =
         namedMembers members
         |> List.map (fun namedMember ->
-            (namedMember.DeclaringType, namedMember.CompiledName),
+            (namedMember.EnclosingType, namedMember.CompiledName),
             namedMember.Occurrences
             |> List.map (fun struct (occurrence, _) -> occurrence)
             |> List.toArray)
@@ -44,7 +45,7 @@ let collect (g: TcGlobals) (implFiles: CheckedImplFile list) =
         ReplayNamed =
             members
             |> List.choose (fun item ->
-                let key = ValueOption.defaultValue "" item.DeclaringType, item.CompiledName
+                let key = ValueOption.defaultValue "" item.EnclosingType, item.CompiledName
 
                 let hasClosures =
                     match item.Extraction with
@@ -83,9 +84,9 @@ let generatedOccurrenceClasses (reader: MetadataReader) =
     |> Seq.map (typeDefinitionName reader)
     |> Set.ofSeq
 
-/// The IL full name of the closure class of an occurrence, which nests in the type of its member.
-let private closureName ((declaringType, memberName): MemberKey) (occurrence: LambdaOccurrence) =
-    declaringType
+/// The IL full name of the closure class of an occurrence.
+let private closureName ((enclosingType, memberName): MemberKey) (occurrence: LambdaOccurrence) =
+    enclosingType
     + "."
     + HotReloadBaseline.occurrenceClosureName memberName (occurrenceChain occurrence)
 

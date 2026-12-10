@@ -984,7 +984,13 @@ let main4
 
     let hotReloadCodegen =
         if tcConfig.hotReloadDeltas then
-            ValueSome(HotReloadCompile.prepareCodegen tcGlobals optimizedImpls)
+            let placement: LambdaOccurrences.ClosurePlacement =
+                {
+                    AssemblyName = generatedCcu.AssemblyName
+                    ReferencesProtectedILField = AccessibilityLogic.exprReferencesProtectedILField (tcImports.GetImportMap())
+                }
+
+            ValueSome(HotReloadCompile.prepareCodegen tcGlobals placement optimizedImpls)
         else
             ValueNone
 

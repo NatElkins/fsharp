@@ -971,8 +971,15 @@ module Library =
 
 type LambdaOccurrenceTests() =
 
+    /// The members of these tests read no protected field.
+    static let placement =
+        {
+            AssemblyName = "Test"
+            ReferencesProtectedILField = fun _ -> false
+        }
+
     static let occurrencesOf (memberName: string) withBodies (tcGlobals, implFile) =
-        collectMemberLambdaOccurrences tcGlobals withBodies implFile
+        collectMemberLambdaOccurrences tcGlobals placement withBodies implFile
         |> List.find (fun item -> item.CompiledName = memberName)
         |> _.Extraction
         |> function
@@ -1082,7 +1089,7 @@ type LambdaOccurrenceTests() =
         let closuresOf bodies =
             harness.Rewrite(handlers bodies)
             let g, implFile = harness.Compile()
-            ClosureIdentity.collect g [ implFile ]
+            ClosureIdentity.collect g placement [ implFile ]
 
         let committed = closuresOf [ "x + 1"; "x * 10" ]
         let fresh = closuresOf [ "x + 2"; "x * 10"; "x - 1" ]

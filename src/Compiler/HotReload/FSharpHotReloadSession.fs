@@ -200,8 +200,16 @@ type FSharpHotReloadSession
             projectSnapshot.ProjectConfig.OtherOptions
             |> List.contains "--test:HotReloadDeltas"
         then
-            let g, _, _, _, files = projectResults.OptimizedImplementationFiles
-            ValueSome(ClosureIdentity.collect g files)
+            let g, ccu, _, tcImports, files = projectResults.OptimizedImplementationFiles
+
+            let placement: FSharp.Compiler.LambdaOccurrences.ClosurePlacement =
+                {
+                    AssemblyName = ccu.AssemblyName
+                    ReferencesProtectedILField =
+                        FSharp.Compiler.AccessibilityLogic.exprReferencesProtectedILField (tcImports.GetImportMap())
+                }
+
+            ValueSome(ClosureIdentity.collect g placement files)
         else
             ValueNone
 
