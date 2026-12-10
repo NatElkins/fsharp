@@ -628,6 +628,53 @@ let run () = string (kept 40)
 
         Assert.Equal("42", runHandlers running.Assembly)
 
+    let private replayNamedSource (step: int) =
+        $"""
+module Sample
+
+type ``Make@hotreload``() =
+    member _.Value = 7
+
+[<CompiledName("Make@hotreload-1")>]
+type Taken() =
+    member _.Value = 8
+
+type Customer() =
+    member _.Make(k: int) = System.Func<int, int>(fun v -> v + k + {step})
+
+module Elsewhere =
+    let Make (k: int) = System.Func<int, int>(fun v -> v - k - {step})
+
+let mutable kept = Unchecked.defaultof<System.Func<int, int> * System.Func<int, int>>
+
+let keep () = kept <- (Customer().Make 0, Elsewhere.Make 0)
+
+let run () =
+    let make, elsewhere = kept
+    let types = ``Make@hotreload``().Value + Taken().Value
+    string (make.Invoke 40) + "," + string (elsewhere.Invoke 40) + "," + string types
+"""
+
+    /// The class of a delegate takes a replay name. Under --realsig- the class of Customer.Make nests
+    /// in Sample, where the source declares the first two replay names of Make, so it takes the third.
+    /// Edits reach the delegates that exist, and the last edit compiles to the names of the baseline.
+    [<Theory>]
+    [<InlineData("--realsig-")>]
+    [<InlineData("--realsig+")>]
+    let ``A delegate class skips the replay names of declared types, edit after edit`` (realsig: string) =
+        requireRuntimeUpdates ()
+        use running = startWithOptions true [ realsig; "--nowarn:1104" ] (replayNamedSource 1)
+        let namesBefore = closureTypeNames (outputPath running.Options)
+        invoke running.Assembly "keep" |> ignore
+        Assert.Equal("41,39,15", runHandlers running.Assembly)
+
+        edit running (replayNamedSource 2) |> expectApplied
+        Assert.Equal("42,38,15", runHandlers running.Assembly)
+        edit running (replayNamedSource 3) |> expectApplied
+        Assert.Equal("43,37,15", runHandlers running.Assembly)
+
+        Assert.Equal<string list>(namesBefore, closureTypeNames (outputPath running.Options))
+
     let private taskSource (body: string) =
         $"""
 module Sample
