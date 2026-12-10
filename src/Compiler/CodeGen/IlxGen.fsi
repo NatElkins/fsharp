@@ -122,3 +122,6 @@ val ReportStatistics: TextWriter -> unit
 
 /// Determine if an F#-declared value, method or function is compiled as a method.
 val IsFSharpValCompiledAsMethod: TcGlobals -> Val -> bool
+
+/// The IL full name of the class that holds the initialization code of a file.
+val InitClassTypeName: fragName: string -> qualifiedNameOfFile: string -> string

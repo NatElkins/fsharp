@@ -450,11 +450,14 @@ let CleanUpGeneratedTypeName (nm: string) =
         (nm, IllegalCharactersInTypeAndNamespaceNames)
         ||> Array.fold (fun nm c -> nm.Replace(string c, "-"))
 
-let TypeNameForInitClass cloc =
+let InitClassTypeName fragName qualifiedNameOfFile =
     "<StartupCode$"
-    + (CleanUpGeneratedTypeName cloc.QualifiedNameOfFile)
+    + (CleanUpGeneratedTypeName fragName)
     + ">.$"
-    + cloc.TopImplQualifiedName
+    + qualifiedNameOfFile
+
+let TypeNameForInitClass cloc =
+    InitClassTypeName cloc.QualifiedNameOfFile cloc.TopImplQualifiedName
 
 let TypeNameForImplicitMainMethod cloc = TypeNameForInitClass cloc + "$Main"
 

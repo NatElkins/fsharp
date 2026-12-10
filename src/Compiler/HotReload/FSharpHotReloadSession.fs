@@ -204,7 +204,7 @@ type FSharpHotReloadSession
 
             let placement: FSharp.Compiler.LambdaOccurrences.ClosurePlacement =
                 {
-                    AssemblyName = ccu.AssemblyName
+                    StartupClassName = fun fileName -> FSharp.Compiler.IlxGen.InitClassTypeName ccu.AssemblyName fileName.Text
                     ReferencesProtectedILField =
                         FSharp.Compiler.AccessibilityLogic.exprReferencesProtectedILField (tcImports.GetImportMap())
                 }
