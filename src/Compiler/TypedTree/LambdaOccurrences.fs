@@ -82,6 +82,9 @@ type MemberLambdaOccurrences =
         /// The IL full name of the type in which IlxGen nests the member's closure classes. ValueNone
         /// for an extension member, and when the type has no compiled representation.
         EnclosingType: string voption
+        /// The names of the types that the source declares in EnclosingType: the types, exceptions
+        /// and modules of a module, and the case classes of a union.
+        SourceTypeNames: Set<string>
         CompiledName: string
         Extraction: LambdaOccurrenceExtraction
     }
@@ -441,10 +444,20 @@ let private compiledTypeName (tcref: TyconRef) =
     with RecoverableException _ ->
         ValueNone
 
-/// Visits each binding with the IL full name of the type in which IlxGen nests the closures that
-/// the binding's code makes, unless the binding is a member whose own type holds them. That is the
-/// type of the innermost module, or the startup class of the file for a binding of a namespace.
-let rec private iterBindings (visit: string voption -> Binding -> unit) location contents =
+/// The type in which IlxGen nests the closures of a binding, and the names of the types that the
+/// source declares in it.
+[<Struct; NoEquality; NoComparison>]
+type private ClosureLocation =
+    {
+        TypeName: string voption
+        SourceTypeNames: Set<string>
+    }
+
+/// Visits each binding with the location of the closures that the binding's code makes, unless the
+/// binding is a member whose own type holds them. That is the type of the innermost module, or the
+/// startup class of the file for a binding of a namespace. No type of the source nests in a startup
+/// class.
+let rec private iterBindings (visit: ClosureLocation -> Binding -> unit) location contents =
     match contents with
     | TMDefs definitions -> definitions |> List.iter (iterBindings visit location)
     | TMDefLet(binding, _) -> visit location binding
@@ -453,9 +466,26 @@ let rec private iterBindings (visit: string voption -> Binding -> unit) location
             match binding with
             | ModuleOrNamespaceBinding.Binding binding -> visit location binding
             | ModuleOrNamespaceBinding.Module(mspec, nested) when mspec.IsNamespace -> iterBindings visit location nested
-            | ModuleOrNamespaceBinding.Module(mspec, nested) -> iterBindings visit (compiledTypeName (mkLocalEntityRef mspec)) nested
+            | ModuleOrNamespaceBinding.Module(mspec, nested) ->
+                let moduleLocation =
+                    {
+                        TypeName = compiledTypeName (mkLocalEntityRef mspec)
+                        SourceTypeNames = mspec.ModuleOrNamespaceType.AllEntities |> Seq.map _.CompiledName |> Set.ofSeq
+                    }
+
+                iterBindings visit moduleLocation nested
     | TMDefDo _
     | TMDefOpens _ -> ()
+
+/// The nested classes of a union are named by its cases, and no other type of the source nests in
+/// a type.
+let private caseClassNames (tcref: TyconRef) =
+    if tcref.IsUnionTycon then
+        tcref.UnionCasesAsList
+        |> List.collect (fun unionCase -> [ unionCase.LogicalName; unionCase.CompiledName ])
+        |> Set.ofList
+    else
+        Set.empty
 
 /// The IL full name of the class that holds the initialization code of a file, as IlxGen's
 /// TypeNameForInitClass forms it.
@@ -487,29 +517,43 @@ let collectMemberLambdaOccurrences
         // IlxGen's GenMethodForBinding nests the closures of a member in the member's own type
         // under --realsig+, and under --realsig- only when the body reads a protected field of an
         // imported type. Every other closure nests where the binding is.
-        let enclosingType =
+        let enclosing =
             match var.TryDeclaringEntity with
-            | _ when var.IsExtensionMember -> ValueNone
+            | _ when var.IsExtensionMember ->
+                {
+                    TypeName = ValueNone
+                    SourceTypeNames = Set.empty
+                }
             | Parent tcref when
                 var.IsMember
                 && (g.realsig
                     || (g.langVersion.SupportsFeature LanguageFeature.AccessProtectedBaseFieldFromClosure
                         && placement.ReferencesProtectedILField expr))
                 ->
-                compiledTypeName tcref
+                {
+                    TypeName = compiledTypeName tcref
+                    SourceTypeNames = caseClassNames tcref
+                }
             | _ -> location
 
         match compiledName with
         | ValueSome compiledName ->
             members.Add
                 {
-                    EnclosingType = enclosingType
+                    EnclosingType = enclosing.TypeName
+                    SourceTypeNames = enclosing.SourceTypeNames
                     CompiledName = compiledName
                     Extraction = extractLambdaOccurrences g withIdentities var expr
                 }
         | ValueNone -> ()
 
-    iterBindings visit (ValueSome(startupClassName placement.AssemblyName fileName)) contents
+    let startupClass =
+        {
+            TypeName = ValueSome(startupClassName placement.AssemblyName fileName)
+            SourceTypeNames = Set.empty
+        }
+
+    iterBindings visit startupClass contents
 
     List.ofSeq members
 

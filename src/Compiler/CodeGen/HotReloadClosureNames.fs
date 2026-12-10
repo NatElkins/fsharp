@@ -51,8 +51,18 @@ let private tryNameMember enclosingType compiledName extraction =
     | LambdaOccurrenceExtraction.Extracted []
     | LambdaOccurrenceExtraction.Unsupported _ -> None
 
+/// Whether the source declares a type in the type of the member's closures that has the form of
+/// one of their occurrence names. Then an occurrence name could be the name of that type.
+let private isShadowedBySource (nameBase: string) (item: MemberLambdaOccurrences) =
+    let prefix = nameBase + GeneratedNames.HotReloadGenerationSuffixedNameInfix
+
+    item.SourceTypeNames
+    |> Set.exists (fun name -> name.StartsWith(prefix, StringComparison.Ordinal))
+
 /// The members whose closures take occurrence names. A member qualifies only when no other member
-/// binding whose closures nest in the same type has its compiled name or its closure name base.
+/// binding whose closures nest in the same type has its compiled name or its closure name base, and
+/// no type of the source there has the form of its occurrence names. A member that does not
+/// qualify keeps replay names.
 let namedMembers (members: MemberLambdaOccurrences list) =
     members
     |> List.choose (fun item ->
@@ -65,9 +75,9 @@ let namedMembers (members: MemberLambdaOccurrences list) =
 
         items
         |> List.groupBy (_.CompiledName >> HotReloadBaseline.cleanUpGeneratedTypeName)
-        |> List.choose (fun (_, sameBase) ->
+        |> List.choose (fun (nameBase, sameBase) ->
             match sameBase with
-            | [ item ] -> tryNameMember enclosingType item.CompiledName item.Extraction
+            | [ item ] when not (isShadowedBySource nameBase item) -> tryNameMember enclosingType item.CompiledName item.Extraction
             | _ -> None))
 
 let private closureName (namedMember: NamedMember) (occurrence: LambdaOccurrence) =
