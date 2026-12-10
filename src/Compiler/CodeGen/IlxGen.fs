@@ -7728,18 +7728,18 @@ and GetIlxClosureFreeVars cenv m (thisVars: ValRef list) boxity eenv takenNames 
                 match assignedName with
                 | ValueSome name -> name
                 | ValueNone ->
-                    // A replay name skips the types that the source declares in the type of the closure.
-                    let isDeclaredType =
-                        match cenv.hotReloadNames with
-                        | ValueSome names -> fun name -> names.IsDeclaredType(NestedTypeRefForCompLoc eenv.cloc name)
-                        | ValueNone -> fun _ -> false
+                    let stableNameGenerator = g.CompilerGlobalState.Value.StableNameGenerator
 
-                    g.CompilerGlobalState.Value.StableNameGenerator.GetUniqueCompilerGeneratedName(
-                        basenameSafeForUseAsTypename,
-                        nameRange,
-                        uniq,
-                        isDeclaredType
-                    )
+                    match cenv.hotReloadNames with
+                    | ValueSome names ->
+                        // A replay name skips the types that the source declares in the type of the closure.
+                        stableNameGenerator.GetUniqueCompilerGeneratedName(
+                            basenameSafeForUseAsTypename,
+                            nameRange,
+                            uniq,
+                            fun name -> names.IsDeclaredType(NestedTypeRefForCompLoc eenv.cloc name)
+                        )
+                    | ValueNone -> stableNameGenerator.GetUniqueCompilerGeneratedName(basenameSafeForUseAsTypename, nameRange, uniq)
 
             match cenv.hotReloadNames with
             | ValueSome names -> names.RecordEmittedName(uniq, name)
