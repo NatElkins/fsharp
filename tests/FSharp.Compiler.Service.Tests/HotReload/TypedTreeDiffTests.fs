@@ -1163,6 +1163,34 @@ type LambdaOccurrenceTests() =
             Assert.Equal(thenSite, elseSite)
         | sites -> failwith $"Expected four lambdas, got %A{sites}"
 
+    /// A list element has a positional receiver. When the expression of a named binding holds no
+    /// other lambda, the binding names it, and a body edit keeps that site. A binding that holds
+    /// two lambdas names neither, and neither does a lambda inside another one.
+    [<Fact>]
+    member _.``the sole lambda of a named binding takes the binding as its site`` () =
+        use harness = new DiffTestHarness()
+
+        let sitesOf (step: int) =
+            harness.Rewrite(
+                Sources.moduleHeader
+                + "let make (k: int) =\n"
+                + $"    let first = List.head [ (fun (v: int) -> v + k + {step}) ]\n"
+                + $"    let second = List.head [ (fun (v: int) -> v + k + {100 + step}) ]\n"
+                + "    let pair = [ (fun (v: int) -> v - k); (fun (v: int) -> v * k) ]\n"
+                + "    let outer = List.head [ (fun (v: int) -> List.head [ (fun (u: int) -> u + v) ] v) ]\n"
+                + "    first, second, pair, outer\n"
+            )
+
+            harness.Compile() |> occurrencesOf "make" true |> List.map _.Site
+
+        match sitesOf 1 with
+        | [ firstSite; secondSite; pairFirstSite; pairSecondSite; outerSite; innerSite ] as baseline ->
+            Assert.True(firstSite.IsSome && secondSite.IsSome && outerSite.IsSome)
+            Assert.Equal<int64 voption list>([ firstSite; secondSite; outerSite ], List.distinct [ firstSite; secondSite; outerSite ])
+            Assert.True(pairFirstSite.IsNone && pairSecondSite.IsNone && innerSite.IsNone)
+            Assert.Equal<int64 voption list>(baseline, sitesOf 2)
+        | sites -> failwith $"Expected six lambdas, got %A{sites}"
+
     [<Fact>]
     member _.``a closure body past the identity depth budget has the same code as no closure`` () =
         use harness = new DiffTestHarness()

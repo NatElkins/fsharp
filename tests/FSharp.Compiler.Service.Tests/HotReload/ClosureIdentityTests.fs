@@ -152,16 +152,19 @@ module ClosureIdentityTests =
 
     let private start = startWith true
 
-    /// Builds the edited source and applies its delta to the running assembly.
-    let private edit (running: Running) (source: string) =
+    /// Builds the edited source and asks the session for its delta.
+    let private emitDelta (running: Running) (source: string) =
         File.WriteAllText(running.SourcePath, source)
 
         running.Checker.NotifyFileChanged(running.SourcePath, running.Options)
         |> Async.RunSynchronouslyImmediate
 
         compile running.Checker running.Options
+        running.Session.EmitDelta(snapshot running.Options) |> Async.RunSynchronouslyImmediate
 
-        match running.Session.EmitDelta(snapshot running.Options) |> Async.RunSynchronouslyImmediate with
+    /// Builds the edited source and applies its delta to the running assembly.
+    let private edit (running: Running) (source: string) =
+        match emitDelta running source with
         | Ok delta ->
             MetadataUpdater.ApplyUpdate(
                 running.Assembly,
@@ -339,6 +342,127 @@ let run () = string (handlers["A"] 5) + "," + string (handlers["B"] 5)
         Assert.Equal("6,50", runHandlers running.Assembly)
         edit running source |> expectApplied
         Assert.Equal("7,50", runHandlers running.Assembly)
+
+    /// The lambda of g returns 40 plus the step, and the lambda of t 140 plus it.
+    let private keptLambda (name: string) (step: int) =
+        let offset = if name = "t" then 100 else 0
+        $"(fun (v: int) -> v + k + {offset + step})"
+
+    /// The source of f, which binds each of the names to its lambda through List.head, so no
+    /// receiver names a lambda, and returns the closures of the kept names.
+    let private keptSource (step: int) (names: string list) (kept: string list) =
+        let bindings =
+            names
+            |> List.map (fun name -> $"    let {name} = List.head [ {keptLambda name step} ]")
+            |> String.concat "\n"
+
+        let returned = kept |> List.filter (fun name -> List.contains name names) |> String.concat "; "
+
+        $"""
+module Sample
+
+let f (k: int) =
+{bindings}
+    [| {returned} |]
+
+let mutable kept: (int -> int)[] = [||]
+
+let keep () = kept <- f 0
+
+let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
+"""
+
+    let private startKept source =
+        let running = start source
+        invoke running.Assembly "keep" |> ignore
+        running
+
+    /// The update of a body edit has the right code, but the host does not apply it. The session
+    /// then compares the next edit with the code that runs.
+    [<Fact>]
+    let ``A discarded edit of lambdas leaves their closures as they were, and the next edit applies`` () =
+        requireRuntimeUpdates ()
+        let both = [ "g"; "t" ]
+        use running = startKept (keptSource 1 both both)
+
+        match emitDelta running (keptSource 2 both both) with
+        | Ok _ -> running.Session.Discard()
+        | Error error -> failwith $"Expected an update, got %A{error}"
+
+        Assert.Equal("41,141", runHandlers running.Assembly)
+        edit running (keptSource 3 both both) |> expectApplied
+        Assert.Equal("43,143", runHandlers running.Assembly)
+
+    let private pairSource (lambdas: string) (constant: int) =
+        $"""
+module Sample
+
+let f (k: int) =
+    let pair = [ {lambdas} ]
+    pair
+
+let mutable kept: (int -> int) list = []
+
+let keep () = kept <- f 0
+
+let run () = (kept |> List.map (fun c -> string (c 40)) |> String.concat ",") + "," + string {constant}
+"""
+
+    /// Two lambdas of one shape in one binding: nothing tells which of them a changed lambda
+    /// continues, when both change, when one goes and the other changes, or when they trade places.
+    /// Each such edit asks for a restart and leaves the closures as they were. An edit that leaves
+    /// both lambdas as they are applies.
+    [<Fact>]
+    let ``Lambdas that one binding holds ask for a restart when they change`` () =
+        requireRuntimeUpdates ()
+        let lambdas (first, firstStep) (second, secondStep) =
+            $"{keptLambda first firstStep}; {keptLambda second secondStep}"
+
+        use running = startKept (pairSource (lambdas ("g", 1) ("t", 1)) 0)
+        Assert.Equal("41,141,0", runHandlers running.Assembly)
+
+        for edited in [ lambdas ("g", 2) ("t", 2); keptLambda "g" 2; lambdas ("t", 1) ("g", 1) ] do
+            edit running (pairSource edited 0) |> expectRestart
+            Assert.Equal("41,141,0", runHandlers running.Assembly)
+
+        edit running (pairSource (lambdas ("g", 1) ("t", 1)) 1) |> expectApplied
+        Assert.Equal("41,141,1", runHandlers running.Assembly)
+
+    let private insertionSource (step: int) (inserted: bool) =
+        let h0 =
+            if inserted then
+                "    let h0 = fun (v: int) -> v * k + 1\n    ignore h0\n"
+            else
+                ""
+
+        $"""
+module Sample
+
+let f (k: int) =
+{h0}    let g = fun (v: int) -> v + k + {step}
+    [| g |]
+
+let mutable kept: (int -> int)[] = [||]
+
+let keep () = kept <- f 0
+
+let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
+"""
+
+    /// Closure classes take the names of their positions. A lambda inserted before g takes the
+    /// class of g, and the binding proves that the closures of g would run its code, so the edit
+    /// asks for a restart. A later edit that keeps g in its place applies.
+    [<Fact>]
+    let ``A lambda inserted before a kept lambda asks for a restart, and an edit without it applies`` () =
+        requireRuntimeUpdates ()
+        use running = startKept (insertionSource 1 false)
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (insertionSource 2 true) |> expectRestart
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (insertionSource 3 false) |> expectApplied
+        Assert.Equal("43", runHandlers running.Assembly)
 
     let private linesSource (literal: string) (inserted: bool) =
         let insertedInMember =
