@@ -313,6 +313,131 @@ let run () = string (handlers["A"] 5) + "," + string (handlers["B"] 5)
         expectFullBuild running source
         Assert.Equal("50,6", runHandlers running.Assembly)
 
+    /// The source of f with the outer bindings g and t in the given order, each with the inner name
+    /// of its lambda, or with no lambda for an empty name. The lambda of g adds gConstant and the
+    /// lambda of t adds tConstant. The form puts the lambda under the inner name directly, or
+    /// through a call with the inner name as its other argument.
+    let private scopedSource (form: string) (gConstant: int) (tConstant: int) (bindings: (string * string) list) =
+        let binding (outer: string, inner: string) =
+            let constant = if outer = "t" then tConstant else gConstant
+            let lambda = $"(fun (v: int) -> k + v + {constant})"
+
+            match inner, form with
+            | "", _ -> $"    let {outer} : (int -> int)[] = [||]"
+            | _, "call" -> $"    let {outer} =\n        let {inner} = 0\n        let h = pick {inner} {lambda}\n        [| h |]"
+            | _ -> $"    let {outer} =\n        let {inner} = {lambda}\n        [| {inner} |]"
+
+        $"""
+module Sample
+
+let pick (_: int) (f: int -> int) = f
+
+let f (k: int) =
+{bindings |> List.map binding |> String.concat "\n"}
+    Array.append g t
+
+let mutable kept: (int -> int)[] = [||]
+
+let keep () = kept <- f 0
+
+let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
+"""
+
+    /// A session of the source whose closures from f are kept.
+    let private startKept source =
+        let running = start source
+        invoke running.Assembly "keep" |> ignore
+        running
+
+    /// What the kept closures give, then what the closures that f makes now give.
+    let private keptAndFresh (running: Running) =
+        let existing = runHandlers running.Assembly
+        let fresh =
+            running.Assembly.GetType("Sample").GetMethod("f").Invoke(null, [| box 0 |]) :?> (int -> int)[]
+
+        existing, (fresh |> Array.map (fun c -> string (c 40)) |> String.concat ",")
+
+    /// g and t trade places, and each takes the inner name of the other. The closure of each keeps
+    /// its position and its inner name, but not its outer binding, so nothing proves which lambda
+    /// its class continues. The edit asks for a restart and the closures keep their code. An edit of
+    /// both lambdas under their own bindings applies, to the closures that exist and to new ones.
+    [<Theory>]
+    [<InlineData("direct")>]
+    [<InlineData("call")>]
+    let ``Lambdas whose inner names trade outer bindings ask for a restart`` (form: string) =
+        requireRuntimeUpdates ()
+        use running = startKept (scopedSource form 1 101 [ "g", "item"; "t", "entry" ])
+        Assert.Equal("41,141", runHandlers running.Assembly)
+
+        edit running (scopedSource form 2 102 [ "t", "item"; "g", "entry" ]) |> expectRestart
+        Assert.Equal("41,141", runHandlers running.Assembly)
+
+        edit running (scopedSource form 3 103 [ "g", "item"; "t", "entry" ]) |> expectApplied
+        Assert.Equal(("43,143", "43,143"), keptAndFresh running)
+
+    /// The lambda of g moves to t under the same inner name, at the same position. The closures of
+    /// g would run the code of t, so the edit asks for a restart. After an edit that removes the
+    /// lambda, its class keeps the closures of g, and a lambda of t does not take it back.
+    [<Theory>]
+    [<InlineData("direct")>]
+    [<InlineData("call")>]
+    let ``A lambda whose inner name moves to another outer binding asks for a restart`` (form: string) =
+        requireRuntimeUpdates ()
+        use running = startKept (scopedSource form 1 101 [ "g", "item"; "t", "" ])
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 2 102 [ "g", ""; "t", "item" ]) |> expectRestart
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 3 103 [ "g", ""; "t", "" ]) |> expectApplied
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 4 104 [ "g", ""; "t", "item" ]) |> expectRestart
+        Assert.Equal("41", runHandlers running.Assembly)
+
+    /// The lambdas of g and t have the same body, so the first edit can move them between the outer
+    /// bindings without a change that a closure shows. It applies but proves no class: the next edit
+    /// of the bodies asks for a restart, and the kept closures keep their code.
+    [<Theory>]
+    [<InlineData("direct", true)>]
+    [<InlineData("call", true)>]
+    [<InlineData("direct", false)>]
+    [<InlineData("call", false)>]
+    let ``Lambdas that move between outer bindings with the same body keep their code at a later body edit``
+        (form: string, swap: bool)
+        =
+        requireRuntimeUpdates ()
+
+        let baseline, moved, expected =
+            if swap then
+                [ "g", "item"; "t", "entry" ], [ "t", "item"; "g", "entry" ], "41,41"
+            else
+                [ "g", "item"; "t", "" ], [ "g", ""; "t", "item" ], "41"
+
+        use running = startKept (scopedSource form 1 1 baseline)
+        Assert.Equal(expected, runHandlers running.Assembly)
+
+        edit running (scopedSource form 1 1 moved) |> expectApplied
+        Assert.Equal((expected, expected), keptAndFresh running)
+
+        edit running (scopedSource form 3 103 moved) |> expectRestart
+        Assert.Equal(expected, runHandlers running.Assembly)
+
+    /// g and t hold their lambdas under the same inner name, so only the outer binding tells the two
+    /// receivers apart. Edits of both bodies apply in place, to the closures that exist and to new ones.
+    [<Theory>]
+    [<InlineData("direct")>]
+    [<InlineData("call")>]
+    let ``Lambdas under the same inner name in two outer bindings take body edits`` (form: string) =
+        requireRuntimeUpdates ()
+        use running = startKept (scopedSource form 1 101 [ "g", "item"; "t", "item" ])
+
+        edit running (scopedSource form 2 102 [ "g", "item"; "t", "item" ]) |> expectApplied
+        Assert.Equal(("42,142", "42,142"), keptAndFresh running)
+
+        edit running (scopedSource form 3 103 [ "g", "item"; "t", "item" ]) |> expectApplied
+        Assert.Equal(("43,143", "43,143"), keptAndFresh running)
+
     let private linesSource (literal: string) (inserted: bool) =
         let insertedInMember =
             if inserted then
