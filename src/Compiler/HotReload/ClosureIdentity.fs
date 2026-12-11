@@ -25,6 +25,10 @@ type ClosureOccurrences =
         Named: Map<MemberKey, LambdaOccurrence[]>
         /// The members whose closures take replay names.
         ReplayNamed: Set<MemberKey>
+        /// For each occurrence-named closure class of an earlier generation that no lambda of this
+        /// one names, the lambda that the class held last. The running module keeps the class and
+        /// its instances.
+        Dropped: Map<MemberKey, LambdaOccurrence list>
     }
 
 let collect (g: TcGlobals) (placement: ClosurePlacement) (implFiles: CheckedImplFile list) =
@@ -57,6 +61,7 @@ let collect (g: TcGlobals) (placement: ClosurePlacement) (implFiles: CheckedImpl
                 else
                     None)
             |> Set.ofList
+        Dropped = Map.empty
     }
 
 let private restart (reason: string) =
@@ -90,6 +95,34 @@ let private closureName ((enclosingType, memberName): MemberKey) (occurrence: La
     + "."
     + HotReloadBaseline.occurrenceClosureName memberName (occurrenceChain occurrence)
 
+/// The closures of a generation that an update commits, with the dropped classes of the generation
+/// that the update replaces. A class keeps the name of its occurrence, so a class that a lambda of
+/// the fresh generation names is no longer dropped.
+let withDropped (committed: ClosureOccurrences) (fresh: ClosureOccurrences) =
+    let freshNames =
+        fresh.Named
+        |> Seq.collect (fun (KeyValue(key, occurrences)) -> occurrences |> Seq.map (closureName key))
+        |> Set.ofSeq
+
+    let dropped =
+        [
+            for KeyValue(key, occurrences) in committed.Dropped do
+                for occurrence in occurrences do
+                    yield closureName key occurrence, (key, occurrence)
+
+            for KeyValue(key, occurrences) in committed.Named do
+                for occurrence in occurrences do
+                    yield closureName key occurrence, (key, occurrence)
+        ]
+        // The committed generation names a class after it was dropped, so its lambda is the later one.
+        |> Map.ofList
+        |> Seq.choose (fun (KeyValue(name, item)) -> if freshNames.Contains name then None else Some item)
+        |> Seq.groupBy fst
+        |> Seq.map (fun (key, items) -> key, items |> Seq.map snd |> List.ofSeq)
+        |> Map.ofSeq
+
+    { fresh with Dropped = dropped }
+
 // The same lambda in the same place, received by the same receiver.
 let private unchangedInPlace (committed: LambdaOccurrence) (fresh: LambdaOccurrence) =
     committed.Id = fresh.Id
@@ -104,6 +137,7 @@ let private unchangedInPlace (committed: LambdaOccurrence) (fresh: LambdaOccurre
 let private compareMember
     (key: MemberKey)
     (committed: LambdaOccurrence[])
+    (dropped: LambdaOccurrence list)
     (isLive: string -> bool)
     (fresh: LambdaOccurrence[])
     (isEmitted: string -> bool)
@@ -136,6 +170,26 @@ let private compareMember
                 | None -> ()
         ]
 
+    // A fresh lambda takes back a dropped class when it has the name of the class and the receiver of
+    // the lambda that the class held last, and no other committed, fresh or dropped lambda has that
+    // receiver.
+    let retaken =
+        let committedSites =
+            committed |> Array.choose (_.Site >> ValueOption.toOption) |> Set.ofArray
+
+        [
+            for site, occurrences in dropped |> List.groupBy _.Site do
+                match site, occurrences with
+                | ValueSome site, [ occurrence ] when not (committedSites.Contains site) ->
+                    let name = closureName occurrence
+
+                    match freshSites.TryFind site with
+                    | Some j when closureName fresh[j] = name && isLive name && isEmitted name -> yield name
+                    | _ -> ()
+                | _ -> ()
+        ]
+        |> Set.ofList
+
     // Every anchored class that keeps its name, changed or not: the emitter keeps a class
     // whose creating method changes without proof on its current code until a restart.
     let proven =
@@ -145,6 +199,8 @@ let private compareMember
 
                 if closureName fresh[j] = name && isLive name && isEmitted name then
                     yield name
+
+            yield! retaken
         ]
 
     if
@@ -188,6 +244,7 @@ let private compareMember
 
                     if isLive name && isEmitted name then
                         match committedByName.TryFind name with
+                        | None when retaken.Contains name -> ()
                         | None ->
                             yield
                                 restart
@@ -254,8 +311,9 @@ let compare
         [
             for KeyValue(key, freshOccurrences) in fresh.Named do
                 let committedOccurrences = committed.Named.TryFind key |> Option.defaultValue [||]
+                let dropped = committed.Dropped.TryFind key |> Option.defaultValue []
 
-                compareMember key committedOccurrences committedTypes.ContainsKey freshOccurrences freshOccurrenceClasses.Contains
+                compareMember key committedOccurrences dropped committedTypes.ContainsKey freshOccurrences freshOccurrenceClasses.Contains
         ]
 
     // The build names classes from its own optimized trees. A class that it generated under a name

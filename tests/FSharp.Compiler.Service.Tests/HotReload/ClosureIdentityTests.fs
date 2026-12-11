@@ -377,6 +377,30 @@ let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
         invoke running.Assembly "keep" |> ignore
         running
 
+    /// A list element has a positional receiver, but each binding holds one lambda and names it. So
+    /// an edit of both lambdas applies, and so does an edit that removes t: its class and the closures
+    /// of it stay. When t comes back at its receiver and in the place of its class, it takes the
+    /// class back, and the closures that exist run its new code. A t that comes back before g would
+    /// give the class of g the code of t, so that edit asks for a restart.
+    [<Fact>]
+    let ``Lambdas of named bindings take body edits, and a removed lambda takes back its class`` () =
+        requireRuntimeUpdates ()
+        let both = [ "g"; "t" ]
+        use running = startKept (keptSource 1 both both)
+        Assert.Equal("41,141", runHandlers running.Assembly)
+
+        edit running (keptSource 2 both both) |> expectApplied
+        Assert.Equal("42,142", runHandlers running.Assembly)
+
+        edit running (keptSource 3 [ "g" ] both) |> expectApplied
+        Assert.Equal("43,142", runHandlers running.Assembly)
+
+        edit running (keptSource 4 [ "t"; "g" ] both) |> expectRestart
+        Assert.Equal("43,142", runHandlers running.Assembly)
+
+        edit running (keptSource 5 both both) |> expectApplied
+        Assert.Equal("45,145", runHandlers running.Assembly)
+
     /// The update of a body edit has the right code, but the host does not apply it. The session
     /// then compares the next edit with the code that runs.
     [<Fact>]

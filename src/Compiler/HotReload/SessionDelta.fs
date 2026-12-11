@@ -312,7 +312,11 @@ let private finish (session: HotReloadSession) fresh freshClosures (lines: LineA
                         Baseline = delta.NextBaseline
                         SequencePoints = lines.Fresh |> Option.defaultValue committed.SequencePoints
                         ImplementationFiles = fresh
-                        Closures = freshClosures
+                        Closures =
+                            match committed.Closures, freshClosures with
+                            | ValueSome committedClosures, ValueSome freshClosures ->
+                                ValueSome(ClosureIdentity.withDropped committedClosures freshClosures)
+                            | _ -> freshClosures
                         Output = observed
                     }
             }
