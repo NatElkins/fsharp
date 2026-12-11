@@ -64,6 +64,8 @@ type LambdaOccurrence =
         /// not positional. A pattern can rebind a tuple or union element to any name. A lambda that
         /// no receiver names takes the name of the innermost let binding that holds it, when the
         /// expression of that binding holds no other lambda: no other lambda can trade places with it.
+        /// A site includes the names of the let bindings whose expressions hold the receiver, so a
+        /// local name that moves to another outer binding names another receiver.
         Site: int64 voption
         /// The stamp of the outermost lambda of the curried chain, which IlxGen's closure naming
         /// sees for the same tree. Meaningless outside the compilation that produced it.
@@ -265,8 +267,47 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
 
     let noSite: int64 voption = ValueNone
 
-    let site (parts: string list) =
+    // Each named let binding that a walk with identities enters gets an index: its name, the index of
+    // the binding whose expression holds it (-1 for none), the lambda depth where the walk entered it,
+    // and the number of lambdas in its expression outside nested lambdas. A node carries the index of
+    // the innermost binding whose expression holds it.
+    let bindingNames = ResizeArray<string>()
+    let bindingParents = ResizeArray<int>()
+    let bindingDepths = ResizeArray<int>()
+    let bindingLambdaCounts = ResizeArray<int>()
+    let occurrenceBindings = ResizeArray<int>()
+
+    let enterBinding (var: Val) (parentChain: int list) (binding: int) =
+        if withIdentities && not var.IsCompilerGenerated then
+            bindingNames.Add var.LogicalName
+            bindingParents.Add binding
+            bindingDepths.Add parentChain.Length
+            bindingLambdaCounts.Add 0
+            bindingNames.Count - 1
+        else
+            binding
+
+    // The names of a binding and of the bindings that hold it, outermost first.
+    let bindingPath (binding: int) =
+        let mutable path = []
+        let mutable index = binding
+
+        while index >= 0 do
+            path <- bindingNames[index] :: path
+            index <- bindingParents[index]
+
+        path
+
+    // A local name receives a lambda only within the bindings that hold it: the same name in another
+    // outer binding is another receiver.
+    let site (binding: int) (parts: string list) =
         if withIdentities then
+            let parts =
+                if binding < 0 then
+                    parts
+                else
+                    [ yield! parts; "in"; yield! bindingPath binding ]
+
             ValueSome(hashIdentity (String.concat "\n" parts))
         else
             noSite
@@ -278,7 +319,7 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
 
     // The callee and the other arguments name the receiver of a lambda argument. A lambda in
     // another argument counts only as a lambda, so editing it leaves the site unchanged.
-    let argumentSites (callee: string voption) (args: Expr list) =
+    let argumentSites (binding: int) (callee: string voption) (args: Expr list) =
         if withIdentities && args |> List.exists isLambda then
             let identities =
                 args
@@ -291,7 +332,11 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
             match callee with
             | ValueSome callee when identities |> List.forall _.IsSome ->
                 let parts = callee :: (identities |> List.map _.Value)
-                ValueSome(args |> List.mapi (fun index _ -> site ("call" :: string index :: parts)))
+
+                ValueSome(
+                    args
+                    |> List.mapi (fun index _ -> site binding ("call" :: string index :: parts))
+                )
             | _ -> ValueNone
         else
             ValueNone
@@ -301,39 +346,24 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
         | Expr.Lambda(_, _, _, valParams, bodyExpr, _, bodyTy) -> gatherCurriedGroups ((valParams, bodyTy) :: acc) bodyExpr
         | _ -> List.rev acc, expr
 
-    // Each named let binding that the walk enters gets an index: the site that it gives a lambda, and
-    // the number of lambdas in its expression outside nested lambdas. A node carries the indexes of
-    // the bindings whose expressions hold it, innermost first.
-    let bindingSites = ResizeArray<int64>()
-    let bindingLambdaCounts = ResizeArray<int>()
-    let occurrenceBindings = ResizeArray<int list>()
-
-    let enterBinding (var: Val) (bindings: int list) =
-        if withIdentities && not var.IsCompilerGenerated then
-            bindingSites.Add(hashIdentity (String.concat "\n" [ "sole"; var.LogicalName ]))
-            bindingLambdaCounts.Add 0
-            (bindingSites.Count - 1) :: bindings
-        else
-            bindings
-
     // The walk keeps pending nodes on a heap stack: statement sequences, list literals and
     // computation expressions nest the rest of a body in its last child. Children are pushed in
     // reverse so the walk visits them in source order.
-    let pending = Stack<struct (int list * int64 voption * int list * Expr)>()
+    let pending = Stack<struct (int list * int64 voption * int * Expr)>()
 
-    let push parentChain site bindings expr =
-        pending.Push(struct (parentChain, site, bindings, expr))
+    let push parentChain site binding expr =
+        pending.Push(struct (parentChain, site, binding, expr))
 
-    let pushAll parentChain site bindings (exprs: Expr list) =
+    let pushAll parentChain site binding (exprs: Expr list) =
         for expr in List.rev exprs do
-            push parentChain site bindings expr
+            push parentChain site binding expr
 
-    let pushArguments parentChain (sites: int64 voption list voption) bindings (args: Expr list) =
+    let pushArguments parentChain (sites: int64 voption list voption) binding (args: Expr list) =
         match sites with
         | ValueSome sites ->
             for arg, argSite in List.rev (List.zip args sites) do
-                push parentChain argSite bindings arg
-        | ValueNone -> pushAll parentChain noSite bindings args
+                push parentChain argSite binding arg
+        | ValueNone -> pushAll parentChain noSite binding args
 
     // Loop and try operands are wrapped in delay lambdas that IlxGen always eliminates.
     let throughOperandLambda expr =
@@ -341,18 +371,18 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
         | Expr.Lambda(_, _, _, _, bodyExpr, _, _) -> bodyExpr
         | other -> other
 
-    let visitLambda parentChain lambdaSite bindings (lambdaExpr: Expr) =
+    let visitLambda parentChain lambdaSite binding (lambdaExpr: Expr) =
         let groups, innerBody = gatherCurriedGroups [] lambdaExpr
         let m = lambdaExpr.Range
 
         if m.StartLine = 1 && m.StartColumn = 0 && m.EndLine = 1 && m.EndColumn = 0 then
-            push parentChain lambdaSite bindings innerBody
+            push parentChain lambdaSite binding innerBody
         else
             let ordinal = nextOrdinal
             nextOrdinal <- nextOrdinal + 1
 
             match groups with
-            | [] -> push parentChain lambdaSite bindings innerBody
+            | [] -> push parentChain lambdaSite binding innerBody
             | _ ->
                 let parameterTypes =
                     groups
@@ -362,10 +392,15 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
 
                 match returnType with
                 | Some returnType when unsupported.IsNone ->
-                    for binding in bindings do
-                        bindingLambdaCounts[binding] <- bindingLambdaCounts[binding] + 1
+                    if withIdentities then
+                        let depth = parentChain.Length
+                        let mutable index = binding
 
-                    occurrenceBindings.Add bindings
+                        while index >= 0 && bindingDepths[index] = depth do
+                            bindingLambdaCounts[index] <- bindingLambdaCounts[index] + 1
+                            index <- bindingParents[index]
+
+                        occurrenceBindings.Add binding
 
                     occurrences.Add
                         {
@@ -388,20 +423,21 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
                         }
                 | _ -> ()
 
-                // The body of a lambda is code of its closure, outside every binding expression.
-                push (ordinal :: parentChain) noSite [] innerBody
+                // The bindings that hold the lambda hold the receivers in its body too. The depth tells
+                // that its lambdas are not in their expressions.
+                push (ordinal :: parentChain) noSite binding innerBody
 
-    let bindingSite (var: Val) =
+    let bindingSite (binding: int) (var: Val) =
         if var.IsCompilerGenerated then
             noSite
         else
-            site [ "let"; var.LogicalName ]
+            site binding [ "let"; var.LogicalName ]
 
     // The result of a let, sequence or match is what the enclosing receiver gets, so it keeps the
     // site. Two match targets then share it, and a shared site anchors neither lambda.
-    let visit (parentChain: int list) (exprSite: int64 voption) (bindings: int list) (expr: Expr) =
+    let visit (parentChain: int list) (exprSite: int64 voption) (binding: int) (expr: Expr) =
         match expr with
-        | Expr.Lambda _ -> visitLambda parentChain exprSite bindings expr
+        | Expr.Lambda _ -> visitLambda parentChain exprSite binding expr
         | Expr.TyLambda _ -> markUnsupported "a local type function"
         | Expr.Obj _ -> markUnsupported "an object expression"
         | Expr.Quote _ -> markUnsupported "a quotation"
@@ -415,60 +451,67 @@ let private extractLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (var:
                 else
                     ValueNone
 
-            pushArguments parentChain (argumentSites callee args) bindings args
-            push parentChain noSite bindings funcExpr
+            pushArguments parentChain (argumentSites binding callee args) binding args
+            push parentChain noSite binding funcExpr
         | Expr.Sequential(expr1, expr2, _, _) ->
-            push parentChain exprSite bindings expr2
-            push parentChain noSite bindings expr1
+            push parentChain exprSite binding expr2
+            push parentChain noSite binding expr1
         | Expr.Let(TBind(boundVar, bindingExpr, _), bodyExpr, _, _) ->
-            push parentChain exprSite bindings bodyExpr
-            push parentChain (bindingSite boundVar) (enterBinding boundVar bindings) bindingExpr
+            push parentChain exprSite binding bodyExpr
+            push parentChain (bindingSite binding boundVar) (enterBinding boundVar parentChain binding) bindingExpr
         | Expr.LetRec(bindingList, bodyExpr, _, _) ->
-            push parentChain exprSite bindings bodyExpr
+            push parentChain exprSite binding bodyExpr
 
-            for binding in List.rev bindingList do
-                push parentChain (bindingSite binding.Var) (enterBinding binding.Var bindings) binding.Expr
+            for recBinding in List.rev bindingList do
+                push parentChain (bindingSite binding recBinding.Var) (enterBinding recBinding.Var parentChain binding) recBinding.Expr
         | Expr.Match(_, _, _, targets, _, _) ->
             for index in targets.Length - 1 .. -1 .. 0 do
                 let (TTarget(_, targetExpr, _)) = targets[index]
-                push parentChain exprSite bindings targetExpr
+                push parentChain exprSite binding targetExpr
         | Expr.Op((TOp.While _ | TOp.IntegerForLoop _ | TOp.TryWith _ | TOp.TryFinally _), _, args, _) ->
-            pushAll parentChain noSite bindings (args |> List.map throughOperandLambda)
-        | Expr.Op(TOp.Coerce, _, args, _) -> pushAll parentChain exprSite bindings args
+            pushAll parentChain noSite binding (args |> List.map throughOperandLambda)
+        | Expr.Op(TOp.Coerce, _, args, _) -> pushAll parentChain exprSite binding args
         | Expr.Op(TOp.ILCall(ilMethRef = ilMethRef), _, args, _) ->
             let callee =
                 ValueSome $"{ilMethRef.DeclaringTypeRef.FullName}::{ilMethRef.Name}/{ilMethRef.ArgCount}"
 
-            pushArguments parentChain (argumentSites callee args) bindings args
-        | Expr.Op(TOp.LValueOp(LSet, vref), _, args, _) -> pushAll parentChain (site [ "set"; vref.LogicalName ]) bindings args
+            pushArguments parentChain (argumentSites binding callee args) binding args
+        | Expr.Op(TOp.LValueOp(LSet, vref), _, args, _) -> pushAll parentChain (site binding [ "set"; vref.LogicalName ]) binding args
         | Expr.Op(TOp.ValFieldSet rfref, _, args, _) ->
-            pushArguments parentChain (argumentSites (ValueSome rfref.FieldName) args) bindings args
+            pushArguments parentChain (argumentSites binding (ValueSome rfref.FieldName) args) binding args
         | Expr.Op(TOp.Recd(_, tcref), _, args, _) ->
-            pushArguments parentChain (argumentSites (ValueSome tcref.CompiledName) args) bindings args
-        | Expr.Op(_, _, args, _) -> pushAll parentChain noSite bindings args
-        | Expr.DebugPoint(_, body) -> push parentChain exprSite bindings body
-        | Expr.Link eref -> push parentChain exprSite bindings eref.Value
-        | Expr.TyChoose(_, bodyExpr, _) -> push parentChain exprSite bindings bodyExpr
+            pushArguments parentChain (argumentSites binding (ValueSome tcref.CompiledName) args) binding args
+        | Expr.Op(_, _, args, _) -> pushAll parentChain noSite binding args
+        | Expr.DebugPoint(_, body) -> push parentChain exprSite binding body
+        | Expr.Link eref -> push parentChain exprSite binding eref.Value
+        | Expr.TyChoose(_, bodyExpr, _) -> push parentChain exprSite binding bodyExpr
         | Expr.StaticOptimization(_, onExpr, elseExpr, _) ->
-            push parentChain exprSite bindings elseExpr
-            push parentChain exprSite bindings onExpr
+            push parentChain exprSite binding elseExpr
+            push parentChain exprSite binding onExpr
 
-    push [] (site [ "member" ]) [] (stripMemberTopLambdas var.ValReprInfo expr)
+    push [] (site -1 [ "member" ]) -1 (stripMemberTopLambdas var.ValReprInfo expr)
 
     while pending.Count > 0 do
-        let struct (parentChain, exprSite, bindings, expr) = pending.Pop()
-        visit parentChain exprSite bindings expr
+        let struct (parentChain, exprSite, binding, expr) = pending.Pop()
+        visit parentChain exprSite binding expr
 
     // A count includes the lambdas of the bindings nested in the expression, so only the innermost
     // binding of a lambda can hold no other.
-    for index in 0 .. occurrences.Count - 1 do
-        match occurrences[index].Site, occurrenceBindings[index] with
-        | ValueNone, binding :: _ when bindingLambdaCounts[binding] = 1 ->
-            occurrences[index] <-
-                { occurrences[index] with
-                    Site = ValueSome bindingSites[binding]
-                }
-        | _ -> ()
+    if withIdentities then
+        for index in 0 .. occurrences.Count - 1 do
+            let occurrence = occurrences[index]
+            let binding = occurrenceBindings[index]
+
+            if
+                occurrence.Site.IsNone
+                && binding >= 0
+                && bindingDepths[binding] = occurrence.Id.ParentChain.Length
+                && bindingLambdaCounts[binding] = 1
+            then
+                occurrences[index] <-
+                    { occurrence with
+                        Site = site binding [ "sole" ]
+                    }
 
     match unsupported with
     | Some reason -> LambdaOccurrenceExtraction.Unsupported reason

@@ -488,6 +488,82 @@ let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
         edit running (insertionSource 3 false) |> expectApplied
         Assert.Equal("43", runHandlers running.Assembly)
 
+    /// The source of f with the outer bindings in the given order, each with the inner name of its
+    /// lambda, or with no lambda for an empty name. The form puts the lambda under the inner name:
+    /// directly, through List.head, or through a call with the inner name as its other argument.
+    let private scopedSource (form: string) (step: int) (bindings: (string * string) list) =
+        let binding (outer: string, inner: string) =
+            let constant = if outer = "t" then 100 + step else step
+            let lambda = $"(fun (v: int) -> k + v + {constant})"
+
+            match inner, form with
+            | "", _ -> $"    let {outer} : (int -> int)[] = [||]"
+            | _, "direct" -> $"    let {outer} =\n        let {inner} = {lambda}\n        [| {inner} |]"
+            | _, "call" -> $"    let {outer} =\n        let {inner} = 0\n        let h = pick {inner} {lambda}\n        [| h |]"
+            | _ -> $"    let {outer} =\n        let {inner} = List.head [ {lambda} ]\n        [| {inner} |]"
+
+        $"""
+module Sample
+
+let pick (_: int) (f: int -> int) = f
+
+let f (k: int) =
+{bindings |> List.map binding |> String.concat "\n"}
+    Array.append g t
+
+let mutable kept: (int -> int)[] = [||]
+
+let keep () = kept <- f 0
+
+let run () = kept |> Array.map (fun c -> string (c 40)) |> String.concat ","
+"""
+
+    /// The closures that exist and the ones that f makes after the update, in that order.
+    let private keptAndFresh (running: Running) =
+        let existing = runHandlers running.Assembly
+        invoke running.Assembly "keep" |> ignore
+        existing, runHandlers running.Assembly
+
+    /// g and t trade places, and each takes the inner name of the other. The closure of each keeps
+    /// its position and its inner name, but not its outer binding, so nothing proves which lambda
+    /// its class continues. The edit asks for a restart and the closures keep their code. An edit of
+    /// both lambdas under their own bindings applies, to the closures that exist and to new ones.
+    [<Theory>]
+    [<InlineData("head")>]
+    [<InlineData("direct")>]
+    [<InlineData("call")>]
+    let ``Lambdas whose inner names trade outer bindings ask for a restart`` (form: string) =
+        requireRuntimeUpdates ()
+        use running = startKept (scopedSource form 1 [ "g", "item"; "t", "entry" ])
+        Assert.Equal("41,141", runHandlers running.Assembly)
+
+        edit running (scopedSource form 2 [ "t", "item"; "g", "entry" ]) |> expectRestart
+        Assert.Equal("41,141", runHandlers running.Assembly)
+
+        edit running (scopedSource form 3 [ "g", "item"; "t", "entry" ]) |> expectApplied
+        Assert.Equal(("43,143", "43,143"), keptAndFresh running)
+
+    /// The lambda of g moves to t under the same inner name, at the same position. The closures of
+    /// g would run the code of t, so the edit asks for a restart. After an edit that removes the
+    /// lambda, its class keeps the closures of g, and a lambda of t does not take it back.
+    [<Theory>]
+    [<InlineData("head")>]
+    [<InlineData("direct")>]
+    [<InlineData("call")>]
+    let ``A lambda whose inner name moves to another outer binding asks for a restart`` (form: string) =
+        requireRuntimeUpdates ()
+        use running = startKept (scopedSource form 1 [ "g", "item"; "t", "" ])
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 2 [ "g", ""; "t", "item" ]) |> expectRestart
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 3 [ "g", ""; "t", "" ]) |> expectApplied
+        Assert.Equal("41", runHandlers running.Assembly)
+
+        edit running (scopedSource form 4 [ "g", ""; "t", "item" ]) |> expectRestart
+        Assert.Equal("41", runHandlers running.Assembly)
+
     let private linesSource (literal: string) (inserted: bool) =
         let insertedInMember =
             if inserted then

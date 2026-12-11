@@ -1191,6 +1191,47 @@ type LambdaOccurrenceTests() =
             Assert.Equal<int64 voption list>(baseline, sitesOf 2)
         | sites -> failwith $"Expected six lambdas, got %A{sites}"
 
+    /// A local name receives a lambda within the outer bindings that hold it. The same inner name
+    /// under g and under t names two receivers, and a body edit keeps both sites. When g and t trade
+    /// places and inner names, each inner name is under another outer binding, so no site matches. Each form names its lambda: a
+    /// binding, the sole lambda of a binding, and a call with a local argument.
+    [<Theory>]
+    [<InlineData("fun (v: int) -> v + k + {0}")>]
+    [<InlineData("List.head [ (fun (v: int) -> v + k + {0}) ]")>]
+    [<InlineData("pick marker (fun (v: int) -> v + k + {0})")>]
+    member _.``a site includes the outer bindings that hold its receiver`` (form: string) =
+        use harness = new DiffTestHarness()
+
+        let sitesOf (step: int) (first: string * string) (second: string * string) =
+            let binding (outer, inner) =
+                $"    let {outer} =\n        let marker = 0\n        let {inner} = {String.Format(form, step)}\n        [| {inner} |]\n"
+
+            harness.Rewrite(
+                Sources.moduleHeader
+                + "let pick (_: int) (f: int -> int) = f\n"
+                + "let make (k: int) =\n"
+                + binding first
+                + binding second
+                + "    g, t\n"
+            )
+
+            harness.Compile() |> occurrencesOf "make" true |> List.map _.Site
+
+        match sitesOf 1 ("g", "item") ("t", "item") with
+        | [ gSite; tSite ] as baseline ->
+            Assert.True(gSite.IsSome && tSite.IsSome)
+            Assert.NotEqual(gSite, tSite)
+            Assert.Equal<int64 voption list>(baseline, sitesOf 2 ("g", "item") ("t", "item"))
+        | sites -> failwith $"Expected two lambdas, got %A{sites}"
+
+        let baseline = sitesOf 1 ("g", "item") ("t", "entry")
+
+        match sitesOf 2 ("t", "item") ("g", "entry") with
+        | [ firstSite; secondSite ] ->
+            Assert.DoesNotContain(firstSite, baseline)
+            Assert.DoesNotContain(secondSite, baseline)
+        | sites -> failwith $"Expected two lambdas, got %A{sites}"
+
     [<Fact>]
     member _.``a closure body past the identity depth budget has the same code as no closure`` () =
         use harness = new DiffTestHarness()
