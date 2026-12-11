@@ -730,6 +730,76 @@ let ``A body edit carries the sequence points of the fresh portable PDB`` () =
         reader.GetEditAndContinueMapEntries() |> Seq.map MetadataTokens.GetToken |> Seq.toList
     )
 
+/// `mixed` has points in Sample.fs and B.fs. Generations 1 and 2 move its third point to AAA.fs, a document
+/// that sorts before the others, so the fresh PDB's Document rows are not the delta's.
+let private multiDocumentSource (directory: string) (generation: int) =
+    let sample = Path.Combine(directory, "Sample.fs")
+    let other = Path.Combine(directory, "B.fs")
+
+    let third =
+        if generation = 0 then
+            sample
+        else
+            Path.Combine(directory, "AAA.fs")
+
+    $"""
+module Sample
+
+let mixed (x: int) =
+#line 20 "{sample}"
+    let a = x + 1
+#line 30 "{other}"
+    let b = a * 2
+#line 40 "{third}"
+    let c = b - %d{3 + generation}
+#line 23 "{sample}"
+    c
+"""
+
+[<Fact>]
+let ``A body edit of a method with points in several documents resolves them in the delta's Document table`` () =
+    let directory = TestFramework.createTemporaryDirectory().FullName
+
+    let compileGeneration generation =
+        compileImage "BodyEditDocuments" (multiDocumentSource directory generation)
+
+    // A document row that the PDB's own Document table lacks reads as "<no row N>".
+    let sequencePoints (reader: MetadataReader) (handle: MethodDefinitionHandle) =
+        reader.GetMethodDebugInformation(handle).GetSequencePoints()
+        |> Seq.map (fun point ->
+            let handle: EntityHandle = DocumentHandle.op_Implicit point.Document
+            let row = MetadataTokens.GetRowNumber handle
+
+            let document =
+                if row >= 1 && row <= reader.Documents.Count then
+                    reader.GetString(reader.GetDocument(point.Document).Name)
+                else
+                    $"<no row {row}>"
+
+            document, point.Offset, point.IsHidden, point.StartLine, point.StartColumn, point.EndLine, point.EndColumn)
+        |> Seq.toList
+
+    let original = compileGeneration 0
+
+    (baselineOf original, [ 1; 2 ])
+    ||> List.fold (fun baseline generation ->
+        let updated = compileGeneration generation
+        let delta = emitted baseline updated [ "mixed" ]
+
+        let expected =
+            use provider =
+                MetadataReaderProvider.FromPortablePdbImage(ImmutableArray.Create<byte>(updated.Pdb))
+
+            sequencePoints (provider.GetMetadataReader()) (withImageReader updated.Assembly (fun reader -> findMethod reader "mixed"))
+
+        use provider =
+            MetadataReaderProvider.FromPortablePdbImage(ImmutableArray.Create<byte>(Option.get delta.Pdb))
+
+        Assert.NotEmpty expected
+        Assert.Equal<_ list>(expected, sequencePoints (provider.GetMetadataReader()) (MetadataTokens.MethodDefinitionHandle 1))
+        delta.NextBaseline)
+    |> ignore
+
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
