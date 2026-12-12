@@ -21,7 +21,7 @@ open FSharp.Test.Compiler
 
 type Image = { Assembly: byte[]; Pdb: byte[] }
 
-let private compileImageFor
+let compileImageFor
     (target: CompilationUnit -> CompilationUnit)
     (references: CompilationUnit list)
     (assemblyName: string)
