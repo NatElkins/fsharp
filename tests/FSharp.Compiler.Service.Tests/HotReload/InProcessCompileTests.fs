@@ -1421,3 +1421,153 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
 
             Assert.False(File.Exists untrackedOutput))
 
+    /// An edit in the last file, after a file whose inline builder members give closures in every compile.
+    [<Fact>]
+    let ``An in-process edit after unchanged inline builder helpers writes the build output and the disk delta`` () =
+        withProjectDir "fcs-hotreload-inprocess-helpers" (fun root ->
+            let diskDir = Path.Combine(root, "disk")
+            let inProcessDir = Path.Combine(root, "inprocess")
+            let assemblyName = $"InProcessHelpers{Guid.NewGuid():N}"
+            let checker = createChecker ()
+
+            let markup =
+                """namespace DslIsolation
+
+module Markup =
+    type FragmentBuilder() =
+        member _.Add(_text: string) = ()
+
+        member inline _.Combine
+            ([<InlineIfLambda>] first: FragmentBuilder -> unit, [<InlineIfLambda>] second: FragmentBuilder -> unit)
+            : FragmentBuilder -> unit =
+            fun builder ->
+                first builder
+                second builder
+
+        member inline _.Zero() : FragmentBuilder -> unit = ignore
+
+        member inline _.Delay([<InlineIfLambda>] delay: unit -> FragmentBuilder -> unit) : FragmentBuilder -> unit =
+            delay ()
+
+        member inline this.Yield(text: string) : FragmentBuilder -> unit = fun _ -> this.Add text
+
+        member inline this.Run([<InlineIfLambda>] runExpr: FragmentBuilder -> unit) =
+            runExpr this
+            this
+
+    let render value =
+        FragmentBuilder() {
+            "Value: " + string value
+            [ value; value + 1 ] |> List.map string |> String.concat ","
+        }
+        |> ignore
+
+        string value
+
+    let renderDetails value =
+        FragmentBuilder() {
+            "Details: " + string value
+            [ value; value + 1; value + 2 ] |> List.filter (fun item -> item > 0) |> List.map string |> String.concat ","
+        }
+        |> ignore
+
+        string value
+
+    let handlers: (int -> string) list = [ (fun value -> render value); (fun value -> renderDetails (value + 1)) ]
+"""
+
+            let layout (heading: string) =
+                $"namespace DslIsolation\n\nmodule Layout =\n    let heading () = \"{heading}\"\n"
+
+            let options =
+                [ $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src" ]
+
+            let startIn dir =
+                startProject false checker dir assemblyName options [ "Markup.fs", markup ] (layout "original")
+
+            use disk = startIn diskDir
+            use inProcess = withInProcessCompile (fun () -> startIn inProcessDir)
+
+            save disk (layout "updated")
+            compileProject checker disk.Options
+            let diskDelta = emitOrFail disk
+
+            save inProcess (layout "updated")
+            let inProcessDelta = withInProcessCompile (fun () -> emitOrFail inProcess)
+
+            Assert.Equal<byte[] list>(outputBytes disk, outputBytes inProcess)
+            Assert.True(diskDelta.IL.AsSpan().SequenceEqual(ReadOnlySpan inProcessDelta.IL), "The IL deltas differ")
+            Assert.Equal<int list>(diskDelta.UpdatedMethods, inProcessDelta.UpdatedMethods)
+            Assert.Single(inProcessDelta.UpdatedMethods) |> ignore)
+
+    [<Fact>]
+    let ``A capture that fails at another output path leaves the in-process compile at the tracked output`` () =
+        withProjectDir "fcs-hotreload-inprocess-failed-capture" (fun projectDir ->
+            let sourcePath = Path.Combine(projectDir, "Library.fs")
+            let outputPath = Path.Combine(projectDir, "Library.dll")
+            let missingPath = Path.Combine(projectDir, "Missing.dll")
+            File.WriteAllText(sourcePath, librarySource 0)
+            let checker = createChecker ()
+
+            let options =
+                { prepareProjectOptions OutputSwitch.Long [] checker sourcePath outputPath (librarySource 0) with
+                    UseScriptResolutionRules = false
+                }
+
+            compileProject checker options
+            let built = File.ReadAllBytes outputPath
+
+            // The snapshot names no output, so each capture gives the session its output path.
+            let withoutOutput =
+                { options with
+                    OtherOptions =
+                        options.OtherOptions
+                        |> Array.filter (fun option -> not (option.StartsWith("--out:", StringComparison.Ordinal)))
+                }
+
+            use session = withInProcessCompile (fun () -> createSession checker)
+
+            match session.AddProject(snapshot withoutOutput, outputPath = outputPath) |> Async.RunSynchronouslyImmediate with
+            | Ok() -> ()
+            | Error error -> failwith $"AddProject failed: %A{error}"
+
+            match session.AddProject(snapshot withoutOutput, outputPath = missingPath) |> Async.RunSynchronouslyImmediate with
+            | Error(FSharpHotReloadError.DeltaEmissionFailed _) -> ()
+            | other -> failwith $"Expected the capture of a missing output to fail, got %A{other}"
+
+            File.WriteAllText(sourcePath, librarySource 1)
+            checker.NotifyFileChanged(sourcePath, withoutOutput) |> Async.RunSynchronouslyImmediate
+
+            match withInProcessCompile (fun () -> session.EmitDelta(snapshot withoutOutput) |> Async.RunSynchronouslyImmediate) with
+            | Ok delta -> Assert.NotEmpty(delta.UpdatedMethods)
+            | Error error -> failwith $"EmitDelta failed: %A{error}"
+
+            Assert.False(File.Exists missingPath)
+            Assert.False(built.AsSpan().SequenceEqual(ReadOnlySpan(File.ReadAllBytes outputPath)), "The compile did not write the tracked output"))
+
+    [<Fact>]
+    let ``Two in-process emits of one edit at the same time stage one update`` () =
+        withProjectDir "fcs-hotreload-inprocess-overlap" (fun projectDir ->
+            use project =
+                withInProcessCompile (fun () -> start (createChecker ()) projectDir "InProcessOverlap" [] (librarySource 0))
+
+            save project (librarySource 1)
+            let edit = snapshot project.Options
+
+            let results =
+                withInProcessCompile (fun () ->
+                    [ project.Session.EmitDelta(edit); project.Session.EmitDelta(edit) ]
+                    |> Async.Parallel
+                    |> Async.RunSynchronouslyImmediate)
+
+            Assert.Single(results |> Array.filter Result.isOk) |> ignore
+
+            match results |> Array.filter Result.isError with
+            | [| Error(FSharpHotReloadError.UnsupportedEdit diagnostics) |] ->
+                Assert.Contains(diagnostics, fun diagnostic -> diagnostic.Message.Contains("already pending"))
+            | other -> failwith $"Expected one emit to find the other's pending update, got %A{other}"
+
+            project.Session.Discard()
+            save project (librarySource 2)
+            let delta = withInProcessCompile (fun () -> emitOrFail project)
+            Assert.NotEmpty(delta.UpdatedMethods))
