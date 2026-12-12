@@ -170,6 +170,37 @@ let private patchImplAttributes (methodName: string) (isRuntimeAsync: bool) (ima
     BinaryPrimitives.WriteUInt16LittleEndian(Span(assembly, offset, 2), updated)
     { image with Assembly = assembly }
 
+/// Points the Name column of the AssemblyRef row named `name` at the name of the row named `sameAs`, so two
+/// rows of the image share one simple name and differ in their other identity columns.
+let private renameAssemblyReference (name: string) (sameAs: string) (image: Image) =
+    let assembly = Array.copy image.Assembly
+    use pe = new PEReader(ImmutableArray.Create<byte>(image.Assembly))
+    let reader = pe.GetMetadataReader()
+
+    let find (referenceName: string) =
+        reader.AssemblyReferences
+        |> Seq.find (fun handle -> reader.GetString(reader.GetAssemblyReference(handle).Name) = referenceName)
+
+    let indexSize heap =
+        if reader.GetHeapSize heap < 0x10000 then 2 else 4
+
+    // The version (8 bytes), the flags (4) and the PublicKeyOrToken blob index come before the name.
+    let offset =
+        pe.PEHeaders.MetadataStartOffset
+        + reader.GetTableMetadataOffset TableIndex.AssemblyRef
+        + (MetadataTokens.GetRowNumber(find name) - 1) * reader.GetTableRowSize TableIndex.AssemblyRef
+        + 12
+        + indexSize HeapIndex.Blob
+
+    let target = MetadataTokens.GetHeapOffset(reader.GetAssemblyReference(find sameAs).Name)
+
+    if indexSize HeapIndex.String = 2 then
+        BinaryPrimitives.WriteUInt16LittleEndian(Span(assembly, offset, 2), uint16 target)
+    else
+        BinaryPrimitives.WriteInt32LittleEndian(Span(assembly, offset, 4), target)
+
+    { image with Assembly = assembly }
+
 #if NETCOREAPP
 let private requireRuntimeUpdates () =
     Assert.SkipUnless(MetadataUpdater.IsSupported, "Set DOTNET_MODIFIABLE_ASSEMBLIES=debug to enable runtime updates.")
@@ -383,6 +414,67 @@ let ``A body edit that uses a new assembly appends its AssemblyRef once and reus
     // Shared.U is a new TypeRef whose resolution scope is the AssemblyRef that the first delta added.
     Assert.Empty(loggedRows TableNames.AssemblyRef second)
     Assert.Single(loggedRows TableNames.TypeRef second) |> ignore
+
+[<Fact>]
+let ``A body edit resolves new type references through the assembly reference of their own version`` () =
+    let library (name: string) (version: string) (newType: string) =
+        CSharp
+            $"""[assembly: System.Reflection.AssemblyVersion("{version}")] namespace {name} {{ public class T {{ }} public class {newType} {{ }} }}"""
+        |> withName name
+
+    let references =
+        [ library "SharedOld" "1.0.0.0" "V"; library "SharedNew" "2.0.0.0" "U" ]
+
+    // The image names both references SharedOld, as for two versions of one assembly.
+    let compile (body: string) =
+        compileImageWith
+            references
+            "BodyEditSameName"
+            $"\nmodule Sample\n\nlet older () = SharedOld.T()\nlet newer () = SharedNew.T()\nlet getValue () = {body}\n"
+        |> renameAssemblyReference "SharedNew" "SharedOld"
+
+    let original = compile "0"
+    let baseline = baselineOf original
+
+    let rowOfVersion =
+        withImageReader original.Assembly (fun reader ->
+            [
+                for handle in reader.AssemblyReferences do
+                    let reference = reader.GetAssemblyReference handle
+
+                    if reader.GetString reference.Name = "SharedOld" then
+                        reference.Version.Major, MetadataTokens.GetRowNumber handle
+            ])
+        |> Map.ofList
+
+    Assert.Equal<int list>([ 1; 2 ], Map.keys rowOfVersion |> List.ofSeq)
+
+    let delta =
+        emitted baseline (compile "if isNull (SharedOld.V()) || isNull (SharedNew.U()) then 1 else 2") [ "getValue" ]
+
+    Assert.Empty(loggedRows TableNames.AssemblyRef delta)
+
+    // Strings that the delta adds continue the offsets of the original heap.
+    let stringHeapSize = baseline.Metadata.HeapSizes.StringHeapSize
+
+    let scopes =
+        withDeltaReader delta.Metadata (fun reader ->
+            [
+                for handle in reader.TypeReferences do
+                    let reference = reader.GetTypeReference handle
+                    let offset = MetadataTokens.GetHeapOffset reference.Name
+
+                    let name =
+                        if offset >= stringHeapSize then
+                            reader.GetString(MetadataTokens.StringHandle(offset - stringHeapSize))
+                        else
+                            withImageReader original.Assembly (fun original -> original.GetString reference.Name)
+
+                    name, MetadataTokens.GetRowNumber reference.ResolutionScope
+            ])
+
+    // Each new TypeRef resolves through the reference of its own version.
+    Assert.Equal<(string * int) list>([ "U", rowOfVersion[2]; "V", rowOfVersion[1] ], List.sort scopes)
 
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
