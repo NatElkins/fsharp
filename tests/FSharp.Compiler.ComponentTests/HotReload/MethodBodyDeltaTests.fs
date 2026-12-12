@@ -523,18 +523,42 @@ let ``A body edit that needs a closure class the running module does not hold is
     | BodyEditRefusal.UnsupportedAddition(definition, "the compiler-generated class") -> Assert.Equal(closureClass, definition)
     | refusal -> failwith refusal.Message
 
-[<Fact>]
-let ``A body edit that changes the captures of a closure class is refused`` () =
-    let baseline =
-        baselineOf (compileImage "BodyEditCapture" (closureSource closureBaselineBody))
+[<Theory>]
+[<InlineData("[ 41 ] |> List.map (fun x -> x + 1) |> List.head",
+             "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |> List.head",
+             "Sample.Pipe #1 stage #1 at line 5@5")>]
+// The class keeps its name and members and derives from another base type.
+[<InlineData("{ new obj() with override _.ToString() = \"a\" } |> string",
+             "{ new System.Exception() with override _.ToString() = \"a\" } |> string",
+             "Sample.Pipe #1 input at line 5@5")>]
+let ``A body edit that changes the shape of a closure class is refused`` (baselineBody: string) (updatedBody: string) (closureClass: string) =
+    let baseline = baselineOf (compileImage "BodyEditCapture" (closureSource baselineBody))
+    let updated = compileImage "BodyEditCapture" (closureSource updatedBody)
 
-    let updated =
-        compileImage "BodyEditCapture" (closureSource "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |> List.head")
+    // The caller proves that the class keeps its place, so only the shape check can refuse the edit.
+    let proven =
+        withImageReader updated.Assembly (fun reader ->
+            let fresh =
+                reader.TypeDefinitions
+                |> Seq.find (fun handle -> HotReloadMetadataIdentity.typeDefinitionName reader handle = closureClass)
 
-    match refused baseline updated [ "getValue" ] with
-    | BodyEditRefusal.MetadataChanged(definition, "the shape of its compiler-generated class") ->
-        Assert.Equal(closureClassName, definition)
-    | refusal -> failwith refusal.Message
+            Map [ MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit fresh: EntityHandle), baseline.Definitions.Types[closureClass] ])
+
+    let result =
+        emitMethodBodyDelta
+            {
+                Baseline = baseline
+                UpdatedMethods = [ methodKey updated "getValue" ]
+                Image = updated.Assembly
+                Pdb = Some updated.Pdb
+                ProvenClosureClasses = proven
+            }
+
+    match result with
+    | Result.Error(BodyEditRefusal.MetadataChanged(definition, "the shape of its compiler-generated class")) ->
+        Assert.Equal(closureClass, definition)
+    | Result.Error refusal -> failwith refusal.Message
+    | Ok _ -> failwith "The emitter accepted an edit that it must refuse."
 
 let private handler (key: string) (body: string) =
     $"handlers[\"{key}\"] <- (fun (x: int) -> {body})"
