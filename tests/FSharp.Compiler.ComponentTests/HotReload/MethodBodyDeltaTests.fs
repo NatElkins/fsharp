@@ -5,6 +5,7 @@ module HotReload.MethodBodyDeltaTests
 open System
 open System.Buffers.Binary
 open System.Collections.Immutable
+open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
@@ -126,6 +127,37 @@ let private patchImplAttributes (methodName: string) (isRuntimeAsync: bool) (ima
             current &&& ~~~0x2000us
 
     BinaryPrimitives.WriteUInt16LittleEndian(Span(assembly, offset, 2), updated)
+    { image with Assembly = assembly }
+
+/// Points the Name column of the AssemblyRef row named `name` at the name of the row named `sameAs`, so two
+/// rows of the image share one simple name and differ in their other identity columns.
+let private renameAssemblyReference (name: string) (sameAs: string) (image: Image) =
+    let assembly = Array.copy image.Assembly
+    use pe = new PEReader(ImmutableArray.Create<byte>(image.Assembly))
+    let reader = pe.GetMetadataReader()
+
+    let find (referenceName: string) =
+        reader.AssemblyReferences
+        |> Seq.find (fun handle -> reader.GetString(reader.GetAssemblyReference(handle).Name) = referenceName)
+
+    let indexSize heap =
+        if reader.GetHeapSize heap < 0x10000 then 2 else 4
+
+    // The version (8 bytes), the flags (4) and the PublicKeyOrToken blob index come before the name.
+    let offset =
+        pe.PEHeaders.MetadataStartOffset
+        + reader.GetTableMetadataOffset TableIndex.AssemblyRef
+        + (MetadataTokens.GetRowNumber(find name) - 1) * reader.GetTableRowSize TableIndex.AssemblyRef
+        + 12
+        + indexSize HeapIndex.Blob
+
+    let target = MetadataTokens.GetHeapOffset(reader.GetAssemblyReference(find sameAs).Name)
+
+    if indexSize HeapIndex.String = 2 then
+        BinaryPrimitives.WriteUInt16LittleEndian(Span(assembly, offset, 2), uint16 target)
+    else
+        BinaryPrimitives.WriteInt32LittleEndian(Span(assembly, offset, 4), target)
+
     { image with Assembly = assembly }
 
 #if NETCOREAPP
@@ -342,6 +374,67 @@ let ``A body edit that uses a new assembly appends its AssemblyRef once and reus
     Assert.Empty(loggedRows TableNames.AssemblyRef second)
     Assert.Single(loggedRows TableNames.TypeRef second) |> ignore
 
+[<Fact>]
+let ``A body edit resolves new type references through the assembly reference of their own version`` () =
+    let library (name: string) (version: string) (newType: string) =
+        CSharp
+            $"""[assembly: System.Reflection.AssemblyVersion("{version}")] namespace {name} {{ public class T {{ }} public class {newType} {{ }} }}"""
+        |> withName name
+
+    let references =
+        [ library "SharedOld" "1.0.0.0" "V"; library "SharedNew" "2.0.0.0" "U" ]
+
+    // The image names both references SharedOld, as for two versions of one assembly.
+    let compile (body: string) =
+        compileImageWith
+            references
+            "BodyEditSameName"
+            $"\nmodule Sample\n\nlet older () = SharedOld.T()\nlet newer () = SharedNew.T()\nlet getValue () = {body}\n"
+        |> renameAssemblyReference "SharedNew" "SharedOld"
+
+    let original = compile "0"
+    let baseline = baselineOf original
+
+    let rowOfVersion =
+        withImageReader original.Assembly (fun reader ->
+            [
+                for handle in reader.AssemblyReferences do
+                    let reference = reader.GetAssemblyReference handle
+
+                    if reader.GetString reference.Name = "SharedOld" then
+                        reference.Version.Major, MetadataTokens.GetRowNumber handle
+            ])
+        |> Map.ofList
+
+    Assert.Equal<int list>([ 1; 2 ], Map.keys rowOfVersion |> List.ofSeq)
+
+    let delta =
+        emitted baseline (compile "if isNull (SharedOld.V()) || isNull (SharedNew.U()) then 1 else 2") [ "getValue" ]
+
+    Assert.Empty(loggedRows TableNames.AssemblyRef delta)
+
+    // Strings that the delta adds continue the offsets of the original heap.
+    let stringHeapSize = baseline.Metadata.HeapSizes.StringHeapSize
+
+    let scopes =
+        withDeltaReader delta.Metadata (fun reader ->
+            [
+                for handle in reader.TypeReferences do
+                    let reference = reader.GetTypeReference handle
+                    let offset = MetadataTokens.GetHeapOffset reference.Name
+
+                    let name =
+                        if offset >= stringHeapSize then
+                            reader.GetString(MetadataTokens.StringHandle(offset - stringHeapSize))
+                        else
+                            withImageReader original.Assembly (fun original -> original.GetString reference.Name)
+
+                    name, MetadataTokens.GetRowNumber reference.ResolutionScope
+            ])
+
+    // Each new TypeRef resolves through the reference of its own version.
+    Assert.Equal<(string * int) list>([ "U", rowOfVersion[2]; "V", rowOfVersion[1] ], List.sort scopes)
+
 #if NETCOREAPP
 [<FactForNETCOREAPP>]
 let ``A body edit re-emits the closure classes that the method uses`` () =
@@ -381,18 +474,43 @@ let ``A body edit that needs a closure class the running module does not hold is
     | BodyEditRefusal.UnsupportedAddition(definition, "the compiler-generated class") -> Assert.Equal(closureClass, definition)
     | refusal -> failwith refusal.Message
 
-[<Fact>]
-let ``A body edit that changes the captures of a closure class is refused`` () =
-    let baseline =
-        baselineOf (compileImage "BodyEditCapture" (closureSource closureBaselineBody))
+[<Theory>]
+[<InlineData("[ 41 ] |> List.map (fun x -> x + 1) |> List.head",
+             "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |> List.head",
+             "Sample.Pipe #1 stage #1 at line 5@5")>]
+// The class keeps its name and members and derives from another base type.
+[<InlineData("{ new obj() with override _.ToString() = \"a\" } |> string",
+             "{ new System.Exception() with override _.ToString() = \"a\" } |> string",
+             "Sample.Pipe #1 input at line 5@5")>]
+let ``A body edit that changes the shape of a closure class is refused`` (baselineBody: string) (updatedBody: string) (closureClass: string) =
+    let baseline = baselineOf (compileImage "BodyEditCapture" (closureSource baselineBody))
+    let updated = compileImage "BodyEditCapture" (closureSource updatedBody)
 
-    let updated =
-        compileImage "BodyEditCapture" (closureSource "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |> List.head")
+    // The caller proves that the class keeps its place, so only the shape check can refuse the edit.
+    let proven =
+        withImageReader updated.Assembly (fun reader ->
+            let fresh =
+                reader.TypeDefinitions
+                |> Seq.find (fun handle -> HotReloadMetadataIdentity.typeDefinitionName reader handle = closureClass)
 
-    match refused baseline updated [ "getValue" ] with
-    | BodyEditRefusal.MetadataChanged(definition, "the shape of its compiler-generated class") ->
-        Assert.Equal(closureClassName, definition)
-    | refusal -> failwith refusal.Message
+            Map [ MetadataTokens.GetToken(TypeDefinitionHandle.op_Implicit fresh: EntityHandle), baseline.Definitions.Types[closureClass] ])
+
+    let result =
+        emitMethodBodyDelta
+            {
+                Baseline = baseline
+                UpdatedMethods = [ methodKey updated "getValue" ]
+                Additions = IlxDeltaAddedDefinitions.DefinitionAdditions.None
+                Image = updated.Assembly
+                Pdb = Some updated.Pdb
+                ProvenClosureClasses = proven
+            }
+
+    match result with
+    | Result.Error(BodyEditRefusal.MetadataChanged(definition, "the shape of its compiler-generated class")) ->
+        Assert.Equal(closureClass, definition)
+    | Result.Error refusal -> failwith refusal.Message
+    | Ok _ -> failwith "The emitter accepted an edit that it must refuse."
 
 let private handler (key: string) (body: string) =
     $"handlers[\"{key}\"] <- (fun (x: int) -> {body})"
@@ -641,6 +759,64 @@ let ``A body edit keeps the runtime-async flag and refuses a change to it`` (bas
     | Result.Error(BodyEditRefusal.MetadataChanged(definition, "its runtime-async implementation flag")) when baselineAsync <> updatedAsync ->
         Assert.Equal("Sample::getValue", definition)
     | result -> failwith $"Unexpected result {result}"
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``A runtime-async method takes body edits through the runtime and keeps its last update when its flag would change`` () =
+    requireRuntimeUpdates ()
+
+    let source (body: string) =
+        $"""
+module Sample
+
+open System.Runtime.CompilerServices
+open System.Threading.Tasks
+open Microsoft.FSharp.Core.CompilerServices
+
+let getValue () : Task<int> =
+{body}
+"""
+
+    let runtimeAsync (added: int) =
+        source
+            $"    StateMachineHelpers.__runtimeAsyncReturn (\n        let first = AsyncHelpers.Await(Task.FromResult 40)\n        first + %d{added}\n    )"
+
+    // The runtime-async intrinsics are in the .NETCoreApp build of FSharp.Core.
+    let compile =
+        compileImageFor (withLangVersionPreview >> withFSharpCoreShippedNet) [] "BodyEditRuntimeAsync"
+
+    let isRuntimeAsync (image: Image) =
+        withImageReader image.Assembly (fun reader ->
+            int (reader.GetMethodDefinition(findMethod reader "getValue").ImplAttributes) &&& 0x2000 <> 0)
+
+    let original = compile (runtimeAsync 2)
+    Assert.True(isRuntimeAsync original)
+    let assembly = Assembly.Load original.Assembly
+
+    let value () =
+        (invoke assembly "getValue" :?> System.Threading.Tasks.Task<int>).GetAwaiter().GetResult()
+
+    Assert.Equal(42, value ())
+
+    let first = emitted (baselineOf original) (compile (runtimeAsync 3)) [ "getValue" ]
+    apply assembly first
+    Assert.Equal(43, value ())
+
+    // An ordinary task method has the same signature but returns its task through the other convention.
+    let ordinary = compile (source "    Task.FromResult 44")
+    Assert.False(isRuntimeAsync ordinary)
+
+    match refused first.NextBaseline ordinary [ "getValue" ] with
+    | BodyEditRefusal.MetadataChanged(definition, "its runtime-async implementation flag") ->
+        Assert.Equal("Sample::getValue", definition)
+    | refusal -> failwith refusal.Message
+
+    Assert.Equal(43, value ())
+
+    // The refusal leaves the baseline of the first update in use.
+    apply assembly (emitted first.NextBaseline (compile (runtimeAsync 5)) [ "getValue" ])
+    Assert.Equal(45, value ())
+#endif
 
 [<Theory>]
 [<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null")>]
