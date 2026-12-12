@@ -1,0 +1,403 @@
+# CI-only scratch workflow. Do not merge it, and do not carry it into an implementation branch.
+# It builds the published emitter tip with the repository's own eng\Build.ps1 on Windows (the FSharp.slnx
+# path that needs no Visual Studio), then runs the focused hot reload component tests on .NET Framework
+# (net472). Discovery and the xUnit report must hold exactly the 73 expected cases, every case must pass,
+# and the named regression rows must be in the report as passed. A skipped case, a fixture failure or an
+# empty discovery fails the job.
+name: Windows desktop emitter tests
+
+on:
+  push:
+    branches:
+      - ci-only/hot-reload-emitter-net472-a4cdf6fc1c
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-only-net472-emitter-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE_SHA: a4cdf6fc1cc69a990ce237ba093e943f356e41bc
+  WORKFLOW_FILE: .github/workflows/ci-only-net472-emitter.yml
+  METHOD_BODY_TESTS: tests/FSharp.Compiler.ComponentTests/HotReload/MethodBodyDeltaTests.fs
+  METHOD_BODY_TESTS_BLOB: 16b2f1e88b9548dac7fcd5fb4735f57ff18c800b
+  EXPECTED_CASES: "73"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: "1"
+  # eng\Build.ps1 -ci uses <repo>\.packages\. Set it here too, so the sn download, the fixture check and
+  # the test run use the same folder. TestFramework.getPackagesDir reads NUGET_PACKAGES.
+  NUGET_PACKAGES: ${{ github.workspace }}\.packages\
+
+jobs:
+  net472-emitter:
+    if: github.repository == 'NatElkins/fsharp'
+    runs-on: windows-2025
+    timeout-minutes: 200
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Allow long paths in git
+        run: git config --global core.longpaths true
+
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check that the tree is the candidate plus this workflow only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git log -2 --format='%H %an %s'
+          $parent = git rev-parse HEAD^
+          if ($parent -cne $env:CANDIDATE_SHA) { throw "HEAD^ is $parent, not the candidate $env:CANDIDATE_SHA" }
+          $changed = @(git diff --name-only $env:CANDIDATE_SHA HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -cne $env:WORKFLOW_FILE) {
+            throw "The scratch commit must change only $env:WORKFLOW_FILE, but it changes: $($changed -join ', ')"
+          }
+          $blob = git rev-parse "HEAD:$env:METHOD_BODY_TESTS"
+          "$blob $env:METHOD_BODY_TESTS"
+          if ($blob -cne $env:METHOD_BODY_TESTS_BLOB) { throw "$env:METHOD_BODY_TESTS is blob $blob, not $env:METHOD_BODY_TESTS_BLOB" }
+          git grep -n -F -e 'through the assembly reference of their own version' -e 'changes the shape of a closure class' -e '{ new System.Exception() with override' -e 'points in several documents resolves them' -- $env:METHOD_BODY_TESTS
+
+      - name: Show the runner
+        run: |
+          [Environment]::OSVersion.VersionString
+          "Processors: $([Environment]::ProcessorCount)"
+          $ndp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+          ".NET Framework: $($ndp.Version) (release key $($ndp.Release))"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{ n = 'FreeGB'; e = { [math]::Round($_.Free / 1GB, 1) } }, Root
+
+      # The cases that --list-tests gives on net472 for the filter below at the candidate. A truncated theory
+      # argument ends in three U+00B7 characters in xUnit's display name. They are written here as {cut},
+      # so the list is plain ASCII, and replaced when the list is read.
+      - name: Write the expected case lists
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'expected'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          @'
+          Debugger.PortablePdbs.Portable PDBs contain signature files
+          Debugger.PortablePdbs.Valid Portable PDBs are produced by compiler
+          HotReload.AddedDefinitionDeltaTests.A closure class that an earlier delta added cannot change its shape
+          HotReload.AddedDefinitionDeltaTests.A closure class that an earlier delta added changes with its creator only with the caller's proof
+          HotReload.AddedDefinitionDeltaTests.A closure class that an earlier delta added updates in place
+          HotReload.AddedDefinitionDeltaTests.A declared addition that the running module already holds is refused
+          HotReload.AddedDefinitionDeltaTests.A declared type that the running module already holds is refused
+          HotReload.AddedDefinitionDeltaTests.A later change to the constraint of an added generic method is refused
+          HotReload.AddedDefinitionDeltaTests.A new closure class is refused until the edit lists it among the generated types
+          HotReload.AddedDefinitionDeltaTests.A user declaration of an embeddable type is refused when the edit does not declare it
+          HotReload.AddedDefinitionDeltaTests.Abstract and runtime methods of added types get rows without code
+          HotReload.AddedDefinitionDeltaTests.Added enum, interface and delegate deltas validate with mdv
+          HotReload.AddedDefinitionDeltaTests.Added generic method generations validate with mdv
+          HotReload.AddedDefinitionDeltaTests.Added generic methods get generic parameter and constraint rows, and update in place
+          HotReload.AddedDefinitionDeltaTests.Added method and fields generations validate with mdv
+          HotReload.AddedDefinitionDeltaTests.Added methods and fields get rows in generation 1 and update in place in generation 2
+          HotReload.AddedDefinitionDeltaTests.Added properties and events get map, member and semantics rows in two generations
+          HotReload.AddedDefinitionDeltaTests.Added property and event generations validate with mdv
+          HotReload.AddedDefinitionDeltaTests.Added type generations validate with mdv
+          HotReload.AddedDefinitionDeltaTests.Added types get their type, nesting, interface and method implementation rows
+          HotReload.AddedDefinitionDeltaTests.An added accessor needs a new property or event and each of its accessors(baselineExtra: "    member _.Total with get () = 5\n", freshExtra: "    member _.Total with get () = 5 and set (_: int"{cut}, addedMethod: "set_Total", definition: "Sample.Counter::Total", reason: "an accessor of the existing property")
+          HotReload.AddedDefinitionDeltaTests.An added accessor needs a new property or event and each of its accessors(baselineExtra: "", freshExtra: "    let changed = Event<int>()\n    [<CLIEvent>]\n"{cut}, addedMethod: "add_Changed", definition: "Sample.Counter::Changed", reason: "the event without all of its accessors")
+          HotReload.AddedDefinitionDeltaTests.An added accessor needs a new property or event and each of its accessors(baselineExtra: "", freshExtra: "    member _.Total with get () = 5 and set (_: int"{cut}, addedMethod: "get_Total", definition: "Sample.Counter::Total", reason: "the property without all of its accessors")
+          HotReload.AddedDefinitionDeltaTests.An added enum gets a constant for each member
+          HotReload.AddedDefinitionDeltaTests.An added function that nothing calls gets its method, parameter and attribute rows
+          HotReload.AddedDefinitionDeltaTests.An added indexer overload is a new property in each generation
+          HotReload.AddedDefinitionDeltaTests.An added literal field gets its constant after the field
+          HotReload.AddedDefinitionDeltaTests.An added module puts its value on the startup class the running module holds
+          HotReload.AddedDefinitionDeltaTests.An added type comes with the closure classes nested in it
+          HotReload.AddedDefinitionDeltaTests.An added type that needs rows the emitter does not write is refused(types: "[<System.Runtime.InteropServices.StructLayout(Syst"{cut}, declared: "Sample.Pair", definition: "Sample.Pair", reason: "the type with an explicit layout")
+          HotReload.AddedDefinitionDeltaTests.An added type that needs rows the emitter does not write is refused(types: "type Box<'T>(value: 'T) =\n    member _.Value = va"{cut}, declared: "Sample.Box`1", definition: "Sample.Box`1", reason: "the generic type")
+          HotReload.AddedDefinitionDeltaTests.An added type that needs rows the emitter does not write is refused(types: "type Other(seed: int) =\n    member _.Run() = List"{cut}, declared: "Sample.Other,Sample.Other.Run@5", definition: "Sample.Other.Run@5", reason: "the compiler-generated class")
+          HotReload.AddedDefinitionDeltaTests.An addition that needs rows the emitter does not write is refused(baselineItems: "", members: "    static member Pad([<System.Runtime.InteropServ"{cut}, freshItems: "", addedMethod: "Pad", addedField: "", definition: "Sample.Counter::Pad(width)", reason: "the parameter with a default value")
+          HotReload.AddedDefinitionDeltaTests.An addition that needs rows the emitter does not write is refused(baselineItems: "", members: "    static member Pick<[<System.CLSCompliant(true)"{cut}, freshItems: "", addedMethod: "Pick", addedField: "", definition: "Sample.Counter::Pick<T>", reason: "the generic parameter with custom attributes")
+          HotReload.AddedDefinitionDeltaTests.An addition that needs rows the emitter does not write is refused(baselineItems: "", members: "", freshItems: "type Other() =\n    member _.Run() = 1", addedMethod: "Run", addedField: "", definition: "Sample.Other", reason: "the type")
+          HotReload.AddedDefinitionDeltaTests.An addition that needs rows the emitter does not write is refused(baselineItems: "[<Struct>]\ntype Point =\n    val mutable X: int", members: "", freshItems: "[<Struct>]\ntype Point =\n    val mutable X: int\n"{cut}, addedMethod: "", addedField: "Y", definition: "Sample.Point::Y", reason: "the instance field of a type with a fixed layout")
+          HotReload.AddedDefinitionDeltaTests.An addition that needs rows the emitter does not write is refused(baselineItems: "type IShape =\n    abstract Area: unit -> int", members: "", freshItems: "type IShape =\n    abstract Area: unit -> int\n   "{cut}, addedMethod: "Perimeter", addedField: "", definition: "Sample.IShape::Perimeter", reason: "the method without an IL body")
+          HotReload.AddedDefinitionDeltaTests.An update of an added method is checked against the metadata that its delta committed
+          HotReload.AddedDefinitionDeltaTests.The type of an added field is an updated type once, in row order, also when none of its methods change
+          HotReload.EditAndContinueCapabilitiesTests.Runtime capability names parse to a set that always holds Baseline(advertised: "", expected: "Baseline")
+          HotReload.EditAndContinueCapabilitiesTests.Runtime capability names parse to a set that always holds Baseline(advertised: "AddDefinitionToExistingType", expected: "Baseline AddMethodToExistingType AddStaticFieldToE"{cut})
+          HotReload.EditAndContinueCapabilitiesTests.Runtime capability names parse to a set that always holds Baseline(advertised: "GenericUpdateMethod", expected: "Baseline GenericUpdateMethod")
+          HotReload.EditAndContinueCapabilitiesTests.Runtime capability names parse to a set that always holds Baseline(advertised: "baseline UnknownCapability", expected: "Baseline")
+          HotReload.MethodBodyDeltaTests.A body edit carries the sequence points of the fresh portable PDB
+          HotReload.MethodBodyDeltaTests.A body edit in a generic context requires the generic update capability(declaration: "let describe<'T> (value: 'T) = System.String.Conca"{cut}, methodName: "describe")
+          HotReload.MethodBodyDeltaTests.A body edit in a generic context requires the generic update capability(declaration: "type Box<'T>(value: 'T) =\n    member _.Describe()"{cut}, methodName: "Describe")
+          HotReload.MethodBodyDeltaTests.A body edit keeps the method token and chains rows and generations
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: False, updatedAsync: True)
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: True, updatedAsync: False)
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: True, updatedAsync: True)
+          HotReload.MethodBodyDeltaTests.A body edit of a method with points in several documents resolves them in the delta's Document table
+          HotReload.MethodBodyDeltaTests.A body edit resolves new type references through the assembly reference of their own version
+          HotReload.MethodBodyDeltaTests.A body edit that changes the shape of a closure class is refused(baselineBody: "[ 41 ] |> List.map (fun x -> x + 1) |> List.head", updatedBody: "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |"{cut}, closureClass: "Sample.Pipe #1 stage #1 at line 5@5")
+          HotReload.MethodBodyDeltaTests.A body edit that changes the shape of a closure class is refused(baselineBody: "{ new obj() with override _.ToString() = \"a\" } |"{cut}, updatedBody: "{ new System.Exception() with override _.ToString("{cut}, closureClass: "Sample.Pipe #1 input at line 5@5")
+          HotReload.MethodBodyDeltaTests.A body edit that needs a closure class the running module does not hold is refused(body: "[ 41 ] |> List.map (fun x -> x + 1) |> List.map (f"{cut}, closureClass: "Sample.Pipe #1 stage #2 at line 5@5")
+          HotReload.MethodBodyDeltaTests.A body edit that needs a closure class the running module does not hold is refused(body: "\n    [ 41 ] |> List.map (fun x -> x + 1) |> List."{cut}, closureClass: "Sample.Pipe #1 stage #1 at line 6@6")
+          HotReload.MethodBodyDeltaTests.A body edit that uses a definition whose type moved to another assembly is refused(declarations: "let helper (value: Shared.T) = 1\nlet getValue () "{cut})
+          HotReload.MethodBodyDeltaTests.A body edit that uses a definition whose type moved to another assembly is refused(declarations: "let mutable shared: Shared.T = null\nlet getValue "{cut})
+          HotReload.MethodBodyDeltaTests.A body edit that uses a new assembly appends its AssemblyRef once and reuses it in the next generation
+          HotReload.MethodBodyDeltaTests.A body edit with a calli instruction is refused
+          HotReload.MethodBodyDeltaTests.A body edit with static data that the running module does not hold is refused(data: "13; 14; 15; 16; 17; 18")
+          HotReload.MethodBodyDeltaTests.A body edit with static data that the running module does not hold is refused(data: "7; 8; 9; 10; 11; 12; 13")
+          HotReload.MethodBodyDeltaTests.A body edit without the portable PDB of the fresh image is refused(useBaselinePdb: False)
+          HotReload.MethodBodyDeltaTests.A body edit without the portable PDB of the fresh image is refused(useBaselinePdb: True)
+          HotReload.MethodBodyDeltaTests.An empty edit produces no generation
+          HotReload.MethodBodyDeltaTests.An update of a method that the running module does not hold is refused
+          HotReload.MethodMetadataDeltaTests.A changed parameter default is refused and a retry that keeps it applies
+          HotReload.MethodMetadataDeltaTests.A parameter whose flags change is refused
+          HotReload.MethodMetadataDeltaTests.A renamed extension receiver updates its Param row
+          HotReload.MethodMetadataDeltaTests.A renamed parameter updates its Param row in place in each generation
+          HotReload.MethodMetadataDeltaTests.An attribute added to a parameter is refused
+          HotReload.MethodMetadataDeltaTests.An attribute added, changed and removed reuses one CustomAttribute row
+          HotReload.MethodMetadataDeltaTests.Attribute and parameter rename generations validate with mdv
+          '@ | Set-Content -LiteralPath (Join-Path $folder 'cases.txt') -Encoding utf8
+          # The regression rows that must be in the report as passed.
+          @'
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: False, updatedAsync: True)
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: True, updatedAsync: False)
+          HotReload.MethodBodyDeltaTests.A body edit keeps the runtime-async flag and refuses a change to it(baselineAsync: True, updatedAsync: True)
+          HotReload.MethodBodyDeltaTests.A body edit of a method with points in several documents resolves them in the delta's Document table
+          HotReload.MethodBodyDeltaTests.A body edit resolves new type references through the assembly reference of their own version
+          HotReload.MethodBodyDeltaTests.A body edit that changes the shape of a closure class is refused(baselineBody: "[ 41 ] |> List.map (fun x -> x + 1) |> List.head", updatedBody: "let k = 1 in [ 41 ] |> List.map (fun x -> x + k) |"{cut}, closureClass: "Sample.Pipe #1 stage #1 at line 5@5")
+          HotReload.MethodBodyDeltaTests.A body edit that changes the shape of a closure class is refused(baselineBody: "{ new obj() with override _.ToString() = \"a\" } |"{cut}, updatedBody: "{ new System.Exception() with override _.ToString("{cut}, closureClass: "Sample.Pipe #1 input at line 5@5")
+          '@ | Set-Content -LiteralPath (Join-Path $folder 'focus.txt') -Encoding utf8
+          @(Get-Content -LiteralPath (Join-Path $folder 'cases.txt') | Where-Object { $_.Trim() -ne '' }).Count
+
+      # Same script and options as the AzDo desktop legs (eng\CIBuildNoPublish.cmd -compressallmetadata
+      # -configuration Release), less -pack and -sign, plus -noVisualStudio: build FSharp.slnx with the
+      # .NET SDK's MSBuild, so the runner needs no Visual Studio 18. BuildSolution sets
+      # BUILDING_USING_DOTNET=false, so the net472 targets build.
+      - name: Build with eng\Build.ps1 (bootstrap, FSharp.slnx, Release)
+        shell: cmd
+        timeout-minutes: 140
+        run: powershell -NoProfile -ExecutionPolicy ByPass -File eng\Build.ps1 -ci -restore -build -bootstrap -noVisualStudio -configuration Release -compressallmetadata -binaryLog
+
+      # The net472 fixture (TestFramework.config, run by FSharpTestAssemblyFixture) requires
+      # <NUGET_PACKAGES>\sn\1.0.0\sn.exe. Arcade's toolset Sign.proj downloads it with
+      # <PackageDownload Include="sn" Version="[1.0.0]" /> only when signing runs, and Build.ps1 turns
+      # signing off for -noVisualStudio. This step makes the same download from the repo's NuGet.config.
+      - name: Download sn 1.0.0 as Arcade's Sign.proj does
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dotnet = Join-Path $env:GITHUB_WORKSPACE '.dotnet\dotnet.exe'
+          $folder = Join-Path $env:RUNNER_TEMP 'sn-download'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>netstandard2.0</TargetFramework>
+              <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageDownload Include="sn" Version="[1.0.0]" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -LiteralPath (Join-Path $folder 'sn-download.csproj') -Encoding utf8
+          & $dotnet restore (Join-Path $folder 'sn-download.csproj') --configfile (Join-Path $env:GITHUB_WORKSPACE 'NuGet.config')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sn = Join-Path $env:NUGET_PACKAGES 'sn\1.0.0\sn.exe'
+          if (-not (Test-Path -LiteralPath $sn -PathType Leaf)) { throw "sn.exe is missing at $sn" }
+          "sn.exe: $sn"
+
+      - name: Check the net472 fixture prerequisites
+        id: prerequisites
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Prop([string] $file, [string] $name) {
+            $node = ([xml](Get-Content -LiteralPath $file -Raw)).SelectSingleNode("//*[local-name()='$name']")
+            if (-not $node) { throw "$name is missing in $file" }
+            $node.InnerText.Trim()
+          }
+          $csc = Get-Prop 'eng\Versions.props' 'MicrosoftNetCompilersVersion'
+          $ildasm = Get-Prop 'eng\Versions.props' 'MicrosoftNETCoreILDAsmVersion'
+          $ilasm = Get-Prop 'eng\Versions.props' 'MicrosoftNETCoreILAsmVersion'
+          $tfm = Get-Prop 'eng\TargetFrameworks.props' 'FSharpNetCoreProductTargetFramework'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'artifacts\bin'
+          $pkgs = $env:NUGET_PACKAGES.TrimEnd('\')
+          # The files that TestFramework.config requires for Release on .NET Framework (x64 runner).
+          $required = @(
+            "$bin\FSharp.Build\Release\netstandard2.0\FSharp.Build.dll"
+            "$bin\FSharp.Compiler.Interactive.Settings\Release\netstandard2.0\FSharp.Compiler.Interactive.Settings.dll"
+            "$bin\FSharp.Core\Release\netstandard2.0\FSharp.Core.dll"
+            "$bin\fsi\Release\net472\fsi.exe"
+            "$bin\fsc\Release\net472\fsc.exe"
+            "$bin\fsiAnyCpu\Release\net472\fsiAnyCpu.exe"
+            "$bin\fscAnyCpu\Release\net472\fscAnyCpu.exe"
+            "$bin\fsc\Release\$tfm\fsc.dll"
+            "$pkgs\microsoft.net.compilers\$csc\tools\csc.exe"
+            "$pkgs\microsoft.net.compilers\$csc\tools\vbc.exe"
+            "$pkgs\runtime.win-x64.microsoft.netcore.ildasm\$ildasm\runtimes\win-x64\native\ildasm.exe"
+            "$pkgs\runtime.win-x64.microsoft.netcore.ilasm\$ilasm\runtimes\win-x64\native\ilasm.exe"
+            "$pkgs\sn\1.0.0\sn.exe"
+            "$bin\FSharp.Compiler.ComponentTests\Release\net472\FSharp.Compiler.ComponentTests.exe"
+          )
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          $required | ForEach-Object { "$(if (Test-Path -LiteralPath $_ -PathType Leaf) { 'found  ' } else { 'MISSING' }) $_" }
+          if ($missing.Count -gt 0) { throw "$($missing.Count) fixture prerequisites are missing" }
+          # FCS targets only netstandard2.0, so the net472 test output must hold this build's FCS.
+          $tested = Get-FileHash "$bin\FSharp.Compiler.ComponentTests\Release\net472\FSharp.Compiler.Service.dll"
+          $built = Get-FileHash "$bin\FSharp.Compiler.Service\Release\netstandard2.0\FSharp.Compiler.Service.dll"
+          "FCS in the net472 test output: $($tested.Hash)"
+          "FCS netstandard2.0 build:      $($built.Hash)"
+          if ($tested.Hash -cne $built.Hash) { throw 'The net472 test output does not hold the netstandard2.0 FCS of this build' }
+          $utilities = Get-FileHash "$bin\FSharp.Test.Utilities\Release\net472\FSharp.Test.Utilities.dll"
+          $fixture = Get-FileHash "$bin\FSharp.Compiler.ComponentTests\Release\net472\FSharp.Test.Utilities.dll"
+          if ($fixture.Hash -cne $utilities.Hash) { throw 'FSharp.Compiler.ComponentTests did not load the Release test utilities' }
+
+      # AddedDefinitionDeltaTests validates its generations with mdv. Without mdv on PATH those cases skip,
+      # and the report check below fails on any skip.
+      - name: Install the metadata viewer
+        id: mdv
+        if: '!cancelled() && steps.prerequisites.outcome == ''success'''
+        timeout-minutes: 5
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'metadata-viewer'
+          $source = 'https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-tools/nuget/v3/index.json'
+          & .\.dotnet\dotnet.exe tool install mdv --version 2.0.0-beta1.26572.1 --tool-path $tools --source $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath (Join-Path $tools 'mdv.exe') -PathType Leaf)) { throw 'Missing mdv.exe' }
+          $tools | Add-Content -LiteralPath $env:GITHUB_PATH
+
+      # Discovery runs no fixture. Console output can lose the U+00B7 characters of truncated names to the
+      # code page, so this step compares names with every character outside printable ASCII removed. The
+      # 73 expected names stay distinct under that rule. The report check compares the exact names.
+      - name: Discover the net472 component test cases
+        id: discovery
+        if: '!cancelled() && steps.prerequisites.outcome == ''success'''
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'artifacts\bin\FSharp.Compiler.ComponentTests\Release\net472\FSharp.Compiler.ComponentTests.exe'
+          $evidence = Join-Path $env:RUNNER_TEMP 'emitter-evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $output = @(& $exe --list-tests --filter-class 'HotReload.*' --filter-class 'Debugger.PortablePdbs' 2>&1 | ForEach-Object { "$_" })
+          $listExit = $LASTEXITCODE
+          $output | Set-Content -LiteralPath (Join-Path $evidence 'discovery-net472.txt') -Encoding utf8
+          $output
+          if ($listExit -ne 0) { throw "--list-tests exited $listExit" }
+          $dots = [string]::new([char]0x00B7, 3)
+          function Normalize([string] $name) { $name -replace '[^\x20-\x7E]|\?', '' }
+          $expected = @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'expected\cases.txt') -Encoding utf8 | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | ForEach-Object { $_.Replace('{cut}', $dots) })
+          $listed = @($output | Where-Object { $_ -match '^\s+(HotReload|Debugger)\.' } | ForEach-Object { $_.Trim() })
+          "Discovered: $($listed.Count) cases. Expected: $($expected.Count)."
+          if ($expected.Count -ne [int] $env:EXPECTED_CASES) { throw "The expected list holds $($expected.Count) cases, not $env:EXPECTED_CASES" }
+          if ($listed.Count -eq 0) { throw 'Discovery found no test case' }
+          $want = [System.Collections.Generic.HashSet[string]]::new([string[]] @($expected | ForEach-Object { Normalize $_ }), [StringComparer]::Ordinal)
+          $have = [System.Collections.Generic.HashSet[string]]::new([string[]] @($listed | ForEach-Object { Normalize $_ }), [StringComparer]::Ordinal)
+          if ($want.Count -ne $expected.Count) { throw 'Two expected names are equal once normalized' }
+          $missing = @($want | Where-Object { -not $have.Contains($_) })
+          $unexpected = @($have | Where-Object { -not $want.Contains($_) })
+          $missing | ForEach-Object { "MISSING $_" }
+          $unexpected | ForEach-Object { "UNEXPECTED $_" }
+          if ($listed.Count -ne $expected.Count -or $missing.Count -gt 0 -or $unexpected.Count -gt 0) { throw 'Discovery does not give exactly the expected cases' }
+          "Discovery gives exactly the $($expected.Count) expected cases."
+
+      # The same dotnet test form as eng\Build.ps1 TestUsingMSBuild for the desktop target. Microsoft.Testing.Platform
+      # exits 8 when no test runs, and --minimum-expected-tests makes fewer than 73 a failure too.
+      - name: Run the focused component tests on .NET Framework
+        id: tests
+        if: '!cancelled() && steps.discovery.outcome == ''success'' && steps.mdv.outcome == ''success'''
+        timeout-minutes: 40
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'emitter-evidence\results'
+          & .\.dotnet\dotnet.exe test --project tests\FSharp.Compiler.ComponentTests\FSharp.Compiler.ComponentTests.fsproj `
+            -c Release -f net472 --no-build --no-restore `
+            --filter-class 'HotReload.*' --filter-class 'Debugger.PortablePdbs' `
+            --minimum-expected-tests $env:EXPECTED_CASES `
+            --report-spekt-xunit --report-spekt-xunit-filename emitter-net472.xml `
+            --results-directory $results
+          "dotnet test exit code: $LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      # Only result="Pass" counts. A skipped case, a failed case, a fixture failure (every case fails and the
+      # assembly reports errors) or a missing report fails this step.
+      - name: Check the report for the expected net472 cases and regression rows
+        if: always() && steps.tests.outcome != 'skipped'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'emitter-evidence'
+          $report = @(Get-ChildItem -LiteralPath (Join-Path $evidence 'results') -Recurse -Filter 'emitter-net472.xml' -ErrorAction SilentlyContinue)
+          if ($report.Count -ne 1) { throw "Expected one test report, found $($report.Count)" }
+          "Report: $($report[0].FullName)"
+          $xml = [xml](Get-Content -LiteralPath $report[0].FullName -Raw -Encoding utf8)
+          $tests = @($xml.SelectNodes('//test'))
+          $errors = @($xml.SelectNodes('//errors/error'))
+          $assemblies = @($xml.SelectNodes('//assembly'))
+          foreach ($assembly in $assemblies) {
+            "Assembly: total $($assembly.GetAttribute('total')) passed $($assembly.GetAttribute('passed')) failed $($assembly.GetAttribute('failed')) skipped $($assembly.GetAttribute('skipped')) errors $($assembly.GetAttribute('errors'))"
+          }
+          $dots = [string]::new([char]0x00B7, 3)
+          $read = { param($file) @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "expected\$file") -Encoding utf8 | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | ForEach-Object { $_.Replace('{cut}', $dots) }) }
+          $expected = & $read 'cases.txt'
+          $focus = & $read 'focus.txt'
+          $byName = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+          # GetAttribute, because XmlElement's own Name property hides a 'name' attribute.
+          foreach ($test in $tests) {
+            $name = $test.GetAttribute('name')
+            if ($byName.ContainsKey($name)) { throw "The report holds '$name' twice" }
+            $byName[$name] = $test.GetAttribute('result')
+          }
+          $sorted = @($tests | Sort-Object { $_.GetAttribute('name') })
+          $lines = foreach ($test in $sorted) { "$($test.GetAttribute('result')) $($test.GetAttribute('time'))s $($test.GetAttribute('name'))" }
+          $lines
+          $notPassed = @($sorted | Where-Object { $_.GetAttribute('result') -cne 'Pass' })
+          foreach ($test in $notPassed) {
+            "---- $($test.GetAttribute('result')): $($test.GetAttribute('name'))"
+            foreach ($detail in $test.SelectNodes('failure/message | reason')) { $detail.InnerText }
+          }
+          foreach ($entry in $errors) { "---- error $($entry.GetAttribute('type')) $($entry.GetAttribute('name')): $($entry.InnerText)" }
+          $missing = @($expected | Where-Object { -not $byName.ContainsKey($_) })
+          $unexpected = @($byName.Keys | Where-Object { $expected -cnotcontains $_ })
+          $focusLines = foreach ($name in $focus) { "$(if ($byName.ContainsKey($name)) { $byName[$name] } else { 'ABSENT' }) $name" }
+          $focusPassed = @($focus | Where-Object { $byName.ContainsKey($_) -and $byName[$_] -ceq 'Pass' })
+          $classes = $tests | Group-Object { $n = $_.GetAttribute('name'); $n.Substring(0, $n.IndexOf('.', $n.IndexOf('.') + 1)) } | Sort-Object Name | ForEach-Object { "$($_.Count) $($_.Name)" }
+          $summary = @(
+            '### net472 focused component tests'
+            ''
+            "Candidate: $env:CANDIDATE_SHA. Report: $($tests.Count) cases, $($tests.Count - $notPassed.Count) passed, $($errors.Count) errors."
+            "Regression rows passed: $($focusPassed.Count) of $($focus.Count)."
+            "Expected cases missing: $($missing.Count). Unexpected cases: $($unexpected.Count). Not passed: $($notPassed.Count)."
+            ''
+            '```'
+            $classes
+            ''
+            $focusLines
+            ''
+            $lines
+            '```'
+          )
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $summary | Set-Content -LiteralPath (Join-Path $evidence 'report-check.txt') -Encoding utf8
+          $missing | ForEach-Object { "MISSING $_" }
+          $unexpected | ForEach-Object { "UNEXPECTED $_" }
+          $focusLines | ForEach-Object { "FOCUS $_" }
+          if ($expected.Count -ne [int] $env:EXPECTED_CASES) { throw "The expected list holds $($expected.Count) cases, not $env:EXPECTED_CASES" }
+          if ($tests.Count -eq 0) { throw 'The report holds zero tests' }
+          if ($errors.Count -gt 0) { throw "The report holds $($errors.Count) errors" }
+          if ($assemblies.Count -ne 1) { throw "The report holds $($assemblies.Count) assemblies, not 1" }
+          foreach ($attribute in 'total', 'passed') {
+            if ($assemblies[0].GetAttribute($attribute) -cne $env:EXPECTED_CASES) { throw "The assembly reports $attribute $($assemblies[0].GetAttribute($attribute)), not $env:EXPECTED_CASES" }
+          }
+          foreach ($attribute in 'failed', 'skipped', 'errors') {
+            $value = $assemblies[0].GetAttribute($attribute)
+            if ($value -ne '' -and $value -cne '0') { throw "The assembly reports $attribute $value" }
+          }
+          if ($missing.Count -gt 0 -or $unexpected.Count -gt 0) { throw "The report does not hold exactly the $($expected.Count) expected cases" }
+          if ($notPassed.Count -gt 0) { throw "$($notPassed.Count) cases did not pass" }
+          if ($focusPassed.Count -ne $focus.Count) { throw "Only $($focusPassed.Count) of $($focus.Count) regression rows passed" }
+          "All $($expected.Count) expected net472 cases passed, including the $($focus.Count) regression rows."
+
+      - name: Upload the discovery list and the xUnit report
+        if: always() && steps.discovery.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: emitter-net472-evidence
+          path: ${{ runner.temp }}/emitter-evidence
+          if-no-files-found: warn
+          retention-days: 14
