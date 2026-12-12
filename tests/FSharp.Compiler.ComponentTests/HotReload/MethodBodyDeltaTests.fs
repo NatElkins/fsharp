@@ -21,11 +21,17 @@ open FSharp.Test.Compiler
 
 type private Image = { Assembly: byte[]; Pdb: byte[] }
 
-let private compileImageWith (references: CompilationUnit list) (assemblyName: string) (source: string) =
+let private compileImageConfigured
+    (configure: CompilationUnit -> CompilationUnit)
+    (references: CompilationUnit list)
+    (assemblyName: string)
+    (source: string)
+    =
     let output =
         FSharp source
         |> withName assemblyName
         |> withReferences references
+        |> configure
         |> asLibrary
         |> withPortablePdb
         |> withNoOptimize
@@ -39,6 +45,8 @@ let private compileImageWith (references: CompilationUnit list) (assemblyName: s
         Assembly = File.ReadAllBytes assemblyPath
         Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
     }
+
+let private compileImageWith = compileImageConfigured id
 
 let private compileImage = compileImageWith []
 
@@ -774,6 +782,64 @@ let ``A body edit keeps the runtime-async flag and refuses a change to it`` (bas
     | Result.Error(BodyEditRefusal.MetadataChanged(definition, "its runtime-async implementation flag")) when baselineAsync <> updatedAsync ->
         Assert.Equal("Sample::getValue", definition)
     | result -> failwith $"Unexpected result {result}"
+
+#if NETCOREAPP
+[<FactForNETCOREAPP>]
+let ``A runtime-async method takes body edits through the runtime and keeps its last update when its flag would change`` () =
+    requireRuntimeUpdates ()
+
+    let source (body: string) =
+        $"""
+module Sample
+
+open System.Runtime.CompilerServices
+open System.Threading.Tasks
+open Microsoft.FSharp.Core.CompilerServices
+
+let getValue () : Task<int> =
+{body}
+"""
+
+    let runtimeAsync (added: int) =
+        source
+            $"    StateMachineHelpers.__runtimeAsyncReturn (\n        let first = AsyncHelpers.Await(Task.FromResult 40)\n        first + %d{added}\n    )"
+
+    // The runtime-async intrinsics are in the .NETCoreApp build of FSharp.Core.
+    let compile =
+        compileImageConfigured (withLangVersionPreview >> withFSharpCoreShippedNet) [] "BodyEditRuntimeAsync"
+
+    let isRuntimeAsync (image: Image) =
+        withImageReader image.Assembly (fun reader ->
+            int (reader.GetMethodDefinition(findMethod reader "getValue").ImplAttributes) &&& 0x2000 <> 0)
+
+    let original = compile (runtimeAsync 2)
+    Assert.True(isRuntimeAsync original)
+    let assembly = Assembly.Load original.Assembly
+
+    let value () =
+        (invoke assembly "getValue" :?> System.Threading.Tasks.Task<int>).GetAwaiter().GetResult()
+
+    Assert.Equal(42, value ())
+
+    let first = emitted (baselineOf original) (compile (runtimeAsync 3)) [ "getValue" ]
+    apply assembly first
+    Assert.Equal(43, value ())
+
+    // An ordinary task method has the same signature but returns its task through the other convention.
+    let ordinary = compile (source "    Task.FromResult 44")
+    Assert.False(isRuntimeAsync ordinary)
+
+    match refused first.NextBaseline ordinary [ "getValue" ] with
+    | BodyEditRefusal.MetadataChanged(definition, "its runtime-async implementation flag") ->
+        Assert.Equal("Sample::getValue", definition)
+    | refusal -> failwith refusal.Message
+
+    Assert.Equal(43, value ())
+
+    // The refusal leaves the baseline of the first update in use.
+    apply assembly (emitted first.NextBaseline (compile (runtimeAsync 5)) [ "getValue" ])
+    Assert.Equal(45, value ())
+#endif
 
 [<Theory>]
 [<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null")>]
