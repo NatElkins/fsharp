@@ -112,6 +112,25 @@ module internal InProcessCompileTestHelpers =
         finally
             Environment.SetEnvironmentVariable(EnvironmentVariable, original)
 
+    /// References the FSharp.Core build for .NET Core, which has the runtime async helpers.
+    let withRuntimeAsyncCore (options: FSharpProjectOptions) =
+        { options with
+            OtherOptions =
+                options.OtherOptions
+                |> Array.map (fun option ->
+                    if
+                        option.StartsWith("-r:", StringComparison.Ordinal)
+                        && option.EndsWith("FSharp.Core.dll", StringComparison.OrdinalIgnoreCase)
+                    then
+                        $"-r:{TargetFrameworkUtil.shippedNetFSharpCorePath.Value}"
+                    else
+                        option)
+        }
+
+    let runtimeAsyncLibrary body =
+        "module Library\nopen System\nopen System.Threading.Tasks\nopen System.Runtime.CompilerServices\nopen Microsoft.FSharp.Core.CompilerServices\n"
+        + body
+
 open InProcessCompileTestHelpers
 
 /// Tests of the compile that writes a hot reload project's output from the results of its check. Some tests
@@ -919,8 +938,9 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
         |> Async.RunSynchronouslyImmediate
 
     /// Builds generation 0 of the library with fsc and starts a session from that build. Library.fs,
-    /// the file that the tests edit, comes after earlierFiles.
-    let private startProject
+    /// the file that the tests edit, comes after earlierFiles. adjust changes the options of the project.
+    let private startProjectWith
+        (adjust: FSharpProjectOptions -> FSharpProjectOptions)
         scriptRules
         (checker: FSharpChecker)
         projectDir
@@ -947,6 +967,7 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
                 SourceFiles = Array.append earlierPaths [| sourcePath |]
                 UseScriptResolutionRules = scriptRules
             }
+            |> adjust
 
         compileProject checker options
         let session = createSession checker
@@ -962,6 +983,8 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
             OutputPath = outputPath
             Session = session
         }
+
+    let private startProject = startProjectWith id
 
     let private startWith scriptRules checker projectDir assemblyName extraOptions source =
         startProject scriptRules checker projectDir assemblyName extraOptions [] source
@@ -992,9 +1015,6 @@ let total () = scaled [ 1; 2; 3 ] |> List.sum
 
     let private invoke (assembly: Assembly) (name: string) =
         assembly.GetType("Library").GetMethod(name).Invoke(null, [||])
-
-    let private errorNumbers (diagnostics: FSharpDiagnostic[]) =
-        diagnostics |> Array.map _.ErrorNumber |> Array.distinct |> List.ofArray
 
 #if NETCOREAPP
     [<Fact>]
@@ -1172,26 +1192,118 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
 
             Assert.Equal<byte[] list>(built, outputBytes project))
 
-    [<Fact>]
-    let ``An in-process compile error reaches the caller and leaves the session ready for the next edit`` () =
-        withProjectDir "fcs-hotreload-inprocess-error" (fun projectDir ->
-            let source (recursion: string) =
+    /// The source before the edit, an edit that the phases after type checking can reject, a later edit that
+    /// fsc accepts, the extra options, and the change to the options of the project.
+    let private editAfterTypeChecking (edit: string) =
+        match edit with
+        | "byref-like local after a suspension" ->
+            let library body =
+                runtimeAsyncLibrary ("let f () : Task<int> =\n    StateMachineHelpers.__runtimeAsyncReturn (\n" + body + ")\n")
+
+            library "        AsyncHelpers.Await(Task.Delay 1)\n        1",
+            library "        let span = ReadOnlySpan<int>([| 1; 2 |])\n        AsyncHelpers.Await(Task.Delay 1)\n        span[0]",
+            library "        AsyncHelpers.Await(Task.Delay 1)\n        2",
+            [],
+            withRuntimeAsyncCore
+        | "suspension outside a runtime async method" ->
+            let library body =
+                runtimeAsyncLibrary ("let f () : Task<int> =\n" + body)
+
+            library "    Task.FromResult 1\n",
+            library "    AsyncHelpers.Await(Task.Delay 1)\n    Task.FromResult 1\n",
+            library "    Task.FromResult 2\n",
+            [],
+            withRuntimeAsyncCore
+        | "async sequence without a static recipe" ->
+            let library body =
+                runtimeAsyncLibrary ("let f (items: seq<int>) : obj = box (" + body + ")\n")
+
+            library "items", library "StateMachineHelpers.__runtimeAsyncSequence (fun () -> items)", library "Seq.length items", [], withRuntimeAsyncCore
+        | "custom marshaller" ->
+            let library declaration (result: int) =
+                "module Library\nopen System.Runtime.InteropServices\n"
+                + declaration
+                + $"let f () : int = {result}\n"
+
+            library "" 1,
+            library "[<DllImport(\"native\")>]\nextern void g([<MarshalAs(UnmanagedType.CustomMarshaler)>] int value)\n" 1,
+            library "" 2,
+            [],
+            id
+        | "non-tail call as an error"
+        | "non-tail call as a warning" ->
+            let library (recursion: string) =
                 $"module Library\n[<TailCall>]\nlet rec f (n: int) : int = if n = 0 then 0 else {recursion}\n"
+
+            library "f (n - 1)",
+            library "1 + f (n - 1)",
+            library "f (n - 2)",
+            (if edit = "non-tail call as an error" then [ "--warnaserror+:3569" ] else []),
+            id
+        | "wildcard assembly version" ->
+            let library (version: string) (result: int) =
+                $"module Library\n[<assembly: System.Reflection.AssemblyVersion(\"{version}\")>]\ndo ()\nlet f () = {result}\n"
+
+            library "1.2.3.4" 1, library "1.2.*" 1, library "1.2.3.4" 2, [], id
+        | _ -> failwith $"Unknown edit '{edit}'"
+
+    /// The errors of fsc for the project as the disk holds it, written to another output.
+    let private fscErrors (project: Project) (outputPath: string) =
+        let options =
+            project.Options.OtherOptions
+            |> Array.filter (fun option -> not (option.StartsWith("--out:", StringComparison.Ordinal)))
+
+        let diagnostics, _ =
+            project.Checker.Compile(Array.concat [ [| "fsc.exe"; $"--out:{outputPath}" |]; options; project.Options.SourceFiles ])
+            |> Async.RunSynchronouslyImmediate
+
+        diagnostics
+
+    let private errorsOf (diagnostics: FSharpDiagnostic[]) =
+        diagnostics
+        |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
+        |> Array.map (fun diagnostic -> diagnostic.ErrorNumber, diagnostic.Range.StartLine, diagnostic.Message)
+        |> Array.sort
+        |> List.ofArray
+
+    // The rejected edits are compiled only. They never run.
+    [<Theory>]
+#if NETCOREAPP
+    [<InlineData("byref-like local after a suspension", 3919)>]
+    [<InlineData("suspension outside a runtime async method", 3918)>]
+    [<InlineData("async sequence without a static recipe", 3922)>]
+#endif
+    [<InlineData("custom marshaller", 980)>]
+    [<InlineData("non-tail call as an error", 3569)>]
+    [<InlineData("non-tail call as a warning", 0)>]
+    [<InlineData("wildcard assembly version", 2025)>]
+    let ``An in-process compile error reaches the caller and leaves the session ready for the next edit`` (edit: string, error: int) =
+        withProjectDir "fcs-hotreload-inprocess-error" (fun projectDir ->
+            let baseline, rejected, accepted, extraOptions, adjust = editAfterTypeChecking edit
 
             use project =
                 withInProcessCompile (fun () ->
-                    start (createChecker ()) projectDir "InProcessError" [ "--warnaserror+:3569" ] (source "f (n - 1)"))
+                    startProjectWith adjust false (createChecker ()) projectDir "InProcessError" extraOptions [] baseline)
 
             let built = outputBytes project
-            save project (source "1 + f (n - 1)")
+            save project rejected
+            let expected = errorsOf (fscErrors project (Path.Combine(projectDir, "fsc", "InProcessError.dll")))
+
+            Assert.Equal<int list>(
+                (if error = 0 then [] else [ error ]),
+                expected |> List.map (fun (number, _, _) -> number) |> List.distinct
+            )
 
             match withInProcessCompile (fun () -> emit project) with
-            | Error(FSharpHotReloadError.CompilationFailed errors) -> Assert.Equal<int list>([ 3569 ], errorNumbers errors)
-            | other -> failwith $"Expected the compile errors, got %A{other}"
+            | Error(FSharpHotReloadError.CompilationFailed errors) ->
+                Assert.Equal<(int * int * string) list>(expected, errorsOf errors)
+                Assert.Equal<byte[] list>(built, outputBytes project)
+            | Ok delta when error = 0 ->
+                Assert.NotEmpty(delta.UpdatedMethods)
+                project.Session.Discard()
+            | other -> failwith $"Expected the errors of fsc, got %A{other}"
 
-            Assert.Equal<byte[] list>(built, outputBytes project)
-
-            save project (source "f (n - 2)")
+            save project accepted
             let delta = withInProcessCompile (fun () -> emitOrFail project)
             Assert.NotEmpty(delta.UpdatedMethods))
 
@@ -1237,3 +1349,4 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
             | other -> failwith $"Expected NoActiveSession, got %A{other}"
 
             Assert.False(File.Exists untrackedOutput))
+
