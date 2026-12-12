@@ -326,6 +326,77 @@ let first, rest =
                 assertSameBytes expected (readOutputs paths)
                 assertSameBytes expected[0..1] (returned dllPath binary))
 
+    /// The source files of a project, by path under the project folder, and its extra options.
+    let private codeThatFscCompiles (code: string) =
+        match code with
+        | "runtime async with an await in a finally block" ->
+            [
+                "Library.fs",
+                runtimeAsyncLibrary
+                    "let run (gate: Task<int>) (cleanup: Task) (cleanupStarted: TaskCompletionSource) =\n    StateMachineHelpers.__runtimeAsyncReturn (\n        try\n            AsyncHelpers.Await gate + 2\n        finally\n            cleanupStarted.SetResult()\n            AsyncHelpers.Await cleanup)\n"
+            ],
+            [],
+            withRuntimeAsyncCore
+        | "assembly version attribute" ->
+            [ "Library.fs", "module Library\n[<assembly: System.Reflection.AssemblyVersion(\"1.2.3.4\")>]\ndo ()\n" ], [], id
+        | "assembly version attribute and --version" ->
+            [ "Library.fs", "module Library\n[<assembly: System.Reflection.AssemblyVersion(\"1.2.3.4\")>]\ndo ()\n" ],
+            [ "--version:2.0.0.0" ],
+            id
+        // fsc gives the startup class of the second file a new name. Neither file uses the other.
+        | "two files with one name in different folders" ->
+            [
+                Path.Combine("First", "Types.fs"), "namespace Shapes.First\n\nmodule Values =\n    let first = [ 1; 2 ]\n"
+                Path.Combine("Second", "Types.fs"), "namespace Shapes.Second\n\nmodule Values =\n    let second = [ 3; 4 ]\n"
+            ],
+            [],
+            id
+        | _ -> failwith $"Unknown code '{code}'"
+
+    [<Theory>]
+#if NETCOREAPP
+    [<InlineData("runtime async with an await in a finally block", false)>]
+    [<InlineData("runtime async with an await in a finally block", true)>]
+#endif
+    [<InlineData("assembly version attribute", false)>]
+    [<InlineData("assembly version attribute", true)>]
+    [<InlineData("assembly version attribute and --version", false)>]
+    [<InlineData("assembly version attribute and --version", true)>]
+    [<InlineData("two files with one name in different folders", false)>]
+    let ``An in-process compile writes the bytes that fsc writes for this code`` (code: string, transparentCompiler: bool) =
+        withProjectDir "fcs-hotreload-inprocess-code" (fun projectDir ->
+            let files, extraOptions, adjust = codeThatFscCompiles code
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+
+            let paths =
+                [
+                    for relativePath, source in files ->
+                        let path = Path.Combine(projectDir, relativePath)
+                        Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                        File.WriteAllText(path, source)
+                        path
+                ]
+
+            let checker =
+                FSharpChecker.Create(keepAssemblyContents = true, useTransparentCompiler = transparentCompiler)
+
+            // The project folder is the include folder of the check, as the working folder is for fsc.
+            let options =
+                { projectOptions (pathMapOf projectDir :: extraOptions) checker paths.Head dllPath (snd files.Head) with
+                    ProjectFileName = Path.Combine(projectDir, "Library.fsproj")
+                    SourceFiles = Array.ofList paths
+                }
+                |> adjust
+
+            let outputPaths = outputs dllPath []
+            compileProject checker options
+            let expected = readOutputs outputPaths
+            deleteOutputs outputPaths
+
+            let binary = written (compile (check checker options) paths dllPath)
+            assertSameBytes expected (readOutputs outputPaths)
+            assertSameBytes expected (returned dllPath binary))
+
     [<Fact>]
     let ``Parallel in-process compiles of projects that share TcGlobals each write the fsc bytes`` () =
         withProjectDir "fcs-hotreload-inprocess-parallel" (fun root ->
