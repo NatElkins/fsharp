@@ -322,6 +322,7 @@ type FSharpHotReloadSession
             Error FSharpHotReloadError.NoActiveSession
         else
             let sourceFiles = [ for file in projectSnapshot.SourceFiles -> file.FileName ]
+            use _ = Activity.startNoTags "FSharpHotReloadSession.CompileInProcess"
 
             match InProcessCompile.compile projectResults sourceFiles outputPath with
             | InProcessCompile.InProcessCompileResult.Written binary -> Ok(ValueSome binary)
@@ -351,7 +352,11 @@ type FSharpHotReloadSession
 
                 let read image pdb =
                     let g, files = implementationFiles projectResults
-                    let closures = closureOccurrences projectSnapshot projectResults
+
+                    let closures =
+                        use _ = Activity.startNoTags "FSharpHotReloadSession.ClosureIdentities"
+                        closureOccurrences projectSnapshot projectResults
+
                     Ok(outputPath, g, files, closures, image, pdb)
 
                 match written with
@@ -477,6 +482,8 @@ type FSharpHotReloadSession
                     let observed = observe image trackedInputs
 
                     let result =
+                        use _ = Activity.startNoTags "FSharpHotReloadSession.BuildUpdate"
+
                         try
                             Ok(emit g session files closures image pdb observed (provedClosures closures))
                         with RecoverableException ex ->
