@@ -16,9 +16,15 @@ open FSharp.Test.Compiler
 
 type Image = { Assembly: byte[]; Pdb: byte[] }
 
-let compileImageWith (references: CompilationUnit list) (assemblyName: string) (source: string) =
+let compileImageFor
+    (target: CompilationUnit -> CompilationUnit)
+    (references: CompilationUnit list)
+    (assemblyName: string)
+    (source: string)
+    =
     let output =
         FSharp source
+        |> target
         |> withName assemblyName
         |> withReferences references
         |> asLibrary
@@ -34,6 +40,9 @@ let compileImageWith (references: CompilationUnit list) (assemblyName: string) (
         Assembly = File.ReadAllBytes assemblyPath
         Pdb = File.ReadAllBytes(Path.ChangeExtension(assemblyPath, ".pdb"))
     }
+
+let compileImageWith references assemblyName source =
+    compileImageFor id references assemblyName source
 
 let compileImage = compileImageWith []
 
