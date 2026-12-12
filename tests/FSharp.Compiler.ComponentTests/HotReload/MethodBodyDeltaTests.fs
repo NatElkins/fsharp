@@ -5,6 +5,7 @@ module HotReload.MethodBodyDeltaTests
 open System
 open System.Buffers.Binary
 open System.Collections.Immutable
+open System.IO
 open System.Reflection
 open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
