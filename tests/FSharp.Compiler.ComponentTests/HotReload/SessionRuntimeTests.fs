@@ -806,4 +806,143 @@ let ``A value whose field the type initializer does not set is refused and stage
 #if NETCOREAPP
     apply assembly retry
     Assert.Equal(42, read ())
+
+/// What an edit does to the running assembly, compared with a full build of the same source.
+type private FullBuildExpectation =
+    /// The delta applies, and `run` returns what a full build of the source returns.
+    | MatchesFullBuild
+    /// The session requires a restart and the running assembly keeps its last committed result.
+    | RequiresRestart
+
+/// Builds the baseline with the option, starts a session on it, sends each edit through the same
+/// build, and compares `Sample.Probe.run` of the running assembly with a full build of the edit.
+let private runEditsAgainstFullBuilds (name: string) (useHotReloadNames: bool) (baselineSource: string) (edits: (string * FullBuildExpectation) list) =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let options = if useHotReloadNames then [ "--test:HotReloadDeltas" ] else []
+
+    let run (assembly: Assembly) =
+        assembly.GetType("Sample.Probe").GetMethod("run").Invoke(null, [||]) :?> string
+
+    let fullBuild (source: string) =
+        let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, source, Options = options)
+        project.Build()
+        run (project.LoadRunningCopy())
+
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, baselineSource, Options = options)
+    project.Build()
+
+    use session =
+        startSessionWith
+            checker
+            project
+            [
+                "Baseline"
+                "AddMethodToExistingType"
+                "AddStaticFieldToExistingType"
+                "AddInstanceFieldToExistingType"
+                "NewTypeDefinition"
+                "ChangeCustomAttributes"
+                "UpdateParameters"
+                "GenericUpdateMethod"
+                "GenericAddMethodToExistingType"
+                "GenericAddFieldToExistingType"
+            ]
+
+    let assembly = project.LoadRunningCopy()
+    let mutable expected = fullBuild baselineSource
+    Assert.Equal(expected, run assembly)
+
+    for source, expectation in edits do
+        match expectation with
+        | MatchesFullBuild ->
+            apply assembly (project.Edit(session, source) |> expectDelta)
+            session.Commit()
+            expected <- fullBuild source
+        | RequiresRestart -> project.Edit(session, source) |> expectRestart |> ignore
+
+        Assert.Equal(expected, run assembly)
+
+/// A byte literal, a constant array and a quotation keep their data in FieldRVA fields that IlxGen
+/// names after a source line. `run` reads the array without Array.sum, whose debug copy IlxGen
+/// also names after a source line.
+let private staticDataSource (bytes: string) (quotation: string) (lineAbove: string) (suffix: string) =
+    $"""module Sample.Probe
+let quotation () = <@ {quotation} @>
+{lineAbove}let bytes () = "{bytes}"B
+let numbers () = [| 1; 2; 3; 4; 5; 6; 7 |]
+
+let run () =
+    System.Text.Encoding.ASCII.GetString(bytes ()) + ":" + string ((numbers ()).[6] + (numbers ()).Length) + ":" + sprintf "%%A" (quotation ()) + "{suffix}"
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``A line shift preserves static data and a byte literal or quotation edit requires a restart`` (useHotReloadNames: bool) =
+    // The quotation stays above the inserted line: its data holds its source range.
+    let moved = "// a line that moves the byte literal and the array\n"
+
+    runEditsAgainstFullBuilds
+        "StaticData"
+        useHotReloadNames
+        (staticDataSource "hello" "1 + 1" "" "|1")
+        [
+            staticDataSource "hello" "1 + 1" moved "|2", MatchesFullBuild
+            staticDataSource "HELLO" "1 + 1" moved "|2", RequiresRestart
+            staticDataSource "hello" "1 + 1" moved "|3", MatchesFullBuild
+            staticDataSource "hello" "1 + 2" moved "|3", RequiresRestart
+            staticDataSource "hello" "1 + 1" "" "|4", MatchesFullBuild
+        ]
+
+let private generatedClassSource (objectBody: string) (lambda: string) =
+    $"""module Sample.Probe
+
+let make (n: int) = {{ new System.Object() with member _.ToString() = {objectBody} }}
+
+let numbers (xs: int list) = xs |> List.map ({lambda}) |> List.map string |> String.concat ","
+
+let run () = (make 5).ToString() + "|" + numbers [ 1; 2; 3 ]
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Edits that change an object expression or closure class require a restart, and body edits of both apply`` (useHotReloadNames: bool) =
+    // An object expression that gains a capture needs a constructor that the running class does not
+    // have, and a lambda that returns another type needs another closure base type.
+    runEditsAgainstFullBuilds
+        "GeneratedClasses"
+        useHotReloadNames
+        (generatedClassSource "\"a\"" "fun x -> x + 1")
+        [
+            generatedClassSource "\"a\" + string n" "fun x -> x + 1", RequiresRestart
+            generatedClassSource "\"b\"" "fun x -> x + 1", MatchesFullBuild
+            generatedClassSource "\"b\"" "fun x -> float x + 0.5", RequiresRestart
+            generatedClassSource "\"c\"" "fun x -> x + 2", MatchesFullBuild
+        ]
+
+/// Array.sum is inline. A debug build calls a copy of it that IlxGen names after the line of the
+/// call, or with a hot reload name.
+let private inlineCopySource (lineAbove: string) (suffix: string) =
+    $"""module Sample.Probe
+{lineAbove}let numbers () = [| 1; 2; 3 |]
+
+let run () = string (Array.sum (numbers ())) + "{suffix}"
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``A line shift that renames the debug copy of an inline function requires a restart without hot reload names`` (useHotReloadNames: bool) =
+    // Without hot reload names the copy has a new name, and the session adds no compiler-generated
+    // method to a running type.
+    let shift =
+        if useHotReloadNames then MatchesFullBuild else RequiresRestart
+
+    runEditsAgainstFullBuilds
+        "InlineCopy"
+        useHotReloadNames
+        (inlineCopySource "" "|1")
+        [ inlineCopySource "// a line that moves the call of Array.sum\n" "|2", shift; inlineCopySource "" "|3", MatchesFullBuild ]
 #endif
