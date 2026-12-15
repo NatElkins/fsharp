@@ -103,14 +103,17 @@ module internal InProcessCompileTestHelpers =
             with :? IOException | :? UnauthorizedAccessException ->
                 ()
 
-    let withInProcessCompile (action: unit -> 'T) =
+    /// Sets the opt-in, or clears it, for the action, and then restores the value it had before.
+    let withInProcessCompileEnabled (enabled: bool) (action: unit -> 'T) =
         let original = Environment.GetEnvironmentVariable EnvironmentVariable
-        Environment.SetEnvironmentVariable(EnvironmentVariable, "1")
+        Environment.SetEnvironmentVariable(EnvironmentVariable, (if enabled then "1" else null))
 
         try
             action ()
         finally
             Environment.SetEnvironmentVariable(EnvironmentVariable, original)
+
+    let withInProcessCompile (action: unit -> 'T) = withInProcessCompileEnabled true action
 
     /// References the FSharp.Core build for .NET Core, which has the runtime async helpers.
     let withRuntimeAsyncCore (options: FSharpProjectOptions) =
@@ -1235,33 +1238,35 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
     [<Fact>]
     let ``Without the opt-in, EmitDelta refuses an edit that no build wrote`` () =
         withProjectDir "fcs-hotreload-inprocess-off" (fun projectDir ->
-            use project =
-                start (createChecker ()) projectDir "InProcessOff" [] (librarySource 0)
+            withInProcessCompileEnabled false (fun () ->
+                use project =
+                    start (createChecker ()) projectDir "InProcessOff" [] (librarySource 0)
 
-            let built = outputBytes project
-            save project (librarySource 1)
+                let built = outputBytes project
+                save project (librarySource 1)
 
-            match emit project with
-            | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
-            | other -> failwith $"Expected the stale output to be refused, got %A{other}"
+                match emit project with
+                | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
+                | other -> failwith $"Expected the stale output to be refused, got %A{other}"
 
-            Assert.Equal<byte[] list>(built, outputBytes project))
+                Assert.Equal<byte[] list>(built, outputBytes project)))
 
     [<Fact>]
     let ``A session that started without the opt-in leaves the output to the build when the opt-in is set later`` () =
         withProjectDir "fcs-hotreload-inprocess-off-at-start" (fun projectDir ->
-            use project =
-                start (createChecker ()) projectDir "InProcessOffAtStart" [ "--test:HotReloadDeltas" ] (librarySource 0)
+            withInProcessCompileEnabled false (fun () ->
+                use project =
+                    start (createChecker ()) projectDir "InProcessOffAtStart" [ "--test:HotReloadDeltas" ] (librarySource 0)
 
-            let built = outputBytes project
-            save project (librarySource 1)
+                let built = outputBytes project
+                save project (librarySource 1)
 
-            // The session optimized the checked values of its first check without the record that a compile needs.
-            match withInProcessCompile (fun () -> emit project) with
-            | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
-            | other -> failwith $"Expected the stale output to be refused, got %A{other}"
+                // The session optimized the checked values of its first check without the record that a compile needs.
+                match withInProcessCompile (fun () -> emit project) with
+                | Error(FSharpHotReloadError.DeltaEmissionFailed message) -> Assert.Contains("did not change", message)
+                | other -> failwith $"Expected the stale output to be refused, got %A{other}"
 
-            Assert.Equal<byte[] list>(built, outputBytes project))
+                Assert.Equal<byte[] list>(built, outputBytes project)))
 
     /// The source before the edit, an edit that the phases after type checking can reject, a later edit that
     /// fsc accepts, the extra options, and the change to the options of the project.
