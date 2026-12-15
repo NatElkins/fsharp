@@ -945,4 +945,40 @@ let ``A line shift that renames the debug copy of an inline function requires a 
         useHotReloadNames
         (inlineCopySource "" "|1")
         [ inlineCopySource "// a line that moves the call of Array.sum\n" "|2", shift; inlineCopySource "" "|3", MatchesFullBuild ]
+
+/// A.double and B.double give their copies one name and one signature, and run other code.
+let private swappedCallersSource (lineAbove: string) (first: string) (second: string) (suffix: string) =
+    $"""module Sample.Probe
+module A =
+    let inline double (x: ^T) : ^T = x + x
+module B =
+    let inline double (x: ^T) : ^T = x + x + x
+{lineAbove}let {first}
+let {second}
+let run () = string (f () + g ()) + "{suffix}"
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false, "")>]
+[<InlineData(true, "")>]
+[<InlineData(false, "// a line that moves the callers\n")>]
+[<InlineData(true, "// a line that moves the callers\n")>]
+let ``A debug copy that takes the code of another call never changes what an unchanged caller runs`` (useHotReloadNames: bool, lineAbove: string) =
+    // g moves above f and calls B.double. Its copy takes the name and ordinal of the running copy that f
+    // calls. f does not change, so it must call the copy that runs A.double. Without hot reload names the
+    // moved line renames the copies, and the session adds no compiler-generated method to a running type.
+    let swap =
+        if lineAbove = "" || useHotReloadNames then
+            MatchesFullBuild
+        else
+            RequiresRestart
+
+    runEditsAgainstFullBuilds
+        "SwappedCallers"
+        useHotReloadNames
+        (swappedCallersSource "" "f () = A.double 1" "g () = A.double 10" "|1")
+        [
+            swappedCallersSource lineAbove "g () = B.double 10" "f () = A.double 1" "|2", swap
+            swappedCallersSource "" "f () = A.double 1" "g () = A.double 10" "|3", MatchesFullBuild
+        ]
 #endif

@@ -113,6 +113,11 @@ let private currentHeapOffsets (baseline: HotReloadBaseline.FSharpEmitBaseline) 
 let private isClosureLikeName (name: string) =
     name.IndexOf('@') >= 0 && not (name.StartsWith("<", StringComparison.Ordinal))
 
+/// The copy of an inline function, with a line or a hot reload name: '<sum>__debug@4', '<sum>__debug@hotreload-1'.
+let private isInlineCopyName (name: string) =
+    name.StartsWith("<", StringComparison.Ordinal)
+    && name.IndexOf(">__debug@", StringComparison.Ordinal) > 0
+
 let private opCodes =
     lazy
         (let table = Dictionary<int, OpCode>()
@@ -1409,6 +1414,64 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         moved
 
+    // The code that the running module runs for a method, in a form that holds the 4 bytes of each token
+    // that the code refers to: methodCode for a method that a delta changed or added, else the original IL.
+    let runningCode row =
+        match baseline.Chain.ChangedCode.TryFind(tokenOf TableNames.Method row), baseline.Chain.AddedMethods.TryFind row with
+        | Some code, _ -> code
+        | None, Some addedMethod -> addedMethod.Code
+        | None, None when row <= originalRowCount baseline TableNames.Method ->
+            let definition =
+                originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
+
+            if definition.RelativeVirtualAddress = 0 then
+                [||]
+            else
+                nonNull (original.GetMethodBody(definition.RelativeVirtualAddress).GetILBytes())
+        | None, None -> [||]
+
+    let runningKeys =
+        lazy
+            (let keys = Dictionary<int, MethodDefinitionKey>()
+
+             for KeyValue(key, token) in baseline.Definitions.Methods do
+                 keys[token] <- key
+
+             keys)
+
+    let updatedCopies = HashSet<int>()
+
+    // The compiler names the copy of an inline function after the place of its call, so reordered source can
+    // give the copy that a running method calls the code of another call, while that method does not change.
+    // When the code of a copy changes, each running method whose code may refer to the copy takes its code
+    // from the edited compile too, so it calls the copy of its own call.
+    let queueCallersOfChangedCopies () =
+        let copies =
+            [
+                for method, _ in emitted.Values do
+                    let token = tokenOf TableNames.Method method.Row
+
+                    if method.Changed && isInlineCopyName method.Key.Name && updatedCopies.Add token then
+                        token
+            ]
+
+        if not copies.IsEmpty then
+            for row in 1 .. currentRowCount baseline TableNames.Method do
+                let token = tokenOf TableNames.Method row
+                let code = runningCode row
+
+                let refersToCopy copy =
+                    copy <> token
+                    && ReadOnlySpan(code).IndexOf(ReadOnlySpan(BitConverter.GetBytes(copy: int))) >= 0
+
+                if not (emitted.ContainsKey row) && List.exists refersToCopy copies then
+                    match runningKeys.Value.TryGetValue token with
+                    | true, key ->
+                        match freshDefinitions.Methods.TryFind key with
+                        | Some freshToken -> enqueueMethod (MetadataTokens.MethodDefinitionHandle(rowOf freshToken))
+                        | None -> refuse (BodyEditRefusal.MethodNotFound(describeMethod key))
+                    | _ -> refuse (BodyEditRefusal.MethodNotFound $"0x%08x{token}")
+
     member _.Run(updatedMethods: MethodDefinitionKey list) =
         for key in updatedMethods do
             match freshDefinitions.Methods.TryFind key, baseline.Definitions.Methods.TryFind key with
@@ -1418,8 +1481,14 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         for addedMethod in additions.Methods do
             enqueueMethod addedMethod.FreshHandle
 
-        while queue.Count > 0 do
-            emitMethod (queue.Dequeue())
+        let mutable draining = true
+
+        while draining do
+            while queue.Count > 0 do
+                emitMethod (queue.Dequeue())
+
+            queueCallersOfChangedCopies ()
+            draining <- queue.Count > 0
 
         let moved = checkCreatedClasses ()
 
