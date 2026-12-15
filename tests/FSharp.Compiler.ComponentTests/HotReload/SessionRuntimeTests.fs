@@ -49,9 +49,12 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
     let mutable references: string list = []
     let mutable extraOptions: string list = []
 
+    // Project rules, as an SDK build checks the project. A check with script rules leaves the output to
+    // the build even when FSHARP_HOTRELOAD_INPROCESS_COMPILE is set.
     let options () =
         { scriptOptions with
             SourceFiles = [| sourcePath |]
+            UseScriptResolutionRules = false
             OtherOptions =
                 [|
                     yield! [| "--target:library"; "--langversion:preview"; "--optimize-"; "--debug:portable"; "--deterministic"; $"--out:{outputPath}" |]
