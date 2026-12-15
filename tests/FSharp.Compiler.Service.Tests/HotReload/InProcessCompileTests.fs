@@ -1422,8 +1422,13 @@ let message () = Shared.describe [ {generation}; twice {generation} ] |> String.
             Assert.False(File.Exists untrackedOutput))
 
     /// An edit in the last file, after a file whose inline builder members give closures in every compile.
-    [<Fact>]
-    let ``An in-process edit after unchanged inline builder helpers writes the build output and the disk delta`` () =
+    /// IlxGen nests the closures of the builder's members in the type of the module, not of the class.
+    [<Theory>]
+    [<InlineData("")>]
+    [<InlineData("--test:HotReloadDeltas")>]
+    let ``An in-process edit after unchanged inline builder helpers writes the build output and the disk delta``
+        (option: string)
+        =
         withProjectDir "fcs-hotreload-inprocess-helpers" (fun root ->
             let diskDir = Path.Combine(root, "disk")
             let inProcessDir = Path.Combine(root, "inprocess")
@@ -1480,7 +1485,11 @@ module Markup =
                 $"namespace DslIsolation\n\nmodule Layout =\n    let heading () = \"{heading}\"\n"
 
             let options =
-                [ $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src" ]
+                [
+                    $"--pathmap:{diskDir}=/src,{inProcessDir}=/src,{Directory.GetCurrentDirectory()}=/src"
+                    if option <> "" then
+                        option
+                ]
 
             let startIn dir =
                 startProject false checker dir assemblyName options [ "Markup.fs", markup ] (layout "original")

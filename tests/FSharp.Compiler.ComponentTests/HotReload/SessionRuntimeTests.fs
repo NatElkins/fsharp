@@ -288,6 +288,66 @@ let ``A baseline without hot reload names requires a restart when closures move 
     Assert.Equal(expectedClosureEdit, applyAndRun closureEditSource)
 #endif
 
+#if NETCOREAPP
+/// Two classes whose members of one name return lambdas. IlxGen nests both closure classes in the
+/// type of the module, so their names follow the order of the classes. `made` holds closures that the
+/// baseline creates when it starts.
+let private twinClassesSource (firstBody: string) (swap: bool) =
+    let first = $"type First() =\n    member _.Make(x: int) : int -> int = fun y -> {firstBody}\n"
+    let second = "type Second() =\n    member _.Make(x: int) : int -> int = fun y -> x * y\n"
+    let types = if swap then second + "\n" + first else first + "\n" + second
+
+    $"""module Sample.Twin
+
+{types}
+let made: (int -> int) list = [ First().Make 1; Second().Make 3 ]
+
+let run () =
+    let held = made |> List.map (fun f -> string (f 10)) |> String.concat ","
+    string (First().Make 1 2) + "," + string (Second().Make 3 4) + "|" + held
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData("")>]
+[<InlineData("--test:HotReloadDeltas")>]
+let ``The lambda of a class member updates in place and a swap of classes requires a restart`` (option: string) =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let options = [ if option <> "" then option ]
+
+    let run (assembly: Assembly) =
+        assembly.GetType("Sample.Twin").GetMethod("run").Invoke(null, [||]) :?> string
+
+    let fullBuild (source: string) =
+        let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "TwinClasses", source)
+        project.Options <- options
+        project.Build()
+        run (project.LoadRunningCopy())
+
+    let baselineSource = twinClassesSource "x + y" false
+    let editedSource = twinClassesSource "x + y + 100" false
+    let swappedSource = twinClassesSource "x + y + 100" true
+    Assert.Equal("3,12|11,30", fullBuild baselineSource)
+    Assert.Equal("103,12|111,30", fullBuild editedSource)
+    Assert.Equal("103,12|111,30", fullBuild swappedSource)
+
+    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, "TwinClasses", baselineSource)
+    project.Options <- options
+    project.Build()
+    use session = startSession checker project
+    let assembly = project.LoadRunningCopy()
+
+    let delta = project.Edit(session, editedSource) |> expectDelta
+    apply assembly delta
+    session.Commit()
+    Assert.Equal("103,12|111,30", run assembly)
+
+    // After the swap, each closure name belongs to the lambda of the other class. The running closures
+    // in `made` cannot take the new code, so the session requires a restart.
+    project.Edit(session, swappedSource) |> expectRestart |> ignore
+    Assert.Equal("103,12|111,30", run assembly)
+#endif
+
 [<Theory>]
 [<InlineData("let helper (value: Shared.T) = 1\nlet getValue () = helper null + {0}")>]
 [<InlineData("let mutable shared: Shared.T = null\nlet getValue () = if isNull shared then {0} else 2")>]

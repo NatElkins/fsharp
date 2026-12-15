@@ -80,7 +80,9 @@ type LambdaOccurrenceExtraction =
 type MemberLambdaOccurrences =
     {
         /// The IL full name of the type that holds the member's method and closure classes. ValueNone
-        /// when that is not the member's declaring entity, as for an extension member.
+        /// when that is not the member's declaring entity: IlxGen nests the closures of an extension
+        /// member, or of a member of a class, record or union, in the type of the enclosing module or
+        /// in the startup class of the file.
         DeclaringType: string voption
         CompiledName: string
         Extraction: LambdaOccurrenceExtraction
@@ -493,7 +495,7 @@ let collectMemberLambdaOccurrences (g: TcGlobals) (withIdentities: bool) (Checke
 
         let declaringType =
             match var.TryDeclaringEntity with
-            | Parent tcref when not var.IsExtensionMember ->
+            | Parent tcref when tcref.IsModuleOrNamespace && not var.IsExtensionMember ->
                 try
                     ValueSome tcref.CompiledRepresentationForNamedType.FullName
                 with RecoverableException _ ->

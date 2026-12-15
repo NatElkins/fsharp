@@ -131,6 +131,31 @@ let ``A compile without the flag keeps line names and writes no lambda maps`` ()
     Assert.Equal(0, stateMapCount output.Pdb)
 
 [<Fact>]
+let ``Closures of class members nest in the module type under names that no other class shares`` () =
+    let source =
+        """
+module Sample
+
+type First() =
+    member _.Make(x: int) : int -> int = fun y -> x + y
+    member inline _.Scale(x: int) : int -> int = fun y -> x * y
+
+type Second() =
+    member _.Make(x: int) : int -> int = fun y -> x - y
+
+let run () = First().Make 1 2, First().Scale 3 4, Second().Make 5 6
+"""
+
+    let output = hotReloadCompile [] source |> outputOf
+    let names = typeNames output.Image
+    let makeClosures = names |> List.filter _.StartsWith("Make@", StringComparison.Ordinal)
+
+    Assert.Equal(2, makeClosures.Length)
+    Assert.Equal(makeClosures.Length, (List.distinct makeClosures).Length)
+    Assert.DoesNotContain(names, (fun name -> name.IndexOf("@hotreload#", StringComparison.Ordinal) >= 0))
+    Assert.False(hasLineNumberedName names, $"%A{names}")
+
+[<Fact>]
 let ``The same source gives the same image and PDB`` () =
     let directory = TestFramework.createTemporaryDirectory ()
     let first = compileIn directory hotReloadOptions sample |> outputOf
