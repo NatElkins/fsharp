@@ -96,13 +96,19 @@ type private Project(checker: FSharpChecker, directory: string, name: string, so
 
 #if NETCOREAPP
     /// Copies the build output to a path that later builds do not replace, and loads it in its own
-    /// context, so builds of one assembly name can run side by side.
+    /// context, so builds of one assembly name can run side by side. The context does not look beside
+    /// the assembly for a reference, so it loads the references first.
     member _.LoadRunningCopy() =
         let runningPath = Path.Combine(directory, "running", Path.GetFileName outputPath)
         Directory.CreateDirectory(Path.GetDirectoryName runningPath) |> ignore
         File.Copy(outputPath, runningPath, true)
         File.Copy(Path.ChangeExtension(outputPath, ".pdb"), Path.ChangeExtension(runningPath, ".pdb"), true)
-        AssemblyLoadContext($"hot-reload-{Guid.NewGuid():N}").LoadFromAssemblyPath runningPath
+        let context = AssemblyLoadContext($"hot-reload-{Guid.NewGuid():N}")
+
+        for reference in references do
+            context.LoadFromAssemblyPath reference |> ignore
+
+        context.LoadFromAssemblyPath runningPath
 #endif
 
 let private createChecker () =
@@ -814,9 +820,31 @@ type private FullBuildExpectation =
     /// The session requires a restart and the running assembly keeps its last committed result.
     | RequiresRestart
 
-/// Builds the baseline with the option, starts a session on it, sends each edit through the same
-/// build, and compares `Sample.Probe.run` of the running assembly with a full build of the edit.
-let private runEditsAgainstFullBuilds (name: string) (useHotReloadNames: bool) (baselineSource: string) (edits: (string * FullBuildExpectation) list) =
+let private allCapabilities =
+    [
+        "Baseline"
+        "AddMethodToExistingType"
+        "AddStaticFieldToExistingType"
+        "AddInstanceFieldToExistingType"
+        "NewTypeDefinition"
+        "ChangeCustomAttributes"
+        "UpdateParameters"
+        "GenericUpdateMethod"
+        "GenericAddMethodToExistingType"
+        "GenericAddFieldToExistingType"
+    ]
+
+/// Builds the baseline with the option and the references, starts a session with the capabilities on it,
+/// sends each edit through the same build, and compares `Sample.Probe.run` of the running assembly with a
+/// full build of the edit.
+let private runEditsAgainstFullBuildsWith
+    (references: string list)
+    (capabilities: string list)
+    (name: string)
+    (useHotReloadNames: bool)
+    (baselineSource: string)
+    (edits: (string * FullBuildExpectation) list)
+    =
     requireRuntimeUpdates ()
     let checker = createChecker ()
     let options = if useHotReloadNames then [ "--test:HotReloadDeltas" ] else []
@@ -825,29 +853,18 @@ let private runEditsAgainstFullBuilds (name: string) (useHotReloadNames: bool) (
         assembly.GetType("Sample.Probe").GetMethod("run").Invoke(null, [||]) :?> string
 
     let fullBuild (source: string) =
-        let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, source, Options = options)
+        let project =
+            Project(checker, TestFramework.createTemporaryDirectory().FullName, name, source, Options = options, References = references)
+
         project.Build()
         run (project.LoadRunningCopy())
 
-    let project = Project(checker, TestFramework.createTemporaryDirectory().FullName, name, baselineSource, Options = options)
+    let project =
+        Project(checker, TestFramework.createTemporaryDirectory().FullName, name, baselineSource, Options = options, References = references)
+
     project.Build()
 
-    use session =
-        startSessionWith
-            checker
-            project
-            [
-                "Baseline"
-                "AddMethodToExistingType"
-                "AddStaticFieldToExistingType"
-                "AddInstanceFieldToExistingType"
-                "NewTypeDefinition"
-                "ChangeCustomAttributes"
-                "UpdateParameters"
-                "GenericUpdateMethod"
-                "GenericAddMethodToExistingType"
-                "GenericAddFieldToExistingType"
-            ]
+    use session = startSessionWith checker project capabilities
 
     let assembly = project.LoadRunningCopy()
     let mutable expected = fullBuild baselineSource
@@ -862,6 +879,9 @@ let private runEditsAgainstFullBuilds (name: string) (useHotReloadNames: bool) (
         | RequiresRestart -> project.Edit(session, source) |> expectRestart |> ignore
 
         Assert.Equal(expected, run assembly)
+
+let private runEditsAgainstFullBuilds name useHotReloadNames baselineSource edits =
+    runEditsAgainstFullBuildsWith [] allCapabilities name useHotReloadNames baselineSource edits
 
 /// A byte literal, a constant array and a quotation keep their data in FieldRVA fields that IlxGen
 /// names after a source line. `run` reads the array without Array.sum, whose debug copy IlxGen
@@ -997,4 +1017,130 @@ let ``A debug copy that takes the code of another call never changes what an unc
             swappedCallersSource lineAbove (call "g" "B" 10) (call "f" "A" 1) "|2", swap
             swappedCallersSource "" (call "f" "A" 1) (call "g" "A" 10) "|3", MatchesFullBuild
         ]
+
+/// Inline functions of another assembly. A copy of one of them has no sequence points, so no line edit
+/// shows that a moved call gave the copy the code of another function. A.double and B.double give their
+/// copies one name, one signature and one size, and so do A.pick and B.pick.
+let private hiddenLibrary () =
+    let directory = TestFramework.createTemporaryDirectory().FullName
+
+    let library =
+        Project(
+            createChecker (),
+            directory,
+            "Hidden",
+            """namespace Hidden
+module A =
+    let inline double (x: ^T) : ^T = x + x
+    let inline pick (_: 'T) (n: ^N) : ^N = n + n
+module B =
+    let inline double (x: ^T) : ^T = x * x
+    let inline pick (_: 'T) (n: ^N) : ^N = n * n
+"""
+        )
+
+    library.Build()
+    Path.Combine(directory, "Hidden.dll")
+
+let private hiddenCallersSource (first: string) (second: string) (suffix: string) =
+    $"""module Sample.Probe
+let {first}
+let {second}
+let run () = string (f () + g ()) + "{suffix}"
+"""
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false, false)>]
+[<InlineData(true, false)>]
+[<InlineData(false, true)>]
+[<InlineData(true, true)>]
+let ``A debug copy of an inline function of another assembly never changes what an unchanged caller runs``
+    (useHotReloadNames: bool, generic: bool)
+    =
+    // g moves above f and calls B's function. Its copy takes the name of the running copy that f calls, and
+    // neither copy has a sequence point. f does not change, so it must call a copy that runs A's function.
+    let call caller (inlineModule: string) argument =
+        if generic then
+            $"{caller} (x: 'a) = Hidden.{inlineModule}.pick x {argument}"
+        else
+            $"{caller} () = Hidden.{inlineModule}.double {argument}"
+
+    runEditsAgainstFullBuildsWith
+        [ hiddenLibrary () ]
+        allCapabilities
+        "HiddenCallers"
+        useHotReloadNames
+        (hiddenCallersSource (call "f" "A" 1) (call "g" "A" 10) "|1")
+        [
+            hiddenCallersSource (call "g" "B" 10) (call "f" "A" 1) "|2", MatchesFullBuild
+            hiddenCallersSource (call "f" "A" 1) (call "g" "A" 10) "|3", MatchesFullBuild
+        ]
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``A debug copy of an inline function of another assembly runs the function that its caller now calls``
+    (useHotReloadNames: bool)
+    =
+    // f calls B.double instead of A.double. Its code still calls the same copy, which must run B.double.
+    runEditsAgainstFullBuildsWith
+        [ hiddenLibrary () ]
+        [ "Baseline" ]
+        "HiddenSwitch"
+        useHotReloadNames
+        (hiddenCallersSource "f () = Hidden.A.double 3" "g () = 10" "|1")
+        [
+            hiddenCallersSource "f () = Hidden.B.double 3" "g () = 10" "|2", MatchesFullBuild
+            hiddenCallersSource "f () = Hidden.A.double 3" "g () = 10" "|3", MatchesFullBuild
+        ]
+
+[<TheoryForNETCOREAPP>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``A generic caller of a changed debug copy needs the generic update capability`` (useHotReloadNames: bool) =
+    requireRuntimeUpdates ()
+    let checker = createChecker ()
+    let library = hiddenLibrary ()
+    let options = if useHotReloadNames then [ "--test:HotReloadDeltas" ] else []
+
+    let source (first: string) (second: string) (suffix: string) =
+        $"""module Sample.Probe
+let {first}
+let {second}
+let run () = string (f "s" + g ()) + "{suffix}"
+"""
+
+    let project =
+        Project(
+            checker,
+            TestFramework.createTemporaryDirectory().FullName,
+            "GenericCaller",
+            source "f (x: 'a) = Hidden.A.double 1" "g () = Hidden.A.double 10" "|1",
+            Options = options,
+            References = [ library ]
+        )
+
+    project.Build()
+    use session = startSessionWith checker project [ "Baseline" ]
+    let assembly = project.LoadRunningCopy()
+
+    let run () =
+        assembly.GetType("Sample.Probe").GetMethod("run").Invoke(null, [||]) :?> string
+
+    Assert.Equal("22|1", run ())
+
+    // g does not need the capability, but f calls the copy that g's call takes, and f is generic.
+    project.Edit(session, source "g () = Hidden.B.double 10" "f (x: 'a) = Hidden.A.double 1" "|2")
+    |> expectCapabilityRefusal "GenericUpdateMethod"
+
+    Assert.Equal("22|1", run ())
+
+    // The refusal staged nothing, so an edit of run alone applies to the running code.
+    let delta =
+        project.Edit(session, source "f (x: 'a) = Hidden.A.double 1" "g () = Hidden.A.double 10" "|3")
+        |> expectDelta
+
+    apply assembly delta
+    session.Commit()
+    Assert.Equal("22|3", run ())
 #endif

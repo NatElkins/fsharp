@@ -1223,6 +1223,33 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
         | ValueSome edit -> attributeEdits.Add(row, edit)
         | ValueNone -> ()
 
+    // A copy of an inline function of another assembly has no sequence points, so no line edit queues it, and
+    // the semantic edit never names a copy. A moved call can still give it the code of another function with
+    // the same name. Each running copy that a method of the delta calls is queued, so that its code is compared
+    // with the code it runs.
+    let queueCalledCopy (freshToken: int) =
+        let called =
+            match tableOf freshToken with
+            | 0x06 -> ValueSome(MetadataTokens.MethodDefinitionHandle(rowOf freshToken))
+            | 0x2B ->
+                let instantiated =
+                    freshReader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(rowOf freshToken)).Method
+
+                if instantiated.Kind = HandleKind.MethodDefinition then
+                    ValueSome(MethodDefinitionHandle.op_Explicit instantiated)
+                else
+                    ValueNone
+            | _ -> ValueNone
+
+        match called with
+        | ValueSome handle when
+            not (queuedMethods.Contains handle)
+            && isInlineCopyName (freshReader.GetString(freshReader.GetMethodDefinition(handle).Name))
+            && baseline.Definitions.Methods.ContainsKey(methodDefinitionKey freshReader handle)
+            ->
+            enqueueMethod handle
+        | _ -> ()
+
     let emitMethod (freshHandle: MethodDefinitionHandle) =
         let key = methodDefinitionKey freshReader freshHandle
         let name = describeMethod key
@@ -1312,6 +1339,7 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
                 let remapEntity freshToken =
                     definedType freshReader freshToken |> ValueOption.iter (uses.Add >> ignore)
+                    queueCalledCopy freshToken
                     references.Entity freshToken
 
                 let il =
