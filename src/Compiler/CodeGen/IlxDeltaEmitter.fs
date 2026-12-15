@@ -1414,22 +1414,6 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
         moved
 
-    // The code that the running module runs for a method, in a form that holds the 4 bytes of each token
-    // that the code refers to: methodCode for a method that a delta changed or added, else the original IL.
-    let runningCode row =
-        match baseline.Chain.ChangedCode.TryFind(tokenOf TableNames.Method row), baseline.Chain.AddedMethods.TryFind row with
-        | Some code, _ -> code
-        | None, Some addedMethod -> addedMethod.Code
-        | None, None when row <= originalRowCount baseline TableNames.Method ->
-            let definition =
-                originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
-
-            if definition.RelativeVirtualAddress = 0 then
-                [||]
-            else
-                nonNull (original.GetMethodBody(definition.RelativeVirtualAddress).GetILBytes())
-        | None, None -> [||]
-
     let runningKeys =
         lazy
             (let keys = Dictionary<int, MethodDefinitionKey>()
@@ -1441,30 +1425,70 @@ type private Emission(request: MethodBodyDeltaRequest, original: PEReader, fresh
 
     let updatedCopies = HashSet<int>()
 
+    // A token that code refers to occurs in it as 4 bytes, so a pattern that does not occur is no reference.
+    let refersToAny (code: ReadOnlySpan<byte>, patterns: byte[] list) =
+        let mutable remaining = patterns
+        let mutable found = false
+
+        while not found && not remaining.IsEmpty do
+            found <- code.IndexOf(ReadOnlySpan remaining.Head) >= 0
+            remaining <- remaining.Tail
+
+        found
+
+    // The body of an original method, where it lies in the running image.
+    let originalBody (definition: MethodDefinition) =
+        let rva = definition.RelativeVirtualAddress
+        let headers = original.PEHeaders
+        let section = headers.SectionHeaders[headers.GetContainingSectionIndex rva]
+        ReadOnlySpan(baseline.Image, section.PointerToRawData + rva - section.VirtualAddress, original.GetMethodBody(rva).Size)
+
     // The compiler names the copy of an inline function after the place of its call, so reordered source can
     // give the copy that a running method calls the code of another call, while that method does not change.
     // When the code of a copy changes, each running method whose code may refer to the copy takes its code
     // from the edited compile too, so it calls the copy of its own call.
     let queueCallersOfChangedCopies () =
-        let copies =
-            [
-                for method, _ in emitted.Values do
-                    let token = tokenOf TableNames.Method method.Row
+        let copies = HashSet<int>()
 
-                    if method.Changed && isInlineCopyName method.Key.Name && updatedCopies.Add token then
-                        token
-            ]
+        for method, _ in emitted.Values do
+            let token = tokenOf TableNames.Method method.Row
 
-        if not copies.IsEmpty then
+            if method.Changed && isInlineCopyName method.Key.Name && updatedCopies.Add token then
+                copies.Add token |> ignore
+
+        if copies.Count > 0 then
+            // methodCode writes a generic call with the token of the method, so the code that a delta wrote
+            // holds the copy's token. The original IL holds the token of the instantiation instead.
+            let written = [ for copy in copies -> BitConverter.GetBytes copy ]
+
+            let originalPatterns =
+                [
+                    yield! written
+                    for row in 1 .. originalRowCount baseline TableNames.MethodSpec do
+                        let instantiation =
+                            originalReader.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle row)
+
+                        if copies.Contains(entityToken instantiation.Method) then
+                            BitConverter.GetBytes(tokenOf TableNames.MethodSpec row)
+                ]
+
             for row in 1 .. currentRowCount baseline TableNames.Method do
                 let token = tokenOf TableNames.Method row
-                let code = runningCode row
 
-                let refersToCopy copy =
-                    copy <> token
-                    && ReadOnlySpan(code).IndexOf(ReadOnlySpan(BitConverter.GetBytes(copy: int))) >= 0
+                let callsCopy =
+                    not (emitted.ContainsKey row)
+                    && match baseline.Chain.ChangedCode.TryFind token, baseline.Chain.AddedMethods.TryFind row with
+                       | Some code, _ -> refersToAny (ReadOnlySpan code, written)
+                       | None, Some addedMethod -> refersToAny (ReadOnlySpan addedMethod.Code, written)
+                       | None, None when row <= originalRowCount baseline TableNames.Method ->
+                           let definition =
+                               originalReader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle row)
 
-                if not (emitted.ContainsKey row) && List.exists refersToCopy copies then
+                           definition.RelativeVirtualAddress <> 0
+                           && refersToAny (originalBody definition, originalPatterns)
+                       | None, None -> false
+
+                if callsCopy then
                     match runningKeys.Value.TryGetValue token with
                     | true, key ->
                         match freshDefinitions.Methods.TryFind key with

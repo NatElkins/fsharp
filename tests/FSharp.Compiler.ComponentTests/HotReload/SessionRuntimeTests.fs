@@ -946,26 +946,36 @@ let ``A line shift that renames the debug copy of an inline function requires a 
         (inlineCopySource "" "|1")
         [ inlineCopySource "// a line that moves the call of Array.sum\n" "|2", shift; inlineCopySource "" "|3", MatchesFullBuild ]
 
-/// A.double and B.double give their copies one name and one signature, and run other code.
+/// A.double and B.double give their copies one name and one signature, and run other code. So do A.pick
+/// and B.pick, whose copy in a generic caller is a generic method that the caller calls through an
+/// instantiation.
 let private swappedCallersSource (lineAbove: string) (first: string) (second: string) (suffix: string) =
     $"""module Sample.Probe
 module A =
     let inline double (x: ^T) : ^T = x + x
+    let inline pick (_: 'T) (n: ^N) : ^N = n + n
 module B =
     let inline double (x: ^T) : ^T = x + x + x
+    let inline pick (_: 'T) (n: ^N) : ^N = n + n + n
 {lineAbove}let {first}
 let {second}
 let run () = string (f () + g ()) + "{suffix}"
 """
 
 [<TheoryForNETCOREAPP>]
-[<InlineData(false, "")>]
-[<InlineData(true, "")>]
-[<InlineData(false, "// a line that moves the callers\n")>]
-[<InlineData(true, "// a line that moves the callers\n")>]
-let ``A debug copy that takes the code of another call never changes what an unchanged caller runs`` (useHotReloadNames: bool, lineAbove: string) =
-    // g moves above f and calls B.double. Its copy takes the name and ordinal of the running copy that f
-    // calls. f does not change, so it must call the copy that runs A.double. Without hot reload names the
+[<InlineData(false, "", false)>]
+[<InlineData(true, "", false)>]
+[<InlineData(false, "// a line that moves the callers\n", false)>]
+[<InlineData(true, "// a line that moves the callers\n", false)>]
+[<InlineData(false, "", true)>]
+[<InlineData(true, "", true)>]
+[<InlineData(false, "// a line that moves the callers\n", true)>]
+[<InlineData(true, "// a line that moves the callers\n", true)>]
+let ``A debug copy that takes the code of another call never changes what an unchanged caller runs``
+    (useHotReloadNames: bool, lineAbove: string, generic: bool)
+    =
+    // g moves above f and calls B's function. Its copy takes the name and ordinal of the running copy that f
+    // calls. f does not change, so it must call the copy that runs A's function. Without hot reload names the
     // moved line renames the copies, and the session adds no compiler-generated method to a running type.
     let swap =
         if lineAbove = "" || useHotReloadNames then
@@ -973,12 +983,18 @@ let ``A debug copy that takes the code of another call never changes what an unc
         else
             RequiresRestart
 
+    let call caller (inlineModule: string) argument =
+        if generic then
+            $"{caller} (x: 'a) = {inlineModule}.pick x {argument}"
+        else
+            $"{caller} () = {inlineModule}.double {argument}"
+
     runEditsAgainstFullBuilds
         "SwappedCallers"
         useHotReloadNames
-        (swappedCallersSource "" "f () = A.double 1" "g () = A.double 10" "|1")
+        (swappedCallersSource "" (call "f" "A" 1) (call "g" "A" 10) "|1")
         [
-            swappedCallersSource lineAbove "g () = B.double 10" "f () = A.double 1" "|2", swap
-            swappedCallersSource "" "f () = A.double 1" "g () = A.double 10" "|3", MatchesFullBuild
+            swappedCallersSource lineAbove (call "g" "B" 10) (call "f" "A" 1) "|2", swap
+            swappedCallersSource "" (call "f" "A" 1) (call "g" "A" 10) "|3", MatchesFullBuild
         ]
 #endif
