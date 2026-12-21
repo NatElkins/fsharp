@@ -1,10 +1,5 @@
 name: Hot Reload Prebuilt SDK
 
-# Manually-dispatched: builds the F#-hot-reload compiler + the F#-aware SDK on each OS, syncs the
-# compiler into the SDK redist, and publishes the runnable SDK as a GitHub Release asset. Lives on
-# the fork's default branch so it is dispatchable, but it builds the feature branches (hot-reload-v2
-# and fsharp-hotreload-watch-v2) and never touches the review PR.
-
 on:
   workflow_dispatch:
     inputs:
@@ -12,13 +7,8 @@ on:
         description: "Release tag to publish the binaries to"
         required: true
         default: "hot-reload-preview"
-  # Auto-refresh: on a schedule, rebuild ONLY if hot-reload-v2 or fsharp-hotreload-watch-v2 moved
-  # since the last publish. Cheap when nothing changed (just the `check` job runs, ~30s). Tune the
-  # cadence by editing the cron below.
   schedule:
-    - cron: "0 */3 * * *"
-  # Instant trigger you can fire from anywhere (e.g. after pushing):
-  #   gh api repos/NatElkins/fsharp/dispatches -f event_type=rebuild-binaries
+    - cron: "17 8 * * *"
   repository_dispatch:
     types: [rebuild-binaries]
 
