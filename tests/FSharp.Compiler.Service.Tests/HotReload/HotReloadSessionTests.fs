@@ -713,6 +713,159 @@ let appValue () = "app generation {generation}: " + SessionLib.libValue ()
             session.Commit())
 
     [<Fact>]
+    let ``Discard waits for an overlapping emit and clears its pending update`` () =
+        withProjectDir "fcs-hotreload-session-overlap-discard" (fun projectDir ->
+            let fsPath = Path.Combine(projectDir, "Library.fs")
+            let dllPath = Path.Combine(projectDir, "Library.dll")
+            File.WriteAllText(fsPath, libSource 0)
+
+            let checker = createChecker ()
+            let options = prepareProjectOptions checker fsPath dllPath (libSource 0) []
+            compileProject checker options
+
+            use entered = new ManualResetEventSlim()
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable pauseCheck = false
+
+            use session =
+                new FSharpHotReloadSession(
+                    (fun snapshot opName ->
+                        async {
+                            if pauseCheck then
+                                entered.Set()
+                                do! Async.AwaitTask release.Task
+
+                            return! checker.ParseAndCheckProject(snapshot, userOpName = opName)
+                        }),
+                    (fun _ -> Some dllPath),
+                    EditAndContinueCapabilities.BaselineOnly
+                )
+
+            addProjectOrFail session (createProjectSnapshot options)
+            writeAndCompile checker fsPath options (libSource 1)
+            let snapshot = createProjectSnapshot options
+            pauseCheck <- true
+            let emit = Async.StartImmediateAsTask(session.EmitDelta snapshot)
+
+            let discarded = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let discard =
+                Thread(ThreadStart(fun () ->
+                    try
+                        session.Discard()
+                        discarded.SetResult()
+                    with ex ->
+                        discarded.SetException ex))
+
+            discard.IsBackground <- true
+
+            try
+                Assert.True(entered.Wait(TimeSpan.FromSeconds 10.0))
+                discard.Start()
+
+                // Discard either returns or waits for the emit. Release the emit only after one of
+                // these outcomes, so the test does not depend on a delay or compiler speed.
+                Assert.True(
+                    SpinWait.SpinUntil(
+                        (fun () -> discarded.Task.IsCompleted || discard.ThreadState.HasFlag(ThreadState.WaitSleepJoin)),
+                        TimeSpan.FromSeconds 10.0
+                    )
+                )
+            finally
+                release.SetResult()
+
+            match emit.GetAwaiter().GetResult() with
+            | Ok delta -> Assert.NotEmpty(delta.UpdatedMethods)
+            | Error error -> failwithf "EmitDelta failed: %A" error
+
+            Assert.True(discarded.Task.Wait(TimeSpan.FromSeconds 10.0))
+            Assert.True((projectViewOrFail session snapshot).Project.Pending.IsNone)
+
+            pauseCheck <- false
+            let retry = emitOrFail session snapshot
+            Assert.NotEmpty(retry.UpdatedMethods))
+
+    [<Fact>]
+    let ``Cancelled session requests do not wait for the active operation`` () =
+        let checker = createChecker ()
+        use session = checker.CreateHotReloadSession()
+        let options = checker.GetProjectOptionsFromCommandLineArgs("Cancelled.fsproj", [||])
+        let snapshot = createProjectSnapshot options
+        use entered = new ManualResetEventSlim()
+        use release = new ManualResetEventSlim()
+        use cancellation = new CancellationTokenSource()
+
+        let active =
+            Task.Run(fun () ->
+                session.UpdateCapabilities(seq {
+                    entered.Set()
+                    release.Wait()
+                    yield "Baseline"
+                }))
+
+        try
+            Assert.True(entered.Wait(TimeSpan.FromSeconds 10.0))
+            let pending = Async.StartImmediateAsTask(session.AddProject snapshot, cancellationToken = cancellation.Token)
+            Assert.False(pending.IsCompleted)
+            cancellation.Cancel()
+
+            let completed = Task.WhenAny(pending :> Task, Task.Delay(TimeSpan.FromSeconds 10.0)).GetAwaiter().GetResult()
+            Assert.Same(pending, completed)
+            Assert.ThrowsAny<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult() |> ignore)
+            |> ignore
+        finally
+            release.Set()
+            active.GetAwaiter().GetResult()
+
+        session.UpdateCapabilities [ "Baseline" ]
+        Assert.Empty(session.ProjectIdentifiers)
+
+    [<Fact>]
+    let ``Disposal rejects requests that already wait for an active operation`` () =
+        let checker = createChecker ()
+        use session = checker.CreateHotReloadSession()
+        let options = checker.GetProjectOptionsFromCommandLineArgs("Disposed.fsproj", [||])
+        let snapshot = createProjectSnapshot options
+        use entered = new ManualResetEventSlim()
+        use release = new ManualResetEventSlim()
+
+        let active =
+            Task.Run(fun () ->
+                session.UpdateCapabilities(seq {
+                    entered.Set()
+                    release.Wait()
+                    yield "Baseline"
+                }))
+
+        try
+            Assert.True(entered.Wait(TimeSpan.FromSeconds 10.0))
+            let pending = Async.StartImmediateAsTask(session.AddProject snapshot)
+            Assert.False(pending.IsCompleted)
+
+            let dispose = Task.Run(fun () -> (session :> IDisposable).Dispose())
+
+            let isDisposed () =
+                try
+                    session.ProjectIdentifiers |> ignore
+                    false
+                with :? ObjectDisposedException ->
+                    true
+
+            Assert.True(SpinWait.SpinUntil(isDisposed, TimeSpan.FromSeconds 10.0))
+            release.Set()
+
+            let completed = Task.WhenAny(pending :> Task, Task.Delay(TimeSpan.FromSeconds 10.0)).GetAwaiter().GetResult()
+            Assert.Same(pending, completed)
+            Assert.Throws<ObjectDisposedException>(fun () -> pending.GetAwaiter().GetResult() |> ignore)
+            |> ignore
+
+            Assert.True(dispose.Wait(TimeSpan.FromSeconds 10.0))
+            Assert.Throws<ObjectDisposedException>(fun () -> session.Commit()) |> ignore
+        finally
+            release.Set()
+            active.GetAwaiter().GetResult()
+
+    [<Fact>]
     let ``An edit that only moves code recompiles each method whose sequence points changed`` () =
         withProjectDir "fcs-hotreload-session-moved-code" (fun projectDir ->
             let fsPath = Path.Combine(projectDir, "Library.fs")

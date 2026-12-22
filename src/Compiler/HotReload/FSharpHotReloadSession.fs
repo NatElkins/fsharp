@@ -6,6 +6,7 @@ open System
 open System.Collections.Generic
 open System.Security.Cryptography
 open System.Threading
+open System.Threading.Tasks
 
 open Internal.Utilities.Library
 open FSharp.Compiler.Diagnostics
@@ -129,8 +130,9 @@ module internal FSharpHotReloadPublicMapping =
 /// A hot reload (Edit and Continue) session, the F# analogue of Roslyn's <c>DebuggingSession</c>.
 /// One instance per host session (a <c>dotnet watch</c> run, a debug session), created with
 /// <c>FSharpChecker.CreateHotReloadSession</c>. The session holds the committed state of each
-/// project, keyed by <c>FSharpProjectIdentifier</c>, plus session-wide runtime capabilities and
-/// active statements. Sessions are independent: disposing one ends only that session.
+/// project, keyed by <c>FSharpProjectIdentifier</c>, plus session-wide runtime capabilities.
+/// Mutating operations on a session run one at a time.
+/// Sessions are independent: disposing one ends only that session.
 /// </summary>
 [<Experimental("This FCS API is experimental and subject to change.")>]
 [<Sealed; AutoSerializable(false)>]
@@ -146,7 +148,7 @@ type FSharpHotReloadSession
     do store.SetCapabilities capabilities
 
     let mutable disposed = 0
-    let lifecycleGate = obj ()
+    let operationGate = new SemaphoreSlim(1, 1)
 
     // Output paths given to AddProject, used before the path from the snapshot's options.
     let outputPathOverrides = Dictionary<HotReloadProjectKey, string>()
@@ -165,13 +167,60 @@ type FSharpHotReloadSession
         HotReloadProjectKey.Project(identifier.ProjectFileName, outputFileName)
 
     let resolveOutputPath key projectSnapshot =
-        match lock lifecycleGate (fun () -> outputPathOverrides.TryGetValue key) with
+        match outputPathOverrides.TryGetValue key with
         | true, path -> Some path
         | false, _ -> tryGetOutputPath projectSnapshot
 
     let ensureNotDisposed () =
         if Volatile.Read(&disposed) = 1 then
             raise (ObjectDisposedException(nameof FSharpHotReloadSession))
+
+    // Store mutations are atomic, but a session operation also reads the build and computes a delta.
+    // Serialize those operations so commit or discard cannot finish before an earlier emit stages its update.
+    let runSerializedAsync (operation: Async<'T>) =
+        async {
+            ensureNotDisposed ()
+            let! cancellationToken = Async.CancellationToken
+            let mutable acquisition = ValueNone
+
+            try
+                let pending = operationGate.WaitAsync(cancellationToken)
+                acquisition <- ValueSome pending
+                do! Async.AwaitTask pending
+                ensureNotDisposed ()
+                let! result = operation
+                ensureNotDisposed ()
+                return result
+            finally
+                match acquisition with
+                | ValueNone -> ()
+                | ValueSome acquisition ->
+                    // Cancellation can interrupt Async.AwaitTask even after the semaphore grants the permit.
+                    // Release a successful acquisition, including one that completes during cancellation.
+                    match acquisition.Status with
+                    | TaskStatus.RanToCompletion -> operationGate.Release() |> ignore
+                    | TaskStatus.Canceled
+                    | TaskStatus.Faulted -> ()
+                    | _ ->
+                        acquisition.ContinueWith(
+                            Action<Task>(fun _ -> operationGate.Release() |> ignore),
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnRanToCompletion
+                            ||| TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default
+                        )
+                        |> ignore
+        }
+
+    let runSerialized (operation: unit -> 'T) =
+        ensureNotDisposed ()
+        operationGate.Wait()
+
+        try
+            ensureNotDisposed ()
+            operation ()
+        finally
+            operationGate.Release() |> ignore
 
     let computeTrackedInputs (projectSnapshot: FSharpProjectSnapshot) =
         TrackedInputs.compute projectSnapshot.ProjectFileName projectSnapshot.ProjectConfig.OtherOptions
@@ -241,7 +290,6 @@ type FSharpHotReloadSession
     /// <param name="userOpName">An optional string used for tracing compiler operations associated with this request.</param>
     member _.AddProject(projectSnapshot: FSharpProjectSnapshot, ?outputPath: string, ?userOpName: string) =
         async {
-            ensureNotDisposed ()
             let opName = defaultArg userOpName "Unknown"
 
             use _ =
@@ -280,17 +328,15 @@ type FSharpHotReloadSession
                             Output = observe image trackedInputs
                         }
 
-                    // AddProject completes asynchronously. Dispose must not race the registration.
-                    lock lifecycleGate (fun () ->
-                        ensureNotDisposed ()
+                    ensureNotDisposed ()
 
-                        if outputPath.IsSome then
-                            outputPathOverrides[key] <- path
+                    if outputPath.IsSome then
+                        outputPathOverrides[key] <- path
 
-                        store.AddProject(key, generation))
-
+                    store.AddProject(key, generation)
                     return Ok()
         }
+        |> runSerializedAsync
 
     /// <summary>
     /// Emits a metadata, IL and PDB delta for the project from its rebuilt output, compared with the
@@ -305,7 +351,6 @@ type FSharpHotReloadSession
     /// <param name="userOpName">An optional string used for tracing compiler operations associated with this request.</param>
     member _.EmitDelta(projectSnapshot: FSharpProjectSnapshot, ?userOpName: string) =
         async {
-            ensureNotDisposed ()
             let opName = defaultArg userOpName "Unknown"
 
             use _ =
@@ -365,22 +410,19 @@ type FSharpHotReloadSession
                     | Error message ->
                         return Error(FSharpHotReloadError.DeltaEmissionFailed $"Failed to emit a hot reload delta: {message}")
         }
+        |> runSerializedAsync
 
     /// <summary>
     /// Commits ALL pending project updates (Roslyn's <c>CommitSolutionUpdate</c>): the runtime
     /// applied them. Does nothing when no update is pending.
     /// </summary>
-    member _.Commit() =
-        ensureNotDisposed ()
-        store.CommitAll()
+    member _.Commit() = runSerialized store.CommitAll
 
     /// <summary>
     /// Discards ALL pending project updates (Roslyn's <c>DiscardSolutionUpdate</c>): the host did
     /// not apply them, so the next emit compares with the unchanged committed state.
     /// </summary>
-    member _.Discard() =
-        ensureNotDisposed ()
-        store.DiscardAll()
+    member _.Discard() = runSerialized store.DiscardAll
 
     /// <summary>
     /// Replaces the session-wide runtime capabilities, for example after the target process
@@ -388,8 +430,7 @@ type FSharpHotReloadSession
     /// </summary>
     /// <param name="capabilities">Runtime capability names (for example <c>GenericUpdateMethod</c>); unknown names are ignored.</param>
     member _.UpdateCapabilities(capabilities: string seq) =
-        ensureNotDisposed ()
-        store.SetCapabilities(EditAndContinueCapabilities.Parse capabilities)
+        runSerialized (fun () -> store.SetCapabilities(EditAndContinueCapabilities.Parse capabilities))
 
     /// <summary>Identifiers of the projects the session tracks.</summary>
     member _.ProjectIdentifiers =
@@ -408,6 +449,11 @@ type FSharpHotReloadSession
     interface IDisposable with
         member _.Dispose() =
             if Interlocked.Exchange(&disposed, 1) = 0 then
-                lock lifecycleGate (fun () ->
+                operationGate.Wait()
+
+                try
                     outputPathOverrides.Clear()
-                    store.Clear())
+                    store.Clear()
+                finally
+                    // Queued requests must still acquire the gate and observe disposal.
+                    operationGate.Release() |> ignore
