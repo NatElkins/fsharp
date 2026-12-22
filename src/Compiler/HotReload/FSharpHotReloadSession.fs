@@ -275,6 +275,7 @@ type FSharpHotReloadSession
                     let generation =
                         {
                             Baseline = baseline
+                            SequencePoints = baseline.PortablePdb |> Option.bind (fun _ -> pdb) |> readSequencePoints
                             ImplementationFiles = files
                             Output = observe image trackedInputs
                         }
