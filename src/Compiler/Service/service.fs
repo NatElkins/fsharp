@@ -19,6 +19,7 @@ open FSharp.Compiler.Driver
 open FSharp.Compiler.DiagnosticsLogger
 open FSharp.Compiler.IO
 open FSharp.Compiler.EditAndContinue
+open FSharp.Compiler.HotReload
 open FSharp.Compiler.Symbols
 open FSharp.Compiler.Tokenization
 open FSharp.Compiler.Text
@@ -303,6 +304,9 @@ type FSharpChecker
             |> Option.map EditAndContinueCapabilities.Parse
             |> Option.defaultValue EditAndContinueCapabilities.BaselineOnly
         )
+
+    member _.HotReloadCapabilities =
+        FSharpHotReloadCapabilities.FromInternalFlags HotReloadCapability.current.Flags
 
     member _.UsesTransparentCompiler = useTransparentCompiler = Some true
 

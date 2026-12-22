@@ -1,6 +1,7 @@
 module internal FSharp.Compiler.HotReloadState
 
 open FSharp.Compiler.EditAndContinue
+open FSharp.Compiler.HotReload.TrackedInputs
 open FSharp.Compiler.HotReloadBaseline
 open FSharp.Compiler.TypedTree
 
@@ -11,9 +12,13 @@ open FSharp.Compiler.TypedTree
 [<RequireQualifiedAccess>]
 type HotReloadProjectKey = Project of projectFileName: string * outputFileName: string
 
-/// The build output an emit read: the hash of the output image. An edit with an unchanged hash
-/// came from a stale build.
-type ObservedOutput = { ImageHash: byte[] }
+/// The build output an emit read: the hash of the output image and the non-source inputs of the
+/// compilation. An edit with an unchanged hash came from a stale build.
+type ObservedOutput =
+    {
+        ImageHash: byte[]
+        TrackedInputs: TrackedInput list
+    }
 
 /// <summary>
 /// What a project's next edit is compared with: the running module's baseline, the typed

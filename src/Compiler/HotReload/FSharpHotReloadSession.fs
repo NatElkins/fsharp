@@ -37,6 +37,31 @@ type FSharpHotReloadError =
     | CompilationFailed of FSharpDiagnostic[]
     | DeltaEmissionFailed of string
 
+[<System.Flags>]
+[<Experimental("This FCS API is experimental and subject to change.")>]
+type FSharpHotReloadCapability =
+    | None = 0
+    | Il = 1
+    | Metadata = 2
+    | PortablePdb = 4
+    | MultipleGenerations = 8
+    | RuntimeApply = 16
+
+[<Experimental("This FCS API is experimental and subject to change.")>]
+type FSharpHotReloadCapabilities internal (flags: FSharpHotReloadCapability) =
+    member _.Flags = flags
+    member _.SupportsIl = flags.HasFlag(FSharpHotReloadCapability.Il)
+    member _.SupportsMetadata = flags.HasFlag(FSharpHotReloadCapability.Metadata)
+    member _.SupportsPortablePdb = flags.HasFlag(FSharpHotReloadCapability.PortablePdb)
+
+    member _.SupportsMultipleGenerations =
+        flags.HasFlag(FSharpHotReloadCapability.MultipleGenerations)
+
+    member _.SupportsRuntimeApply = flags.HasFlag(FSharpHotReloadCapability.RuntimeApply)
+
+    static member internal FromInternalFlags(flags: HotReloadCapabilityFlags) =
+        FSharpHotReloadCapabilities(enum<FSharpHotReloadCapability> (int flags))
+
 [<Experimental("This FCS API is experimental and subject to change.")>]
 type FSharpAddedOrChangedMethodInfo =
     {
@@ -148,6 +173,9 @@ type FSharpHotReloadSession
         if Volatile.Read(&disposed) = 1 then
             raise (ObjectDisposedException(nameof FSharpHotReloadSession))
 
+    let computeTrackedInputs (projectSnapshot: FSharpProjectSnapshot) =
+        TrackedInputs.compute projectSnapshot.ProjectFileName projectSnapshot.ProjectConfig.OtherOptions
+
     let errorDiagnostics (projectResults: FSharpCheckProjectResults) =
         projectResults.Diagnostics
         |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
@@ -166,9 +194,13 @@ type FSharpHotReloadSession
 
         g, CheckedAssemblyAfterOptimization files
 
-    let observe (image: byte[]) =
+    let observe (image: byte[]) trackedInputs =
         use sha = SHA256.Create()
-        { ImageHash = sha.ComputeHash image }
+
+        {
+            ImageHash = sha.ComputeHash image
+            TrackedInputs = trackedInputs
+        }
 
     /// Compiles the project, then reads the build output that the compile must match.
     let readBuild (projectSnapshot: FSharpProjectSnapshot) opName (outputPath: string option) action =
@@ -226,6 +258,9 @@ type FSharpHotReloadSession
                 outputPath
                 |> Option.orElseWith (fun () -> resolveOutputPath key projectSnapshot)
 
+            // An input edited during the capture must count as changed at the next emit.
+            let trackedInputs = computeTrackedInputs projectSnapshot
+
             match! readBuild projectSnapshot opName resolvedOutputPath "Build the project before starting a hot reload session." with
             | Error error -> return Error error
             | Ok(path, _, files, image, pdb) ->
@@ -241,7 +276,7 @@ type FSharpHotReloadSession
                         {
                             Baseline = baseline
                             ImplementationFiles = files
-                            Output = observe image
+                            Output = observe image trackedInputs
                         }
 
                     // AddProject completes asynchronously. Dispose must not race the registration.
@@ -281,6 +316,7 @@ type FSharpHotReloadSession
                     |]
 
             let key = projectKeyOfSnapshot projectSnapshot
+            let trackedInputs = computeTrackedInputs projectSnapshot
 
             match!
                 readBuild
@@ -294,7 +330,7 @@ type FSharpHotReloadSession
                 match store.TryGetSession key with
                 | ValueNone -> return Error FSharpHotReloadError.NoActiveSession
                 | ValueSome session ->
-                    let observed = observe image
+                    let observed = observe image trackedInputs
 
                     let result =
                         try
