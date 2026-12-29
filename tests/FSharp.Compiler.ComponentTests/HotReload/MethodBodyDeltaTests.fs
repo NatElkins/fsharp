@@ -551,6 +551,33 @@ let ``A body edit re-emits the closure classes that the method uses`` () =
     Assert.Equal(box 42, invoke assembly "getValue")
     apply assembly delta
     Assert.Equal(box 43, invoke assembly "getValue")
+
+let private checkGeneratedBodyEdit name body readValue =
+    requireRuntimeUpdates ()
+    let compile value = compileImage name (closureSource (body value))
+    let original = compile 1
+    let delta = emitted (baselineOf original) (compile 2) [ "getValue" ]
+    let assembly = Assembly.Load original.Assembly
+    let run () = invoke assembly "getValue" |> readValue
+    Assert.Equal<int>(1, run ())
+    apply assembly delta
+    Assert.Equal<int>(2, run ())
+
+[<FactForNETCOREAPP>]
+let ``An edit to a sequence updates the yielded value`` () =
+    checkGeneratedBodyEdit "BodyEditSequence" (fun n -> $"seq {{ yield %d{n} }}") (unbox<seq<int>> >> Seq.exactlyOne)
+
+[<FactForNETCOREAPP>]
+let ``An edit to a task updates its result`` () =
+    checkGeneratedBodyEdit "BodyEditTask" (fun n -> $"task {{ return %d{n} }}") (fun value ->
+        (unbox<System.Threading.Tasks.Task<int>> value).GetAwaiter().GetResult())
+
+[<FactForNETCOREAPP>]
+let ``An edit to an object expression updates its interface method`` () =
+    checkGeneratedBodyEdit
+        "BodyEditObject"
+        (fun n -> $"{{ new System.IComparable with member _.CompareTo _ = %d{n} }}")
+        (fun value -> (unbox<IComparable> value).CompareTo(null))
 #endif
 
 [<Theory>]
